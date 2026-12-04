@@ -1,0 +1,1140 @@
+// Mutations for the Console mock. Each action mirrors a Console API call and
+// reproduces the spec's validation (409 conflicts, clamps, revocation) in memory.
+import type { Draft } from "immer"
+import { nowIso, todayUtc, uid } from "./format"
+import { blpOk, envCollisions, groupName, isTerminal, resourceEligible, scopeLabel, whyIneligible, workspaceAdmins, workspaceMembers, scopeOwner } from "./perms"
+import { effectiveBaseUrl, isSearchProvider, isValidLlmProviderName, knownModelPrice, LLM_ROLE_LABELS, LLM_ROLES, parseBaseUrl, SUGGESTED_MODELS } from "./llm"
+import { minIntervalMinutes } from "./rrule"
+import { getDb, mutate } from "./store"
+import type {
+  Credential,
+  Db,
+  Dof,
+  EventKind,
+  EventPayload,
+  EventType,
+  FsNode,
+  HortusConfig,
+  ID,
+  Integration,
+  LlmApi,
+  LlmEffort,
+  LlmRole,
+  McpServer,
+  ModelConfig,
+  NotificationChannel,
+  Platform,
+  ProviderModelOption,
+  Role,
+  Schedule,
+  Session,
+  TriggerChannel,
+  Upload,
+  Workspace,
+} from "./types"
+import { EVENT_TYPES } from "./types"
+
+export type Result<T = undefined> = { ok: true; value: T } | { ok: false; error: string }
+const ok = <T>(value: T): Result<T> => ({ ok: true, value })
+const done = (): Result => ({ ok: true, value: undefined })
+const fail = <T = undefined>(error: string): Result<T> => ({ ok: false, error })
+
+type D = Draft<Db>
+
+// ───────────────────────── shared helpers ─────────────────────────
+
+export function addUsage(db: D, workspaceId: ID, usd: number, tokens: number) {
+  if (usd <= 0) return
+  const day = todayUtc()
+  for (const bucket of [`workspace:${workspaceId}`, "global"]) {
+    let row = db.usageDaily.find((u) => u.day === day && u.bucket === bucket)
+    if (!row) {
+      row = { day, bucket, tokens: 0, usd: 0 }
+      db.usageDaily.push(row)
+    }
+    row.usd = Math.round((row.usd + usd) * 1000) / 1000
+    row.tokens += tokens
+  }
+}
+
+export function pushEvent(db: D, s: Draft<Session>, kind: EventKind, payload: EventPayload, usd = 0) {
+  const seq = s.events.length ? s.events[s.events.length - 1].seq + 1 : 0
+  const tokensIn = Math.round(usd * 42000)
+  const tokensOut = Math.round(usd * 6500)
+  s.events.push({ id: uid("ev"), seq, mode: s.mode, kind, payload, tokensIn, tokensOut, usd, created: nowIso() })
+  s.usageUsd = Math.round((s.usageUsd + usd) * 1000) / 1000
+  s.updated = nowIso()
+  addUsage(db, s.workspaceId, usd, tokensIn + tokensOut)
+}
+
+export function notify(db: D, userIds: ID[], n: { workspaceId: ID | null; sessionId: ID | null; eventType: EventType; title: string }) {
+  for (const userId of new Set(userIds)) {
+    const u = db.users.find((x) => x.id === userId)
+    if (!u || u.disabled) continue
+    db.notifications.unshift({ id: uid("n"), userId, read: false, created: nowIso(), ...n })
+  }
+}
+
+function closeUnanswered(db: D, s: Draft<Session>, output: "interrupted" | "voided" | "skipped: turn paused for approval/classifier") {
+  const answered = new Set(s.events.filter((e) => e.kind === "tool_result").map((e) => e.payload.callId))
+  for (const e of [...s.events]) {
+    if (e.kind === "tool_call" && !answered.has(e.payload.callId)) {
+      pushEvent(db, s, "tool_result", { callId: e.payload.callId, name: e.payload.name, output, synthetic: true, isError: true })
+    }
+  }
+}
+
+export function voidPendingApprovals(db: D, sessionId: ID) {
+  for (const a of db.approvals) {
+    if (a.sessionId === sessionId && a.status === "pending") {
+      a.status = "voided"
+      a.decidedAt = nowIso()
+    }
+  }
+}
+
+/** Terminal abort used by Abort Session and every revocation path. */
+export function abortSessionDraft(db: D, s: Draft<Session>, error: string | null, notice?: string) {
+  if (isTerminal(s)) return
+  voidPendingApprovals(db, s.id)
+  closeUnanswered(db, s, "interrupted")
+  if (notice) pushEvent(db, s, "system_notice", { text: notice, tag: "revoked" })
+  s.status = "aborted"
+  s.error = error
+  s.closed = nowIso()
+  s.vmWarm = false
+  s.queueReason = null
+  for (const sch of db.schedules) if (sch.activeSessionId === s.id) sch.activeSessionId = null
+}
+
+function revokeFromSessions(db: D, workspaceId: ID, kind: "credential" | "mcp_server", resourceId: ID, name: string) {
+  for (const s of db.sessions) {
+    if (s.workspaceId !== workspaceId || isTerminal(s)) continue
+    const used = kind === "credential" ? s.approvedCredentialIds.includes(resourceId) : s.approvedMcpServerIds.includes(resourceId)
+    const pendingRef = db.approvals.some(
+      (a) =>
+        a.sessionId === s.id &&
+        a.status === "pending" &&
+        (a.payload.credentialIds?.includes(resourceId) || a.payload.mcpServerIds?.includes(resourceId) || a.payload.credentialId === resourceId || a.payload.mcpServerId === resourceId),
+    )
+    if (!used && !pendingRef) continue
+    const label = kind === "credential" ? "Credential" : "Connector"
+    if (s.mode === "execution" && used) {
+      abortSessionDraft(db, s, kind === "credential" ? "credential_revoked" : "resource_revoked", `${label} “${name}” was turned off for this workspace, so this session was stopped.`)
+    } else {
+      const planCard = db.approvals.find((a) => a.sessionId === s.id && a.status === "pending" && a.kind === "plan_to_execution")
+      if (planCard) {
+        abortSessionDraft(db, s, kind === "credential" ? "credential_revoked" : "resource_revoked", `${label} “${name}” was turned off for this workspace, so the plan waiting for approval was cancelled.`)
+      } else {
+        voidPendingApprovals(db, s.id)
+        closeUnanswered(db, s, "voided")
+        pushEvent(db, s, "system_notice", { text: `${label} “${name}” was turned off for this workspace, so the pending request was cancelled.`, tag: "revoked" })
+        s.status = "waiting"
+        continue
+      }
+    }
+    const w = db.workspaces.find((x) => x.id === workspaceId)
+    if (w) {
+      const targets = [...workspaceAdmins(db, w), ...(s.currentActorUserId ? [s.currentActorUserId] : [])]
+      notify(db, targets, { workspaceId, sessionId: s.id, eventType: kind === "credential" ? "credential_revoked" : "resource_revoked", title: s.title })
+    }
+  }
+}
+
+/** Live re-validation of every workspace (BLP + scope + schedules). Sets config_invalid. */
+export function revalidate(db: D) {
+  for (const w of db.workspaces) {
+    const reasons: string[] = []
+    w.enabledCredentialIds = w.enabledCredentialIds.filter((id) => db.credentials.some((c) => c.id === id))
+    w.enabledMcpServerIds = w.enabledMcpServerIds.filter((id) => db.mcpServers.some((c) => c.id === id))
+    w.enabledDofIds = w.enabledDofIds.filter((id) => db.dofs.some((c) => c.id === id))
+    for (const id of w.enabledCredentialIds) {
+      const c = db.credentials.find((x) => x.id === id)!
+      if (!resourceEligible(db, w, c)) {
+        reasons.push(`Credential “${c.name}” (${scopeOwner(db, c.scope)}) is turned on here, but this workspace can't use it any more. Turn it off under Data & access.`)
+        revokeFromSessions(db, w.id, "credential", c.id, c.name)
+      }
+    }
+    for (const id of w.enabledMcpServerIds) {
+      const m = db.mcpServers.find((x) => x.id === id)!
+      if (!resourceEligible(db, w, m)) {
+        reasons.push(`Connector “${m.name}” (${scopeOwner(db, m.scope)}) is turned on here, but this workspace can't use it any more. Turn it off under Data & access.`)
+        revokeFromSessions(db, w.id, "mcp_server", m.id, m.name)
+      }
+    }
+    for (const id of w.enabledDofIds) {
+      const dof = db.dofs.find((x) => x.id === id)!
+      if (dof.kind !== "workspace_logs" && !blpOk(db, w, dof)) reasons.push(`Data source “${dof.name}” is private, and not every member of this workspace is on its access list. Turn it off under Data & access, or ask a System Admin to add the missing people.`)
+    }
+    for (const t of db.triggerChannels) {
+      if (t.workspaceId === w.id && !blpOk(db, w, t)) reasons.push(`Chat trigger “${t.name}” is linked here, but not every workspace member is allowed to read that channel. A System Admin must fix its access list or unlink it.`)
+    }
+    for (const sch of db.schedules) {
+      if (sch.workspaceId !== w.id || !sch.enabled) continue
+      const missing = [
+        ...sch.credentialIds.filter((id) => !w.enabledCredentialIds.includes(id)),
+        ...sch.mcpServerIds.filter((id) => !w.enabledMcpServerIds.includes(id)),
+      ]
+      if (missing.length) reasons.push(`Schedule “${sch.name}” uses a credential or connector that is no longer turned on. Edit the schedule or turn it back on.`)
+    }
+    const wasInvalid = w.configInvalid
+    w.configInvalid = reasons.length > 0
+    w.configInvalidReason = reasons.length ? reasons.join("\n") : null
+    if (w.configInvalid && !wasInvalid) notify(db, workspaceAdmins(db, w), { workspaceId: w.id, sessionId: null, eventType: "workspace_config_invalid", title: w.name })
+  }
+}
+
+// ───────────────────────── auth & profile ─────────────────────────
+
+export function login(username: string): Result {
+  const u = getDb().users.find((x) => x.username.toLowerCase() === username.trim().toLowerCase())
+  if (!u) return fail("Incorrect username or password.")
+  if (u.disabled) return fail("This account is disabled. Contact a System Admin.")
+  mutate((db) => {
+    db.authUserId = u.id
+  })
+  return done()
+}
+
+export function logout() {
+  mutate((db) => {
+    db.authUserId = null
+  })
+}
+
+export function switchUser(id: ID) {
+  mutate((db) => {
+    db.authUserId = id
+  })
+}
+
+export function enroll(code: string, username: string): Result {
+  const db = getDb()
+  const name = username.trim().toLowerCase()
+  if (!/^[a-z0-9_-]{2,32}$/.test(name)) return fail("Usernames use 2–32 letters, digits, - or _.")
+  if (db.users.some((u) => u.username === name)) return fail("That username is already taken.")
+  const invite = db.enrollCodes.find((c) => code.trim().toLowerCase().startsWith(c.id))
+  if (!invite) return fail("This invite code is not valid.")
+  if (new Date(invite.expiresAt).getTime() < Date.now()) return fail("This invite code has expired. Ask a System Admin for a new one.")
+  mutate((d) => {
+    const id = uid("u")
+    d.users.push({ id, username: name, role: invite.role, disabled: false, hasPassword: true, externalIds: {}, created: nowIso() })
+    d.enrollCodes = d.enrollCodes.filter((c) => c.id !== invite.id)
+    d.consoleSessions.push({ id: uid("cs"), userId: id, device: "This browser", address: "203.0.113.24", created: nowIso(), lastSeen: nowIso(), current: true })
+    d.authUserId = id
+  })
+  return done()
+}
+
+export function setPassword(userId: ID) {
+  mutate((db) => {
+    const u = db.users.find((x) => x.id === userId)
+    if (u) u.hasPassword = true
+  })
+}
+
+export function removePassword(userId: ID): Result {
+  const db = getDb()
+  if (!db.passkeys.some((p) => p.userId === userId)) return fail("Add a passkey before removing your password.")
+  mutate((d) => {
+    const u = d.users.find((x) => x.id === userId)
+    if (u) u.hasPassword = false
+  })
+  return done()
+}
+
+export function addPasskey(userId: ID, device: string) {
+  mutate((db) => {
+    db.passkeys.push({ id: uid("pk"), userId, device: device.trim() || "Security key", created: nowIso(), lastUse: null })
+  })
+}
+
+export function renamePasskey(id: ID, device: string) {
+  mutate((db) => {
+    const p = db.passkeys.find((x) => x.id === id)
+    if (p) p.device = device.trim() || p.device
+  })
+}
+
+export function removePasskey(id: ID): Result {
+  const db = getDb()
+  const pk = db.passkeys.find((p) => p.id === id)
+  if (!pk) return done()
+  const u = db.users.find((x) => x.id === pk.userId)
+  if (u && !u.hasPassword && db.passkeys.filter((p) => p.userId === u.id).length <= 1) return fail("This is your only sign-in method. Set a password or add another passkey first.")
+  mutate((d) => {
+    d.passkeys = d.passkeys.filter((p) => p.id !== id)
+  })
+  return done()
+}
+
+export function revokeConsoleSession(id: ID) {
+  mutate((db) => {
+    db.consoleSessions = db.consoleSessions.filter((c) => c.id !== id)
+  })
+}
+
+export function revokeOtherConsoleSessions(userId: ID) {
+  mutate((db) => {
+    db.consoleSessions = db.consoleSessions.filter((c) => c.userId !== userId || c.current)
+  })
+}
+
+// ───────────────────────── users, invites, groups ─────────────────────────
+
+export function setUserRole(userId: ID, role: Role): Result {
+  const db = getDb()
+  if (role === "member" && db.users.filter((u) => u.role === "system_admin" && !u.disabled).length <= 1 && db.users.find((u) => u.id === userId)?.role === "system_admin")
+    return fail("At least one active System Admin is required.")
+  mutate((d) => {
+    const u = d.users.find((x) => x.id === userId)
+    if (u) u.role = role
+  })
+  return done()
+}
+
+export function setUserDisabled(userId: ID, disabled: boolean): Result {
+  const db = getDb()
+  const target = db.users.find((u) => u.id === userId)
+  if (!target) return fail("User not found.")
+  if (disabled && target.role === "system_admin" && db.users.filter((u) => u.role === "system_admin" && !u.disabled).length <= 1) return fail("At least one active System Admin is required.")
+  mutate((d) => {
+    const u = d.users.find((x) => x.id === userId)!
+    u.disabled = disabled
+    if (!disabled) return
+    d.consoleSessions = d.consoleSessions.filter((c) => c.userId !== userId)
+    for (const s of d.sessions) {
+      if (isTerminal(s)) continue
+      const w = d.workspaces.find((x) => x.id === s.workspaceId)
+      const personal = w?.ownerKind === "user" && w.ownerId === userId
+      if (personal || (s.currentActorUserId === userId && (s.status === "running" || s.status === "queued"))) {
+        abortSessionDraft(d, s, "user_disabled", `User ${u.username} was disabled. The session was aborted.`)
+      } else if (s.currentActorUserId === userId) {
+        const planCard = d.approvals.find((a) => a.sessionId === s.id && a.status === "pending" && a.kind === "plan_to_execution")
+        if (planCard) abortSessionDraft(d, s, "user_disabled", `User ${u.username} was disabled; the pending plan approval was voided.`)
+        else {
+          voidPendingApprovals(d, s.id)
+          s.status = "waiting"
+          s.vmWarm = false
+        }
+      }
+    }
+    enforceGroupAdmins(d)
+    revalidate(d)
+  })
+  return done()
+}
+
+function enforceGroupAdmins(db: D) {
+  for (const g of db.groups) {
+    const activeAdmins = g.members.filter((m) => m.isAdmin && !db.users.find((u) => u.id === m.userId)?.disabled)
+    if (activeAdmins.length) continue
+    for (const s of db.sessions) {
+      const w = db.workspaces.find((x) => x.id === s.workspaceId)
+      if (s.isScheduled && !isTerminal(s) && w?.ownerKind === "group" && w.ownerId === g.id) {
+        abortSessionDraft(db, s, "schedule_unauthorized", `Group ${g.name} has no active Workspace Admin. Scheduled runs are blocked.`)
+      }
+    }
+  }
+}
+
+export function resetUserPassword(userId: ID): string {
+  const temp = `tmp-${Math.random().toString(36).slice(2, 6)}-${Math.random().toString(36).slice(2, 6)}`
+  mutate((db) => {
+    const u = db.users.find((x) => x.id === userId)
+    if (u) u.hasPassword = true
+    db.consoleSessions = db.consoleSessions.filter((c) => c.userId !== userId)
+  })
+  return temp
+}
+
+export function setExternalId(userId: ID, platform: Platform, value: string): Result {
+  const v = value.trim()
+  const db = getDb()
+  if (v && db.users.some((u) => u.id !== userId && u.externalIds[platform] === v)) return fail(`That ${platform} ID is already mapped to another user.`)
+  mutate((d) => {
+    const u = d.users.find((x) => x.id === userId)
+    if (!u) return
+    if (v) u.externalIds[platform] = v
+    else delete u.externalIds[platform]
+  })
+  return done()
+}
+
+export function createInvite(role: Role, days: number, createdBy: ID): string {
+  const hex = () => Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, "0")
+  const id = hex()
+  const code = `${id}-${hex()}-${hex()}`
+  mutate((db) => {
+    db.enrollCodes.unshift({ id, role, createdBy, created: nowIso(), expiresAt: new Date(Date.now() + days * 86_400_000).toISOString() })
+  })
+  return code
+}
+
+export function revokeInvite(id: ID) {
+  mutate((db) => {
+    db.enrollCodes = db.enrollCodes.filter((c) => c.id !== id)
+  })
+}
+
+export function saveGroup(id: ID | null, name: string): Result<ID> {
+  const n = name.trim()
+  if (!n) return fail("Enter a group name.")
+  if (getDb().groups.some((g) => g.name.toLowerCase() === n.toLowerCase() && g.id !== id)) return fail("A group with that name already exists.")
+  const gid = id ?? uid("g")
+  mutate((db) => {
+    const g = db.groups.find((x) => x.id === gid)
+    if (g) g.name = n
+    else db.groups.push({ id: gid, name: n, created: nowIso(), members: [] })
+  })
+  return ok(gid)
+}
+
+export function groupBlockers(db: Db, gid: ID): string[] {
+  const scope = `group:${gid}`
+  return [
+    ...db.workspaces.filter((w) => w.ownerKind === "group" && w.ownerId === gid).map((w) => `Workspace “${w.name}”`),
+    ...db.credentials.filter((c) => c.scope === scope).map((c) => `Credential “${c.name}”`),
+    ...db.mcpServers.filter((m) => m.scope === scope).map((m) => `connector “${m.name}”`),
+  ]
+}
+
+export function deleteGroup(gid: ID): Result {
+  const blockers = groupBlockers(getDb(), gid)
+  if (blockers.length) return fail(`Still in use by: ${blockers.join(", ")}.`)
+  mutate((db) => {
+    db.groups = db.groups.filter((g) => g.id !== gid)
+    const strip = <T extends { acl: { kind: string; id: ID }[] }>(items: T[]) => items.forEach((it) => (it.acl = it.acl.filter((p) => !(p.kind === "group" && p.id === gid))))
+    strip(db.dofs)
+    strip(db.triggerChannels)
+    strip(db.credentials)
+    strip(db.mcpServers)
+    revalidate(db)
+  })
+  return done()
+}
+
+export function addGroupMember(gid: ID, userId: ID, isAdmin: boolean) {
+  mutate((db) => {
+    const g = db.groups.find((x) => x.id === gid)
+    if (!g || g.members.some((m) => m.userId === userId)) return
+    g.members.push({ userId, isAdmin })
+    revalidate(db)
+  })
+}
+
+export function removeGroupMember(gid: ID, userId: ID) {
+  mutate((db) => {
+    const g = db.groups.find((x) => x.id === gid)
+    if (!g) return
+    g.members = g.members.filter((m) => m.userId !== userId)
+    const wids = db.workspaces.filter((w) => w.ownerKind === "group" && w.ownerId === gid).map((w) => w.id)
+    db.notifications = db.notifications.filter((n) => !(n.userId === userId && n.workspaceId && wids.includes(n.workspaceId)))
+    for (const s of db.sessions) {
+      if (!wids.includes(s.workspaceId) || isTerminal(s) || s.currentActorUserId !== userId) continue
+      if (s.status === "running" || s.status === "queued") abortSessionDraft(db, s, "access_revoked", "The acting user was removed from the group. The session was aborted.")
+      else {
+        const planCard = db.approvals.find((a) => a.sessionId === s.id && a.status === "pending" && a.kind === "plan_to_execution")
+        if (planCard) abortSessionDraft(db, s, "access_revoked", "The acting user was removed from the group; the pending plan approval was voided.")
+        else {
+          voidPendingApprovals(db, s.id)
+          s.status = "waiting"
+          s.vmWarm = false
+        }
+      }
+    }
+    enforceGroupAdmins(db)
+    revalidate(db)
+  })
+}
+
+export function setGroupAdmin(gid: ID, userId: ID, isAdmin: boolean) {
+  mutate((db) => {
+    const m = db.groups.find((x) => x.id === gid)?.members.find((x) => x.userId === userId)
+    if (!m) return
+    m.isAdmin = isAdmin
+    enforceGroupAdmins(db)
+    revalidate(db)
+  })
+}
+
+// ───────────────────────── providers, integrations, config ─────────────────────────
+
+export function createProvider(input: { name: string; api: LlmApi; apiKey: string; baseUrl: string | null }): Result {
+  const name = input.name.trim()
+  if (!isValidLlmProviderName(name)) return fail("Use 1–64 lowercase letters, digits, - or _ for the name, starting with a letter or digit.")
+  if (getDb().llmProviders.some((p) => p.name === name)) return fail(`A provider named “${name}” already exists. Edit it instead.`)
+  if (!input.apiKey.trim()) return fail("Enter the API key.")
+  const url = parseBaseUrl(input.baseUrl ?? "")
+  if (!url.ok) return fail(url.error)
+  mutate((db) => {
+    db.llmProviders.push({ name, kind: "llm", api: input.api, baseUrl: url.value ?? null, updated: nowIso() })
+  })
+  return done()
+}
+
+export function saveProvider(name: string, input: { api?: LlmApi; apiKey?: string | null; baseUrl?: string | null }): Result {
+  const existing = getDb().llmProviders.find((p) => p.name === name)
+  if (isSearchProvider(name)) {
+    if (!input.apiKey?.trim()) return fail("Enter the API key.")
+    mutate((db) => {
+      const p = db.llmProviders.find((x) => x.name === name)
+      if (p) p.updated = nowIso()
+      else db.llmProviders.push({ name, kind: "search", api: null, baseUrl: null, updated: nowIso() })
+    })
+    return done()
+  }
+  if (!existing) return fail("That provider no longer exists. Reload the page.")
+  const url = parseBaseUrl(input.baseUrl ?? "")
+  if (!url.ok) return fail(url.error)
+  const api = input.api ?? existing.api ?? "anthropic"
+  const moved = effectiveBaseUrl(api, url.value) !== effectiveBaseUrl(existing.api ?? "anthropic", existing.baseUrl)
+  if (moved && !input.apiKey?.trim()) return fail("Enter the API key again: the endpoint changed, and stored keys are never sent to a different server.")
+  mutate((db) => {
+    const p = db.llmProviders.find((x) => x.name === name)
+    if (p) Object.assign(p, { api, baseUrl: url.value ?? null, updated: nowIso() })
+  })
+  return done()
+}
+
+export const providerBlockers = (db: Db, name: string) => LLM_ROLES.filter((r) => db.config.models[r].provider === name).map((r) => LLM_ROLE_LABELS[r])
+
+export function deleteProvider(name: string): Result {
+  const blockers = providerBlockers(getDb(), name)
+  if (blockers.length) return fail(`Still used by ${blockers.join(", ")}. Switch ${blockers.length === 1 ? "it" : "them"} to another provider first.`)
+  mutate((d) => {
+    d.llmProviders = d.llmProviders.filter((p) => p.name !== name)
+  })
+  return done()
+}
+
+const MOCK_MODELS: Record<string, ProviderModelOption[]> = {
+  anthropic: SUGGESTED_MODELS.anthropic.map((id) => ({ id, contextTokens: 200000 })),
+  openai: [...new Set([...SUGGESTED_MODELS.openai_responses, "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "text-embedding-3-large"])].map((id) => ({ id })),
+  openrouter: [
+    ...SUGGESTED_MODELS.anthropic.slice(0, 4).map((id) => ({ id: `anthropic/${id}`, contextTokens: 200000, usdPerMtok: knownModelPrice(id) ?? undefined })),
+    ...["gpt-5.4", "gpt-5-mini", "gpt-4.1", "o4-mini"].map((id) => ({ id: `openai/${id}`, contextTokens: 400000, usdPerMtok: knownModelPrice(id) ?? undefined })),
+    { id: "google/gemini-3-pro", contextTokens: 1048576, usdPerMtok: { input: 2, output: 12 } },
+    { id: "google/gemini-3-flash", contextTokens: 1048576, usdPerMtok: { input: 0.3, output: 2.5 } },
+    { id: "deepseek/deepseek-v3.2", contextTokens: 163840, usdPerMtok: { input: 0.27, output: 0.4 } },
+    { id: "meta-llama/llama-4-maverick", contextTokens: 1048576, usdPerMtok: { input: 0.15, output: 0.6 } },
+    { id: "mistralai/mistral-large-2512", contextTokens: 262144, usdPerMtok: { input: 0.5, output: 1.5 } },
+    { id: "moonshotai/kimi-k2-thinking", contextTokens: 262144, usdPerMtok: { input: 0.6, output: 2.5 } },
+    { id: "qwen/qwen3-30b-a3b", contextTokens: 131072, usdPerMtok: { input: 0.08, output: 0.28 } },
+    { id: "qwen/qwen3-235b-a22b", contextTokens: 131072, usdPerMtok: { input: 0.2, output: 0.6 } },
+    { id: "x-ai/grok-4.1-fast", contextTokens: 2000000, usdPerMtok: { input: 0.2, output: 0.5 } },
+    { id: "z-ai/glm-4.6", contextTokens: 202752, usdPerMtok: { input: 0.4, output: 1.75 } },
+  ],
+  local: ["llama3.3:70b", "qwen3:32b", "gpt-oss:20b", "gemma3:27b"].map((id) => ({ id })),
+}
+
+export async function listProviderModels(name: string, signal?: AbortSignal): Promise<Result<ProviderModelOption[]>> {
+  await new Promise((r) => setTimeout(r, 700))
+  if (signal?.aborted) return fail("Cancelled.")
+  const p = getDb().llmProviders.find((x) => x.name === name && x.kind === "llm")
+  if (!p) return fail("That provider no longer exists. Reload the page.")
+  const host = effectiveBaseUrl(p.api ?? "anthropic", p.baseUrl)
+  if (/unreachable|invalid/.test(host)) return fail(`Could not reach "${name}" to list models. Check the base URL and network access.`)
+  if (host.includes("openrouter.ai")) return ok(MOCK_MODELS.openrouter)
+  if (/127\.0\.0\.1|localhost|:11434/.test(host)) return ok(MOCK_MODELS.local)
+  return ok(p.api === "anthropic" ? MOCK_MODELS.anthropic : MOCK_MODELS.openai)
+}
+
+export function updateModelRole(
+  role: LlmRole,
+  input: { provider: string; model: string; effort: LlmEffort | null; reasoning: boolean | null; maxTokens: number | null; contextTokens: number | null; usdPerMtok: { input: number; output: number } | null },
+): Result {
+  const provider = input.provider.trim()
+  const model = input.model.trim()
+  if (!provider || !model) return fail("Choose a provider and enter a model ID.")
+  if (!input.usdPerMtok && !knownModelPrice(model)) return fail(`No built-in price is known for “${model}”. Enter input and output prices (0 for local or free models).`)
+  mutate((db) => {
+    const m: ModelConfig = { provider, model }
+    if (input.effort) m.effort = input.effort
+    if (input.reasoning !== null) m.reasoning = input.reasoning
+    if (input.maxTokens) m.max_tokens = input.maxTokens
+    if (input.contextTokens) m.context_tokens = input.contextTokens
+    if (input.usdPerMtok) m.usd_per_mtok = input.usdPerMtok
+    db.config.models[role] = m
+  })
+  return done()
+}
+
+export function saveIntegration(input: Pick<Integration, "name" | "platform" | "config"> & { id: ID | null }): Result {
+  const db = getDb()
+  const name = input.name.trim()
+  if (!name) return fail("Enter a name.")
+  if (db.integrations.some((i) => i.platform === input.platform && i.id !== input.id)) return fail(`A ${input.platform} integration already exists (one per platform).`)
+  if (db.integrations.some((i) => i.name.toLowerCase() === name.toLowerCase() && i.id !== input.id)) return fail("An integration with that name already exists.")
+  mutate((d) => {
+    const cur = d.integrations.find((i) => i.id === input.id)
+    if (cur) Object.assign(cur, { name, config: input.config, updated: nowIso() })
+    else d.integrations.push({ id: uid("i"), name, platform: input.platform, config: input.config, created: nowIso(), updated: nowIso() })
+  })
+  return done()
+}
+
+export function integrationBlockers(db: Db, id: ID): string[] {
+  return [
+    ...db.dofs.filter((x) => x.integrationId === id).map((x) => `data source “${x.name}”`),
+    ...db.triggerChannels.filter((x) => x.integrationId === id).map((x) => `chat trigger “${x.name}”`),
+  ]
+}
+
+export function deleteIntegration(id: ID): Result {
+  const blockers = integrationBlockers(getDb(), id)
+  if (blockers.length) return fail(`Still referenced by: ${blockers.join(", ")}.`)
+  mutate((db) => {
+    db.integrations = db.integrations.filter((i) => i.id !== id)
+    db.notificationChannels = db.notificationChannels.filter((c) => c.integrationId !== id)
+  })
+  return done()
+}
+
+export function updateConfig(fn: (c: Draft<HortusConfig>) => void) {
+  mutate((db) => {
+    fn(db.config)
+  })
+}
+
+export function setPaused(paused: boolean) {
+  mutate((db) => {
+    db.paused = paused
+  })
+}
+
+// ───────────────────────── workspaces ─────────────────────────
+
+export function createWorkspace(input: { name: string; ownerKind: "user" | "group"; ownerId: ID; bySysAdmin?: boolean }): Result<ID> {
+  const db = getDb()
+  const name = input.name.trim()
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,47}$/.test(name)) return fail("Use 1–48 letters, digits, spaces, dots, - or _.")
+  if (db.workspaces.some((w) => w.ownerKind === input.ownerKind && w.ownerId === input.ownerId && w.name.toLowerCase() === name.toLowerCase()))
+    return fail("This owner already has a workspace with that name.")
+  const limit = db.config.limits.max_personal_workspaces_per_user
+  if (input.ownerKind === "user" && !input.bySysAdmin && db.workspaces.filter((w) => w.ownerKind === "user" && w.ownerId === input.ownerId).length >= limit)
+    return fail(`You can have at most ${limit} personal workspaces.`)
+  const id = uid("w")
+  mutate((d) => {
+    const daily = d.config.limits.default_workspace_daily_usd
+    d.workspaces.push({
+      id,
+      name,
+      ownerKind: input.ownerKind,
+      ownerId: input.ownerId,
+      quotaMb: d.config.workspaces.default_quota_mb,
+      egressAllowCidrs: [],
+      alwaysEnableGateC: false,
+      approvalPolicy: "actor_or_admin",
+      maxDailyUsd: daily,
+      dailyUsd: daily,
+      defaultSessionUsd: null,
+      defaultMaxTurns: null,
+      configInvalid: false,
+      configInvalidReason: null,
+      created: nowIso(),
+      enabledDofIds: [`d_logs_${id}`],
+      enabledCredentialIds: [],
+      enabledMcpServerIds: [],
+      usageMb: { workspace: 0, cache: 0, uploads: 0 },
+      files: { name: "workspace", type: "dir", children: [], modified: nowIso() },
+      repos: [],
+    })
+    d.dofs.push({ id: `d_logs_${id}`, name: `workspace-logs:${id}`, kind: "workspace_logs", ownerWorkspaceId: id, integrationId: null, confidentiality: "PRIVATE", integrity: "TAINTED", sourceConfig: "{}", tokenHint: null, lastSync: null, docCount: 0, acl: [], created: nowIso() })
+  })
+  return ok(id)
+}
+
+export function updateWorkspace(id: ID, patch: Partial<Workspace>): Result {
+  const db = getDb()
+  const w = db.workspaces.find((x) => x.id === id)
+  if (!w) return fail("Workspace not found.")
+  const next = { ...w, ...patch }
+  if (patch.name !== undefined) {
+    next.name = patch.name.trim()
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,47}$/.test(next.name)) return fail("Use 1–48 letters, digits, spaces, dots, - or _.")
+    if (db.workspaces.some((x) => x.id !== id && x.ownerKind === w.ownerKind && x.ownerId === w.ownerId && x.name.toLowerCase() === next.name.toLowerCase()))
+      return fail("This owner already has a workspace with that name.")
+  }
+  if (!(next.quotaMb > 0)) return fail("Quota must be greater than 0 MB.")
+  if (!(next.maxDailyUsd > 0)) return fail("The daily ceiling must be greater than $0.")
+  if (!(next.dailyUsd > 0)) return fail("The daily budget must be greater than $0.")
+  if (patch.dailyUsd !== undefined && patch.maxDailyUsd === undefined && next.dailyUsd > next.maxDailyUsd)
+    return fail(`The daily budget cannot exceed the System Admin ceiling of $${next.maxDailyUsd}.`)
+  if (patch.defaultSessionUsd != null && patch.dailyUsd === undefined && patch.maxDailyUsd === undefined) {
+    if (!(patch.defaultSessionUsd > 0)) return fail("The per-session default must be greater than $0.")
+    if (patch.defaultSessionUsd > next.dailyUsd) return fail(`The per-session default cannot exceed the daily budget of $${next.dailyUsd}.`)
+  }
+  if (next.defaultMaxTurns != null && !(next.defaultMaxTurns > 0)) return fail("Max turns must be greater than 0.")
+  // Lowering a ceiling clamps everything beneath it.
+  next.dailyUsd = Math.min(next.dailyUsd, next.maxDailyUsd)
+  if (next.defaultSessionUsd != null) next.defaultSessionUsd = Math.min(next.defaultSessionUsd, next.dailyUsd)
+  mutate((d) => {
+    const i = d.workspaces.findIndex((x) => x.id === id)
+    d.workspaces[i] = next as Draft<Workspace>
+  })
+  return done()
+}
+
+export function deleteWorkspace(id: ID) {
+  mutate((db) => {
+    const sids = db.sessions.filter((s) => s.workspaceId === id).map((s) => s.id)
+    db.sessions = db.sessions.filter((s) => s.workspaceId !== id)
+    db.approvals = db.approvals.filter((a) => !sids.includes(a.sessionId))
+    db.schedules = db.schedules.filter((s) => s.workspaceId !== id)
+    db.uploads = db.uploads.filter((u) => u.workspaceId !== id)
+    db.notifications = db.notifications.filter((n) => n.workspaceId !== id)
+    db.notificationChannels = db.notificationChannels.filter((c) => !(c.ownerKind === "workspace" && c.ownerId === id))
+    db.dofs = db.dofs.filter((x) => x.ownerWorkspaceId !== id)
+    for (const t of db.triggerChannels) if (t.workspaceId === id) t.workspaceId = null
+    db.workspaces = db.workspaces.filter((w) => w.id !== id)
+  })
+}
+
+/** What turning a credential or connector off on a workspace would interrupt. */
+export function resourceUsage(db: Db, wid: ID, kind: "credential" | "mcp_server", rid: ID) {
+  const uses = (ids: { credentialIds?: ID[]; mcpServerIds?: ID[]; credentialId?: ID; mcpServerId?: ID }) => (kind === "credential" ? ids.credentialIds?.includes(rid) || ids.credentialId === rid : ids.mcpServerIds?.includes(rid) || ids.mcpServerId === rid)
+  const sessions = db.sessions.filter(
+    (s) =>
+      s.workspaceId === wid &&
+      !isTerminal(s) &&
+      ((kind === "credential" ? s.approvedCredentialIds : s.approvedMcpServerIds).includes(rid) || db.approvals.some((a) => a.sessionId === s.id && a.status === "pending" && uses(a.payload))),
+  )
+  const schedules = db.schedules.filter((x) => x.workspaceId === wid && (kind === "credential" ? x.credentialIds : x.mcpServerIds).includes(rid))
+  return { sessions, schedules }
+}
+
+export function setResourceEnabled(wid: ID, kind: "dof" | "credential" | "mcp_server", rid: ID, enabled: boolean): Result {
+  const db = getDb()
+  const w = db.workspaces.find((x) => x.id === wid)
+  if (!w) return fail("Workspace not found.")
+  if (enabled && kind !== "dof") {
+    const list = kind === "credential" ? db.credentials : db.mcpServers
+    const res = list.find((x) => x.id === rid)
+    if (!res) return fail("Resource not found.")
+    const why = whyIneligible(db, w, res)
+    if (why) return fail(why)
+    const enabledIds = kind === "credential" ? w.enabledCredentialIds : w.enabledMcpServerIds
+    const clash = list.find((x) => x.id !== rid && enabledIds.includes(x.id) && x.name === res.name)
+    if (clash) return fail(`Another enabled ${kind === "credential" ? "credential" : "connector"} is already named “${res.name}” (${scopeLabel(db, clash.scope)}).`)
+  }
+  if (enabled && kind === "dof") {
+    const dof = db.dofs.find((x) => x.id === rid)
+    if (dof && !blpOk(db, w, dof)) return fail("Not every workspace member is on this data source's access list.")
+  }
+  mutate((d) => {
+    const dw = d.workspaces.find((x) => x.id === wid)!
+    const key = kind === "dof" ? "enabledDofIds" : kind === "credential" ? "enabledCredentialIds" : "enabledMcpServerIds"
+    dw[key] = enabled ? [...new Set([...dw[key], rid])] : dw[key].filter((x) => x !== rid)
+    if (!enabled && kind !== "dof") {
+      const name = (kind === "credential" ? d.credentials : d.mcpServers).find((x) => x.id === rid)?.name ?? rid
+      revokeFromSessions(d, wid, kind, rid, name)
+    }
+    revalidate(d)
+  })
+  return done()
+}
+
+export function clearCache(wid: ID): Result {
+  const db = getDb()
+  if (db.sessions.some((s) => s.workspaceId === wid && s.status === "running")) return fail("A session is running on this workspace. Interrupt it or wait for the turn to finish.")
+  mutate((d) => {
+    const w = d.workspaces.find((x) => x.id === wid)
+    if (w) w.usageMb.cache = 0
+    for (const s of d.sessions) if (s.workspaceId === wid) s.vmWarm = false
+  })
+  return done()
+}
+
+function findDir(root: Draft<FsNode>, parts: string[]): Draft<FsNode> | null {
+  let cur: Draft<FsNode> = root
+  for (const p of parts) {
+    const next = cur.children?.find((c) => c.name === p && c.type === "dir")
+    if (!next) return null
+    cur = next
+  }
+  return cur
+}
+
+export function nodeSize(n: FsNode): number {
+  if (n.type === "file") return n.size ?? n.content?.length ?? 0
+  return (n.children ?? []).reduce((s, c) => s + nodeSize(c), 0)
+}
+
+export function containsGit(n: FsNode): boolean {
+  if (n.type !== "dir") return false
+  return !!n.hasGit || (n.children ?? []).some(containsGit)
+}
+
+export function deletePath(wid: ID, path: string): Result {
+  const parts = path.split("/").filter(Boolean)
+  if (!parts.length) return fail("The workspace root cannot be deleted.")
+  if (parts.includes(".git")) return fail("Paths inside .git cannot be deleted from the Explorer.")
+  mutate((db) => {
+    const w = db.workspaces.find((x) => x.id === wid)
+    if (!w) return
+    const dir = findDir(w.files, parts.slice(0, -1))
+    if (!dir?.children) return
+    const name = parts[parts.length - 1]
+    const target = dir.children.find((c) => c.name === name)
+    if (!target) return
+    w.usageMb.workspace = Math.max(0, w.usageMb.workspace - Math.max(1, Math.round(nodeSize(target) / 1024)))
+    dir.children = dir.children.filter((c) => c.name !== name)
+    w.repos = w.repos.filter((r) => r.path !== path && !r.path.startsWith(`${path}/`))
+  })
+  return done()
+}
+
+export function addUpload(wid: ID, file: { name: string; type: string; size: number }, userId: ID): Result<Upload> {
+  const db = getDb()
+  const w = db.workspaces.find((x) => x.id === wid)
+  if (!w) return fail("Workspace not found.")
+  const maxMb = db.config.workspaces.max_upload_mb
+  if (file.size > maxMb * 1024 * 1024) return fail(`“${file.name}” is larger than the ${maxMb} MB upload limit.`)
+  const used = w.usageMb.workspace + w.usageMb.cache + w.usageMb.uploads
+  if (used + file.size / 1024 / 1024 > w.quotaMb) return fail("This upload would exceed the workspace quota. Free up space first.")
+  const textual = /^(text\/|application\/(json|pdf|xml))/.test(file.type) || /\.(md|txt|csv|json|log|ya?ml|pdf)$/i.test(file.name)
+  const upload: Upload = {
+    id: uid("up"),
+    workspaceId: wid,
+    uploadedBy: userId,
+    filename: file.name.replace(/[^\w.\- ]+/g, "_"),
+    mimeType: file.type || "application/octet-stream",
+    sizeBytes: file.size,
+    // Upload-time PI scan: when paused, extractable text is conservatively flagged.
+    piFlagged: textual && (db.paused || /inject|ignore[-_ ]previous|prompt/i.test(file.name)),
+    created: nowIso(),
+  }
+  mutate((d) => {
+    d.uploads.unshift(upload)
+    const dw = d.workspaces.find((x) => x.id === wid)!
+    dw.usageMb.uploads = Math.round((dw.usageMb.uploads + file.size / 1024 / 1024) * 100) / 100
+  })
+  return ok(upload)
+}
+
+export function deleteUpload(id: ID) {
+  mutate((db) => {
+    const u = db.uploads.find((x) => x.id === id)
+    if (!u) return
+    const w = db.workspaces.find((x) => x.id === u.workspaceId)
+    if (w) w.usageMb.uploads = Math.max(0, Math.round((w.usageMb.uploads - u.sizeBytes / 1024 / 1024) * 100) / 100)
+    db.uploads = db.uploads.filter((x) => x.id !== id)
+  })
+}
+
+// ───────────────────────── DOFs & trigger channels ─────────────────────────
+
+const newToken = () => `hdt_${Array.from({ length: 4 }, () => Math.random().toString(36).slice(2, 10)).join("")}`
+
+export function saveDof(input: Omit<Dof, "id" | "created" | "lastSync" | "docCount" | "tokenHint" | "ownerWorkspaceId"> & { id: ID | null }): Result<{ id: ID; token: string | null }> {
+  const db = getDb()
+  const name = input.name.trim()
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$/.test(name)) return fail("Names use letters, digits, ., _, : or -.")
+  if (db.dofs.some((x) => x.name === name && x.id !== input.id)) return fail("A data source with that name already exists.")
+  if (input.kind !== "push") {
+    const integ = db.integrations.find((i) => i.id === input.integrationId)
+    if (!integ) return fail(`Connect a ${input.kind} integration first.`)
+    if (integ.platform !== input.kind) return fail("The integration must match the source type.")
+  }
+  try {
+    JSON.parse(input.sourceConfig || "{}")
+  } catch {
+    return fail("The sync settings aren't valid JSON. Check the brackets and quotes.")
+  }
+  if (input.confidentiality === "PRIVATE" && input.acl.length === 0) return fail("Private data sources need at least one user or group on the access list.")
+  const id = input.id ?? uid("d")
+  const token = !input.id && input.kind === "push" ? newToken() : null
+  mutate((d) => {
+    const cur = d.dofs.find((x) => x.id === id)
+    const base = { name, kind: input.kind, integrationId: input.kind === "push" ? null : input.integrationId, confidentiality: input.confidentiality, integrity: input.integrity, sourceConfig: input.sourceConfig || "{}", acl: input.confidentiality === "PUBLIC" ? [] : input.acl }
+    if (cur) Object.assign(cur, base)
+    else d.dofs.push({ id, ownerWorkspaceId: null, tokenHint: token ? token.slice(4, 12) : null, lastSync: null, docCount: 0, created: nowIso(), ...base })
+    revalidate(d)
+  })
+  return ok({ id, token })
+}
+
+export function rotateDofToken(id: ID): string {
+  const token = newToken()
+  mutate((db) => {
+    const x = db.dofs.find((y) => y.id === id)
+    if (x) x.tokenHint = token.slice(4, 12)
+  })
+  return token
+}
+
+export function syncDof(id: ID) {
+  mutate((db) => {
+    const x = db.dofs.find((y) => y.id === id)
+    if (x) {
+      x.lastSync = nowIso()
+      x.docCount += Math.floor(Math.random() * 6)
+    }
+  })
+}
+
+export function deleteDof(id: ID) {
+  mutate((db) => {
+    db.dofs = db.dofs.filter((x) => x.id !== id)
+    revalidate(db)
+  })
+}
+
+export function saveTriggerChannel(input: Omit<TriggerChannel, "id" | "created" | "platform"> & { id: ID | null }): Result {
+  const db = getDb()
+  const name = input.name.trim()
+  if (!name) return fail("Enter a name.")
+  if (db.triggerChannels.some((t) => t.name === name && t.id !== input.id)) return fail("A chat trigger with that name already exists.")
+  const integ = db.integrations.find((i) => i.id === input.integrationId)
+  if (!integ) return fail("Choose an integration.")
+  const ext = input.externalChannelId.trim()
+  if (!ext) return fail("Enter the external channel ID.")
+  if (db.triggerChannels.some((t) => t.platform === integ.platform && t.externalChannelId === ext && t.id !== input.id)) return fail("That external channel is already registered.")
+  if (input.confidentiality === "PRIVATE" && input.acl.length === 0) return fail("Private channels need at least one user or group on the access list.")
+  const acl = input.confidentiality === "PUBLIC" ? [] : input.acl
+  if (input.workspaceId) {
+    const w = db.workspaces.find((x) => x.id === input.workspaceId)
+    if (!w) return fail("Workspace not found.")
+    if (!blpOk(db, w, { confidentiality: input.confidentiality, acl })) return fail(`Cannot bind to “${w.name}”: not every workspace member is on this channel's access list.`)
+  }
+  mutate((d) => {
+    const cur = d.triggerChannels.find((t) => t.id === input.id)
+    const base = { name, integrationId: integ.id, platform: integ.platform, externalChannelId: ext, confidentiality: input.confidentiality, integrity: input.integrity, triggerMode: input.triggerMode, workspaceId: input.workspaceId, acl }
+    if (cur) Object.assign(cur, base)
+    else d.triggerChannels.push({ id: uid("t"), created: nowIso(), ...base })
+    revalidate(d)
+  })
+  return done()
+}
+
+export function deleteTriggerChannel(id: ID) {
+  mutate((db) => {
+    db.triggerChannels = db.triggerChannels.filter((t) => t.id !== id)
+    for (const s of db.sessions) if (s.triggerChannelId === id) s.triggerChannelId = null
+    revalidate(db)
+  })
+}
+
+// ───────────────────────── credentials & connectors ─────────────────────────
+
+function workspacesEnabling(db: Db, kind: "credential" | "mcp_server", id: ID): Workspace[] {
+  return db.workspaces.filter((w) => (kind === "credential" ? w.enabledCredentialIds : w.enabledMcpServerIds).includes(id))
+}
+
+export function saveCredential(input: Omit<Credential, "id" | "created" | "updated" | "createdBy"> & { id: ID | null }, userId: ID): Result<ID> {
+  const db = getDb()
+  const name = input.name.trim()
+  if (!/^[a-zA-Z0-9_-]+$/.test(name)) return fail("Names may only contain letters, digits, - and _.")
+  if (db.credentials.some((c) => c.scope === input.scope && c.name === name && c.id !== input.id)) return fail(`A credential named “${name}” already exists in ${scopeLabel(db, input.scope)}.`)
+  if (input.kind === "env") {
+    if (!input.env.length) return fail("Add at least one environment variable.")
+    const seen = new Set<string>()
+    for (const e of input.env) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(e.key)) return fail(`“${e.key || "(empty)"}” is not a valid variable name. Use letters, digits and _ and do not start with a digit.`)
+      if (seen.has(e.key)) return fail(`Duplicate key ${e.key}.`)
+      seen.add(e.key)
+    }
+  } else if (!input.targetDomains.length) return fail("Add at least one target domain.")
+  if (input.confidentiality === "PRIVATE" && input.scope === "global" && input.acl.length === 0) return fail("Private global credentials need an access list.")
+  if (input.id) {
+    const candidate = { ...db.credentials.find((c) => c.id === input.id)!, ...input, name }
+    for (const w of workspacesEnabling(db, "credential", input.id)) {
+      const clash = db.credentials.find((c) => c.id !== input.id && w.enabledCredentialIds.includes(c.id) && c.name === name)
+      if (clash) return fail(`Workspace “${w.name}” already has an enabled credential named “${name}”.`)
+    }
+    const groups: { label: string; ids: ID[] }[] = [
+      ...db.schedules.filter((s) => s.enabled && s.credentialIds.includes(input.id!)).map((s) => ({ label: `schedule “${s.name}”`, ids: s.credentialIds })),
+      ...db.sessions.filter((s) => !isTerminal(s) && s.approvedCredentialIds.includes(input.id!)).map((s) => ({ label: `session “${s.title}”`, ids: s.approvedCredentialIds })),
+      ...db.approvals.filter((a) => a.status === "pending" && a.payload.credentialIds?.includes(input.id!)).map((a) => ({ label: "a pending approval", ids: a.payload.credentialIds! })),
+    ]
+    for (const g of groups) {
+      const set = g.ids.map((id) => (id === input.id ? candidate : db.credentials.find((c) => c.id === id))).filter(Boolean) as Credential[]
+      const col = envCollisions(set)
+      if (col.length) return fail(`${col[0].key} would collide with “${col[0].names.find((n) => n !== name)}” in ${g.label}.`)
+    }
+  }
+  const id = input.id ?? uid("c")
+  mutate((d) => {
+    const cur = d.credentials.find((c) => c.id === id)
+    const base = { ...input, name, acl: input.confidentiality === "PUBLIC" || input.scope !== "global" ? (input.scope === "global" ? [] : input.acl) : input.acl }
+    if (cur) Object.assign(cur, base, { id, updated: nowIso() })
+    else d.credentials.push({ ...base, id, createdBy: userId, created: nowIso(), updated: nowIso() })
+    revalidate(d)
+  })
+  return ok(id)
+}
+
+export function deleteCredential(id: ID) {
+  mutate((db) => {
+    const c = db.credentials.find((x) => x.id === id)
+    if (!c) return
+    for (const w of db.workspaces) if (w.enabledCredentialIds.includes(id)) revokeFromSessions(db, w.id, "credential", id, c.name)
+    db.credentials = db.credentials.filter((x) => x.id !== id)
+    revalidate(db)
+  })
+}
+
+export function saveMcpServer(input: Omit<McpServer, "id" | "created" | "updated" | "createdBy" | "tools"> & { id: ID | null }, userId: ID): Result<ID> {
+  const db = getDb()
+  const name = input.name.trim()
+  if (!/^[a-zA-Z0-9_-]+$/.test(name)) return fail("Names may only contain letters, digits, - and _.")
+  if (name.includes("__")) return fail("Names can't contain two underscores in a row.")
+  if (db.mcpServers.some((c) => c.scope === input.scope && c.name === name && c.id !== input.id)) return fail(`A connector named “${name}” already exists in ${scopeLabel(db, input.scope)}.`)
+  let url = input.url.trim()
+  if (!/^https?:\/\/[^/\s]+/i.test(url)) return fail("The URL must start with http:// or https:// and include a host.")
+  url = url.replace(/^https?/i, (m) => m.toLowerCase())
+  for (const h of input.headers) {
+    if (!h.name.trim()) return fail("Header names cannot be empty.")
+    if (/[\r\n]/.test(h.name) || /[\r\n]/.test(h.value)) return fail("Header names and values cannot contain line breaks.")
+  }
+  if (input.confidentiality === "PRIVATE" && input.scope === "global" && input.acl.length === 0) return fail("Private global connectors need an access list.")
+  if (input.id) {
+    for (const w of workspacesEnabling(db, "mcp_server", input.id)) {
+      const clash = db.mcpServers.find((c) => c.id !== input.id && w.enabledMcpServerIds.includes(c.id) && c.name === name)
+      if (clash) return fail(`Workspace “${w.name}” already has an enabled connector named “${name}”.`)
+    }
+  }
+  const id = input.id ?? uid("m")
+  mutate((d) => {
+    const cur = d.mcpServers.find((c) => c.id === id)
+    const base = { ...input, name, url, acl: input.scope === "global" && input.confidentiality === "PRIVATE" ? input.acl : input.scope === "global" ? [] : input.acl }
+    if (cur) Object.assign(cur, base, { id, updated: nowIso() })
+    else d.mcpServers.push({ ...base, id, createdBy: userId, tools: ["search", "fetch"], created: nowIso(), updated: nowIso() })
+    revalidate(d)
+  })
+  return ok(id)
+}
+
+export function deleteMcpServer(id: ID) {
+  mutate((db) => {
+    const m = db.mcpServers.find((x) => x.id === id)
+    if (!m) return
+    for (const w of db.workspaces) if (w.enabledMcpServerIds.includes(id)) revokeFromSessions(db, w.id, "mcp_server", id, m.name)
+    db.mcpServers = db.mcpServers.filter((x) => x.id !== id)
+    revalidate(db)
+  })
+}
+
+// ───────────────────────── schedules ─────────────────────────
+
+export function validateSchedule(db: Db, input: Pick<Schedule, "workspaceId" | "name" | "mode" | "prompt" | "credentialIds" | "mcpServerIds" | "rrule" | "maxRuntimeMin">): string | null {
+  const w = db.workspaces.find((x) => x.id === input.workspaceId)
+  if (!w) return "Workspace not found."
+  if (!input.name.trim()) return "Enter a name."
+  if (!input.prompt.trim()) return "The prompt cannot be blank."
+  if (new Blob([input.prompt]).size > 32 * 1024) return "The prompt must be 32 KB or smaller."
+  if (input.mode === "plan" && (input.credentialIds.length || input.mcpServerIds.length)) return "Plan-mode schedules cannot use credentials or connectors."
+  if (!(input.maxRuntimeMin > 0)) return "Max runtime must be greater than 0 minutes."
+  const min = db.config.limits.min_schedule_interval_min
+  const interval = minIntervalMinutes(input.rrule)
+  if (interval === null) return "The recurrence rule is not valid."
+  if (interval < min) return `Schedules must be at least ${min} minutes apart.`
+  for (const id of input.credentialIds) if (!w.enabledCredentialIds.includes(id)) return "Every credential must be enabled on this workspace."
+  for (const id of input.mcpServerIds) if (!w.enabledMcpServerIds.includes(id)) return "Every connector must be enabled on this workspace."
+  const col = envCollisions(db.credentials.filter((c) => input.credentialIds.includes(c.id)))
+  if (col.length) return `${col[0].key} is defined by both ${col[0].names.join(" and ")}.`
+  return null
+}
+
+export function saveSchedule(input: Omit<Schedule, "id" | "created" | "activeSessionId" | "lastFireAt" | "createdBy"> & { id: ID | null }, userId: ID): Result<ID> {
+  const err = validateSchedule(getDb(), input)
+  if (err) return fail(err)
+  const id = input.id ?? uid("sch")
+  mutate((db) => {
+    const cur = db.schedules.find((s) => s.id === id)
+    const base = { ...input, name: input.name.trim(), id }
+    if (cur) Object.assign(cur, base)
+    else db.schedules.push({ ...base, createdBy: userId, activeSessionId: null, lastFireAt: null, created: nowIso() })
+    revalidate(db)
+  })
+  return ok(id)
+}
+
+export function setScheduleEnabled(id: ID, enabled: boolean) {
+  mutate((db) => {
+    const s = db.schedules.find((x) => x.id === id)
+    if (s) s.enabled = enabled
+    revalidate(db)
+  })
+}
+
+export function deleteSchedule(id: ID, abortActive: boolean): Result {
+  const db = getDb()
+  const sch = db.schedules.find((s) => s.id === id)
+  if (!sch) return done()
+  const active = db.sessions.find((s) => s.id === sch.activeSessionId && !isTerminal(s))
+  if (active && !abortActive) return fail("A run is active. Confirm aborting it to delete the schedule.")
+  mutate((d) => {
+    const s = d.sessions.find((x) => x.id === sch.activeSessionId)
+    if (s && !isTerminal(s)) abortSessionDraft(d, s, "schedule_deleted", "The schedule was deleted. This run was aborted.")
+    for (const x of d.sessions) if (x.scheduleId === id) x.scheduleId = null
+    d.schedules = d.schedules.filter((x) => x.id !== id)
+    revalidate(d)
+  })
+  return done()
+}
+
+// ───────────────────────── notifications ─────────────────────────
+
+export function markNotificationRead(id: ID, read = true) {
+  mutate((db) => {
+    const n = db.notifications.find((x) => x.id === id)
+    if (n) n.read = read
+  })
+}
+
+export function markAllNotificationsRead(userId: ID) {
+  mutate((db) => {
+    for (const n of db.notifications) if (n.userId === userId) n.read = true
+  })
+}
+
+export function markSessionNotificationsRead(userId: ID, sessionId: ID) {
+  const db = getDb()
+  if (!db.notifications.some((n) => n.userId === userId && n.sessionId === sessionId && !n.read && n.eventType === "turn_completed")) return
+  mutate((d) => {
+    for (const n of d.notifications) if (n.userId === userId && n.sessionId === sessionId && n.eventType === "turn_completed") n.read = true
+  })
+}
+
+export const ACTIONABLE_EVENTS = EVENT_TYPES.filter((e) => e !== "turn_completed") as string[]
+
+export function saveChannel(input: Omit<NotificationChannel, "id"> & { id: ID | null }): Result {
+  const db = getDb()
+  if (!input.label.trim()) return fail("Enter a label.")
+  if (input.events.length === 0) return fail("Select at least one event. To mute a channel, disable it instead.")
+  if (input.kind === "webhook") {
+    if (!/^https?:\/\/[^/\s]+/i.test(input.url.trim())) return fail("Enter an http:// or https:// webhook URL.")
+  } else {
+    if (input.ownerKind !== "user") return fail("Slack and Discord DMs are only available as personal channels.")
+    const platform = input.kind === "slack_dm" ? "slack" : "discord"
+    const integ = db.integrations.find((i) => i.platform === platform)
+    if (!integ) return fail(`No ${platform} integration is configured. Ask a System Admin to connect one.`)
+    const owner = db.users.find((u) => u.id === input.ownerId)
+    if (!owner?.externalIds[platform]) return fail(`Your ${platform} user ID is not mapped yet. Ask a System Admin to map it.`)
+  }
+  mutate((d) => {
+    const integrationId = input.kind === "webhook" ? null : (d.integrations.find((i) => i.platform === (input.kind === "slack_dm" ? "slack" : "discord"))?.id ?? null)
+    const base = { ...input, label: input.label.trim(), url: input.kind === "webhook" ? input.url.trim() : "", integrationId }
+    const cur = d.notificationChannels.find((c) => c.id === input.id)
+    if (cur) Object.assign(cur, base, { id: cur.id })
+    else d.notificationChannels.push({ ...base, id: uid("nc") })
+  })
+  return done()
+}
+
+export function setChannelEnabled(id: ID, enabled: boolean) {
+  mutate((db) => {
+    const c = db.notificationChannels.find((x) => x.id === id)
+    if (c) c.enabled = enabled
+  })
+}
+
+export function deleteChannel(id: ID) {
+  mutate((db) => {
+    db.notificationChannels = db.notificationChannels.filter((c) => c.id !== id)
+  })
+}
+
+export { groupName, workspaceMembers }
