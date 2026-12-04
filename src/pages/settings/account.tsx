@@ -10,6 +10,7 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { ChannelsManager } from "@/components/channels"
 import { FieldBlock } from "@/components/editors"
 import { CredentialsManager, McpManager } from "@/components/resources"
+import { SshKeysList } from "@/components/ssh"
 import { Callout, EmptyState, IconBtn, PageHeader, Pill, Row, Rows, Section, toastResult, PLATFORM_NAME } from "@/components/shared"
 import { addPasskey, deleteWorkspace, logout, removePasskey, removePassword, renamePasskey, revokeConsoleSession, revokeOtherConsoleSessions, setPassword } from "@/lib/actions"
 import { fullTime, mb, relTime } from "@/lib/format"
@@ -17,6 +18,7 @@ import { isSysAdmin, isWorkspaceAdmin, myWorkspaces } from "@/lib/perms"
 import { confirm, useDb, useMe } from "@/lib/store"
 import type { Scope, Workspace } from "@/lib/types"
 import { openNewWorkspace } from "@/lib/ui"
+import { diskUsedMb, sshEndpoint } from "@/lib/ssh"
 import { cn } from "@/lib/utils"
 
 function Profile() {
@@ -301,6 +303,25 @@ function Security() {
   )
 }
 
+function SshKeys() {
+  const db = useDb()
+  const me = useMe()
+  return (
+    <>
+      <PageHeader title="SSH keys" description="Public keys you use to connect to your workspaces with SSH, SFTP or a code editor. Each workspace shows the exact command under SSH & SFTP." />
+      {!sshEndpoint(db) && (
+        <div className="mb-5">
+          <Callout tone="amber">SSH is turned off on this hortus server, so these keys can't be used right now.</Callout>
+        </div>
+      )}
+      <Section>
+        <SshKeysList userId={me.id} />
+      </Section>
+      <p className="text-xs text-muted-foreground">Deleting a key immediately disconnects every SSH connection that signed in with it. You may be asked for your password or passkey again before adding a key.</p>
+    </>
+  )
+}
+
 function Notifications() {
   const me = useMe()
   const missing = (["slack", "discord"] as const).filter((p) => !me.externalIds[p])
@@ -364,7 +385,7 @@ export async function confirmDeleteWorkspace(db: ReturnType<typeof useDb>, w: Wo
     description: (
       <>
         <p>
-          All files ({mb(w.usageMb.workspace + w.usageMb.cache + w.usageMb.uploads)}), uploads, session history, logs{schedules ? `, ${schedules} schedule${schedules === 1 ? "" : "s"}` : ""} and settings of this workspace are permanently deleted.
+          All files ({mb(diskUsedMb(w))}), uploads, session history, logs{schedules ? `, ${schedules} schedule${schedules === 1 ? "" : "s"}` : ""} and settings of this workspace are permanently deleted.
         </p>
         {active > 0 && (
           <p className="rounded-lg border border-rose-600/30 bg-rose-500/10 px-3 py-2 text-rose-900 dark:text-rose-200">
@@ -395,7 +416,7 @@ function Workspaces() {
   const group = myWorkspaces(db, me).filter((w) => w.ownerKind === "group")
   const max = db.config.limits.max_personal_workspaces_per_user
   const row = (w: Workspace, canDelete: boolean) => {
-    const used = w.usageMb.workspace + w.usageMb.cache + w.usageMb.uploads
+    const used = diskUsedMb(w)
     const sessions = db.sessions.filter((s) => s.workspaceId === w.id).length
     return (
       <li key={w.id} className="flex items-center gap-3 px-4 py-3">
@@ -456,6 +477,8 @@ export function AccountSection({ section }: { section: string }) {
       return <Profile />
     case "security":
       return <Security />
+    case "ssh-keys":
+      return <SshKeys />
     case "notifications":
       return <Notifications />
     case "appearance":

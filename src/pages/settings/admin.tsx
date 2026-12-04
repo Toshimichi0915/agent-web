@@ -1,7 +1,7 @@
 import * as React from "react"
 import { Link } from "react-router"
 import { toast } from "sonner"
-import { BlocksIcon, CirclePauseIcon, CirclePlayIcon, DatabaseIcon, HashIcon, PencilIcon, PlusIcon, RefreshCwIcon, RotateCwIcon, SettingsIcon, TicketIcon, Trash2Icon, UserIcon, UsersIcon } from "lucide-react"
+import { BlocksIcon, CirclePauseIcon, KeyRoundIcon, SquareTerminalIcon, CirclePlayIcon, DatabaseIcon, HashIcon, PencilIcon, PlusIcon, RefreshCwIcon, RotateCwIcon, SettingsIcon, TicketIcon, Trash2Icon, UserIcon, UsersIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -14,6 +14,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea"
 import { AclEditor, CidrEditor, ConfidentialityField, DnsZoneEditor, FieldBlock, StringListEditor, validateCidr } from "@/components/editors"
 import { CredentialsManager, McpManager } from "@/components/resources"
+import { SshKeysList, SshSandboxesList } from "@/components/ssh"
 import { Callout, CommitInput, ConfBadge, CopyButton, EmptyState, IntegrityBadge, Mono, PageHeader, Pill, Row, RowMenu, Rows, Section, SecretInput, toastResult } from "@/components/shared"
 import {
   addGroupMember,
@@ -46,6 +47,7 @@ import { fullTime, mb, nowIso, relTime, usd, resetTime } from "@/lib/format"
 import { aclUsers, dailyUsage, groupName, ownerLabel, userName } from "@/lib/perms"
 import { confirm, useDb, useMe } from "@/lib/store"
 import type { Confidentiality, Dof, DofKind, Group, HortusConfig, ID, Integration, Integrity, Platform, Principal, Role, TriggerChannel, TriggerMode, User } from "@/lib/types"
+import { diskUsedMb, liveSshSandboxes, sshEndpoint } from "@/lib/ssh"
 import { cn } from "@/lib/utils"
 import { confirmDeleteWorkspace } from "./account"
 import { AiModels } from "./providers"
@@ -101,6 +103,7 @@ function Overview() {
   const waitingApproval = db.approvals.filter((a) => a.status === "pending").length
   const invalid = db.workspaces.filter((w) => w.configInvalid)
   const lowDisk = db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb
+  const sshOpen = liveSshSandboxes(db, (v) => v.connections > 0).length
   const rows = db.usageDaily.filter((u) => u.bucket === "global").sort((a, b) => a.day.localeCompare(b.day)).slice(-14)
   const max = Math.max(1, ...rows.map((r) => r.usd))
   const top = db.workspaces
@@ -124,7 +127,7 @@ function Overview() {
             <ul className="list-disc space-y-0.5 pl-5">
               <li>No new model calls are made; running turns stop at their next step.</li>
               <li>New sessions, replies, scheduled runs and chat triggers are refused.</li>
-              <li>Files, settings and the Console stay available.</li>
+              <li>Files, settings, the Console and SSH connections stay available.</li>
             </ul>
           </>
         ),
@@ -162,10 +165,11 @@ function Overview() {
       </Section>
 
       <Section>
-        <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
           {[
             { k: "Running sessions", v: `${running} of ${db.config.vm.max_concurrent}`, sub: "sandboxes in use" },
             { k: "Pending approvals", v: String(waitingApproval), sub: "across all workspaces" },
+            { k: "SSH sandboxes", v: `${sshOpen} of ${db.config.vm.max_shell}`, sub: sshEndpoint(db) ? "with open connections" : "SSH server is off" },
             { k: "Active users", v: String(db.users.filter((u) => !u.disabled).length), sub: `${db.workspaces.length} workspaces` },
             { k: "Server free disk", v: mb(db.hostFreeDiskMb), sub: lowDisk ? "below the minimum — sessions can't start" : `minimum ${mb(db.config.workspaces.min_free_disk_mb)}`, warn: lowDisk },
           ].map((s) => (
@@ -224,6 +228,10 @@ function Overview() {
             </div>
           )}
         </div>
+      </Section>
+
+      <Section title="SSH sandboxes" description="Private sandboxes of people working on a workspace through SSH, SFTP or a code editor. Idle ones shut down on their own after a few minutes.">
+        <SshSandboxesList />
       </Section>
 
       {invalid.length > 0 && (
@@ -307,6 +315,7 @@ function Users() {
   const db = useDb()
   const me = useMe()
   const [ext, setExt] = React.useState<User | null>(null)
+  const [keysOf, setKeysOf] = React.useState<User | null>(null)
   const [reveal, setReveal] = React.useState<React.ComponentProps<typeof RevealDialog>["data"]>(null)
 
   const disable = async (u: User) => {
@@ -321,6 +330,7 @@ function Users() {
             <ul className="list-disc space-y-0.5 pl-5">
               <li>Sessions they are driving are aborted or handed back as “waiting”.</li>
               {personal > 0 && <li>Sessions in their {personal} personal workspace{personal === 1 ? "" : "s"} are aborted.</li>}
+              <li>Their SSH connections are closed and their SSH keys stop working.</li>
               <li>Their pending approvals are voided. Their data is kept.</li>
             </ul>
           </>
@@ -369,6 +379,7 @@ function Users() {
             {db.users.map((u) => {
               const groups = db.groups.filter((g) => g.members.some((m) => m.userId === u.id))
               const pk = db.passkeys.filter((p) => p.userId === u.id).length
+              const sk = db.sshKeys.filter((k) => k.userId === u.id).length
               const ids = Object.keys(u.externalIds)
               return (
                 <TableRow key={u.id} className={cn(u.disabled && "text-muted-foreground")}>
@@ -385,11 +396,14 @@ function Users() {
                     </p>
                   </TableCell>
                   <TableCell className="hidden text-[0.8125rem] whitespace-normal md:table-cell">{groups.length ? groups.map((g) => `${g.name}${g.members.find((m) => m.userId === u.id)?.isAdmin ? " (admin)" : ""}`).join(", ") : <span className="text-muted-foreground">—</span>}</TableCell>
-                  <TableCell className="hidden text-[0.8125rem] lg:table-cell">{[u.hasPassword && "Password", pk > 0 && `${pk} passkey${pk === 1 ? "" : "s"}`].filter(Boolean).join(" + ") || "None"}</TableCell>
+                  <TableCell className="hidden text-[0.8125rem] lg:table-cell">{[u.hasPassword && "Password", pk > 0 && `${pk} passkey${pk === 1 ? "" : "s"}`, sk > 0 && `${sk} SSH key${sk === 1 ? "" : "s"}`].filter(Boolean).join(" + ") || "None"}</TableCell>
                   <TableCell>
                     <RowMenu label={`Actions for ${u.username}`}>
                       <DropdownMenuItem onSelect={() => setExt(u)}>
                         <PencilIcon /> Linked chat accounts
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => setKeysOf(u)}>
+                        <KeyRoundIcon /> SSH keys
                       </DropdownMenuItem>
                       <DropdownMenuItem onSelect={() => void role(u, u.role === "system_admin" ? "member" : "system_admin")}>
                         <UserIcon /> {u.role === "system_admin" ? "Remove System Admin role" : "Make System Admin"}
@@ -411,6 +425,15 @@ function Users() {
       </div>
       <p className="mt-2 text-xs text-muted-foreground">Users can't be deleted, only disabled, so that session history keeps its author.</p>
       <ExternalIdsDialog user={ext} onClose={() => setExt(null)} />
+      <Dialog open={!!keysOf} onOpenChange={(o) => !o && setKeysOf(null)}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>SSH keys of {keysOf?.username}</DialogTitle>
+            <DialogDescription>Delete a key if it may be lost or stolen. Every SSH connection that signed in with it is closed immediately. Only {keysOf?.username} can add keys.</DialogDescription>
+          </DialogHeader>
+          {keysOf && <SshKeysList userId={keysOf.id} asAdmin />}
+        </DialogContent>
+      </Dialog>
       <RevealDialog data={reveal} onClose={() => setReveal(null)} />
     </>
   )
@@ -789,7 +812,7 @@ function AdminWorkspaces() {
     <>
       <PageHeader
         title="Workspaces"
-        description="Every workspace on this instance. You can create and delete them and set their quota, daily ceiling and network rules; you only see sessions and files of workspaces you belong to."
+        description="Every workspace on this instance. You can create and delete them and set their quota, daily ceiling, network and SSH rules; you only see sessions and files of workspaces you belong to."
         actions={
           <Button onClick={() => setOpen(true)}>
             <PlusIcon /> New workspace
@@ -810,7 +833,7 @@ function AdminWorkspaces() {
           </TableHeader>
           <TableBody>
             {db.workspaces.map((w) => {
-              const used = w.usageMb.workspace + w.usageMb.cache + w.usageMb.uploads
+              const used = diskUsedMb(w)
               const pct = (used / w.quotaMb) * 100
               return (
                 <TableRow key={w.id}>
@@ -821,6 +844,7 @@ function AdminWorkspaces() {
                       </Link>
                       {w.configInvalid && <Pill tone="amber">Needs setup</Pill>}
                       {w.egressAllowCidrs.length > 0 && <Pill>Internal network</Pill>}
+                      {!w.sshEnabled ? <Pill>SSH off</Pill> : w.sshAllowInternalEgress && <Pill>SSH reaches internal network</Pill>}
                     </div>
                     <p className="text-xs text-muted-foreground">{w.ownerKind === "group" ? `Group · ${ownerLabel(db, w)}` : `Personal · ${ownerLabel(db, w)}`}</p>
                   </TableCell>
@@ -845,6 +869,11 @@ function AdminWorkspaces() {
                       <DropdownMenuItem asChild>
                         <Link to={`/settings/workspace/${w.id}/network`}>
                           <SettingsIcon /> Network rules
+                        </Link>
+                      </DropdownMenuItem>
+                      <DropdownMenuItem asChild>
+                        <Link to={`/settings/workspace/${w.id}/ssh`}>
+                          <SquareTerminalIcon /> SSH access
                         </Link>
                       </DropdownMenuItem>
                       <DropdownMenuSeparator />
@@ -1737,6 +1766,7 @@ function System() {
           </Row>
         </Rows>
       </Section>
+      <SshServer />
       <Section title="Sandboxes" description="Every session runs in its own isolated sandbox. Set how big each one is and how many may run at once.">
         <Rows>
           <NumRow id="v-cpus" label="CPU cores per sandbox" value={c.vm.cpus} min={1} max={64} restart onSet={(x, n) => (x.vm.cpus = n)} />
@@ -1746,6 +1776,8 @@ function System() {
           <NumRow id="v-login" label="Secure browsers at once" description="Used when someone saves a browser login as a credential." value={c.vm.max_login} min={0} max={64} restart onSet={(x, n) => (x.vm.max_login = n)} />
           <NumRow id="v-inspect" label="Diff viewers at once" description="Used by the Files → Changes tab." value={c.vm.max_inspect} min={0} max={64} restart onSet={(x, n) => (x.vm.max_inspect = n)} />
           <NumRow id="v-inspect-idle" label="Diff viewer idle timeout" suffix="s" value={c.vm.inspect_idle_timeout_s} min={5} restart onSet={(x, n) => (x.vm.inspect_idle_timeout_s = n)} />
+          <NumRow id="v-shell" label="SSH sandboxes at once" description="One per person and workspace while connected. Idle ones are shut down first to make room." value={c.vm.max_shell} min={0} max={256} restart onSet={(x, n) => (x.vm.max_shell = n)} />
+          <NumRow id="v-shell-idle" label="Keep idle SSH sandboxes for" description="After the last SSH connection closes, so reconnecting is quick." suffix="min" value={c.vm.shell_idle_timeout_min} min={1} restart onSet={(x, n) => (x.vm.shell_idle_timeout_min = n)} />
           <NumRow id="v-idle" label="Put idle sandboxes to sleep after" description="The session stays open; its sandbox wakes up again on the next message." suffix="min" value={c.vm.idle_timeout_min} min={1} restart onSet={(x, n) => (x.vm.idle_timeout_min = n)} />
           <NumRow id="v-boot" label="Boot timeout" suffix="s" value={c.vm.boot_timeout_s} min={5} restart onSet={(x, n) => (x.vm.boot_timeout_s = n)} />
           <TextRow id="v-img" label="Sandbox image directory" value={c.vm.image_dir} restart onSet={(x, v) => (x.vm.image_dir = v)} />
@@ -1760,6 +1792,71 @@ function System() {
         </Rows>
       </Section>
     </>
+  )
+}
+
+const isLoopback = (listen: string) => /^(127\.|localhost|\[::1\]|::1)/.test(listen)
+
+function SshServer() {
+  const db = useDb()
+  const s = db.config.ssh
+  const saved = () => toast.success("Saved")
+  // Remember the address so turning SSH off and on again keeps a custom one.
+  const [lastListen, setLastListen] = React.useState(s.listen ?? "0.0.0.0:2222")
+  const setListen = (x: HortusConfig, v: string) => {
+    x.ssh.listen = v
+    if (!isLoopback(v)) x.ssh.proxy_protocol = false // only safe when nothing outside this machine can connect directly
+  }
+  const setOn = (on: boolean) => {
+    if (!on && s.listen) setLastListen(s.listen)
+    updateConfig((x) => void (x.ssh.listen = on ? lastListen : null))
+    saved()
+  }
+  return (
+    <Section title="SSH server" description="Lets members connect to their workspaces with SSH, SFTP and code editors. Each connection runs in a private sandbox with no hortus credentials.">
+      <Rows>
+        <Row
+          label={
+            <span className="flex flex-wrap items-center gap-2">
+              Allow SSH connections <Restart />
+            </span>
+          }
+          htmlFor="ssh-on"
+          description="Workspace Admins can still turn SSH off for individual workspaces."
+        >
+          <Switch id="ssh-on" checked={!!s.listen} onCheckedChange={setOn} />
+        </Row>
+        {s.listen && (
+          <>
+            <TextRow id="ssh-listen" label="Listen address" description="Address and port the SSH server accepts connections on." value={s.listen} restart onSet={setListen} />
+            <TextRow id="ssh-public" label="Address shown to users" description="Leave empty to use the Console's host name with the port above. Set it when users reach SSH through another host or port." value={s.public_host ?? ""} allowEmpty placeholder="ssh.example.net:22" restart onSet={(x, v) => (x.ssh.public_host = v.trim() || null)} />
+            <Row
+              label={
+                <span className="flex flex-wrap items-center gap-2">
+                  Behind a TCP proxy <Restart />
+                </span>
+              }
+              htmlFor="ssh-proxy"
+              description={isLoopback(s.listen) ? "Turn on when a load balancer forwards SSH with the PROXY protocol, so rate limits and the connection list see real client addresses." : "Only available when the listen address is on this machine (such as 127.0.0.1:2222), so outsiders can't fake their address."}
+            >
+              <Switch id="ssh-proxy" checked={s.proxy_protocol && isLoopback(s.listen)} disabled={!isLoopback(s.listen)} onCheckedChange={(on) => (updateConfig((x) => void (x.ssh.proxy_protocol = on)), saved())} />
+            </Row>
+            <NumRow id="ssh-ka" label="Check that clients are alive every" description={`Connections from computers that went to sleep or lost network are closed after ${s.keepalive_count_max} missed checks.`} suffix="s" value={s.keepalive_interval_s} min={5} restart onSet={(x, n) => (x.ssh.keepalive_interval_s = n)} />
+            <Row label="Server fingerprint" description="Users compare this with what their SSH client shows the first time they connect.">
+              <span className="max-w-64 truncate font-mono text-xs text-muted-foreground" title={db.sshHostKeyFingerprint}>
+                {db.sshHostKeyFingerprint}
+              </span>
+              <CopyButton text={db.sshHostKeyFingerprint} label="Copy fingerprint" />
+            </Row>
+          </>
+        )}
+      </Rows>
+      {s.listen && isLoopback(s.listen) && !s.public_host && !s.proxy_protocol && (
+        <div className="mt-3">
+          <Callout tone="amber">The SSH server only listens on this machine, so the commands shown to users won't work from their computers. Set “Address shown to users”, put a TCP proxy in front, or listen on 0.0.0.0.</Callout>
+        </div>
+      )}
+    </Section>
   )
 }
 

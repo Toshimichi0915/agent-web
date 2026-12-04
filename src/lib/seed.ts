@@ -15,7 +15,7 @@ import type {
   Workspace,
 } from "./types"
 
-export const DB_VERSION = 10
+export const DB_VERSION = 13
 
 const f = (name: string, content: string, modifiedAgo = 2 * DAY): FsNode => ({
   name,
@@ -176,6 +176,8 @@ function ws(p: Partial<Workspace> & Pick<Workspace, "id" | "name" | "ownerKind" 
     egressAllowCidrs: [],
     alwaysEnableGateC: false,
     approvalPolicy: "actor_or_admin",
+    sshEnabled: true,
+    sshAllowInternalEgress: false,
     maxDailyUsd: 20,
     dailyUsd: 20,
     defaultSessionUsd: null,
@@ -187,6 +189,7 @@ function ws(p: Partial<Workspace> & Pick<Workspace, "id" | "name" | "ownerKind" 
     enabledCredentialIds: [],
     enabledMcpServerIds: [],
     usageMb: { workspace: 420, cache: 880, uploads: 12 },
+    sshHomesMb: {},
     files: d("workspace", [f("README.md", "# scratch\n\nPersonal experiments.\n")]),
     repos: [],
     ...p,
@@ -737,6 +740,7 @@ function buildUsage(): UsageDaily[] {
 
 export const DEFAULT_CONFIG: HortusConfig = {
   console: { listen: "127.0.0.1:7443", base_url: "https://hortus.example.net", tls: null, trust_proxy: false },
+  ssh: { listen: "0.0.0.0:2222", public_host: null, proxy_protocol: false, keepalive_interval_s: 30, keepalive_count_max: 3 },
   models: {
     agent: { provider: "anthropic", model: "claude-opus-5-5", effort: "high" },
     classifier_stage1: { provider: "anthropic", model: "claude-haiku-5-5", reasoning: false, max_tokens: 8 },
@@ -751,8 +755,10 @@ export const DEFAULT_CONFIG: HortusConfig = {
     max_concurrent: 8,
     max_login: 2,
     max_inspect: 2,
+    max_shell: 4,
     inspect_idle_timeout_s: 60,
     idle_timeout_min: 15,
+    shell_idle_timeout_min: 10,
     boot_timeout_s: 60,
     image_dir: "~/.hortus/images/current",
   },
@@ -801,6 +807,7 @@ export function seedDb(): Db {
       enabledCredentialIds: ["c_gh_push", "c_aws_stg", "c_grafana", "c_npm"],
       enabledMcpServerIds: ["m_linear", "m_sentry"],
       usageMb: { workspace: 2140, cache: 6480, uploads: 86 },
+      sshHomesMb: { u_alice: 612, u_bob: 148 },
       files: apiFiles,
       repos: apiRepos,
     }),
@@ -858,6 +865,17 @@ export function seedDb(): Db {
       { id: "pk_2", userId: "u_alice", device: "MacBook Pro Touch ID", created: ago(60 * DAY), lastUse: ago(3 * HOUR) },
       { id: "pk_3", userId: "u_carol", device: "Pixel 9", created: ago(80 * DAY), lastUse: ago(DAY) },
     ],
+    sshKeys: [
+      { id: "sk_1", userId: "u_alice", name: "Work laptop", type: "ssh-ed25519", publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP3+bmWycyR+AOzZoAhUulxEE7uRm70khIITjDAWm+dy alice@laptop", fingerprint: "SHA256:WmVzMiNXLwAEkgSJmV9erN4WGelhZVFbb5BliNGEh0I", created: ago(20 * DAY), lastUse: ago(25 * MIN) },
+      { id: "sk_2", userId: "u_alice", name: "Home desktop", type: "ecdsa-sha2-nistp256", publicKey: "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBBxBXjkzlxdYkTc/Fj10KqFJOwMcms07z6tBC2ITRYS1RuVxC4onJf6bvkTeOdwHXW4cga8/MDGZKxY+8F57dvI= alice@home", fingerprint: "SHA256:q6bxTEXvjroKzl/mnhAnvugVYXDJ+l3ceYF1Y51QI14", created: ago(9 * DAY), lastUse: null },
+      { id: "sk_3", userId: "u_bob", name: "MacBook", type: "ssh-ed25519", publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPZDFY3XpzX1AfRpx0EJM47kA08xTQqxnP5wsCRNrixn bob@mbp", fingerprint: "SHA256:uoei4jkr7Vz22sT+DEG9DGH6OEpAUsQkkBX7ehZaLvI", created: ago(15 * DAY), lastUse: ago(4 * MIN) },
+    ],
+    lastAuthAt: {},
+    sshSandboxes: [
+      { workspaceId: "w_api", userId: "u_alice", keyIds: ["sk_1"], remoteIp: "203.0.113.24", connections: 3, connectedAt: ago(25 * MIN), idleSince: null },
+      { workspaceId: "w_api", userId: "u_bob", keyIds: ["sk_3"], remoteIp: "203.0.113.80", connections: 0, connectedAt: ago(40 * MIN), idleSince: ago(4 * MIN) },
+    ],
+    sshHostKeyFingerprint: "SHA256:Bczq487hmzVwP5CWS3lZNBGBCw8RgdantMO4nTuweyY",
     enrollCodes: [
       { id: "9f2c41ab", role: "member", createdBy: "u_alice", expiresAt: ago(-2 * DAY), created: ago(DAY) },
       { id: "17e0b3d5", role: "member", createdBy: "u_alice", expiresAt: ago(3 * DAY), created: ago(10 * DAY) },

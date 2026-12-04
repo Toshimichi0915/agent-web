@@ -15,6 +15,7 @@ import { bytes, mb, relTime, plural } from "@/lib/format"
 import { isMember, userName } from "@/lib/perms"
 import { confirm, useDb, useMe } from "@/lib/store"
 import type { FsNode, GitFileChange, Workspace } from "@/lib/types"
+import { diskUsedMb, sshConnectedUsers, sshHomesTotal } from "@/lib/ssh"
 import { cn } from "@/lib/utils"
 import { WorkspaceMissing } from "@/pages/new-session"
 
@@ -41,7 +42,7 @@ function resolve(root: FsNode, parts: string[]): FsNode | null {
 
 export function DiskMeter({ workspace: w, showClear = true }: { workspace: Workspace; showClear?: boolean }) {
   const db = useDb()
-  const used = w.usageMb.workspace + w.usageMb.cache + w.usageMb.uploads
+  const used = diskUsedMb(w)
   const pct = (used / w.quotaMb) * 100
   const warn = pct >= 85
   const over = pct >= 100
@@ -50,10 +51,13 @@ export function DiskMeter({ workspace: w, showClear = true }: { workspace: Works
     { key: "workspace", label: "Project files", hint: "Everything in this workspace", v: w.usageMb.workspace, color: "bg-sky-500" },
     { key: "cache", label: "Caches", hint: "Downloaded packages and build output", v: w.usageMb.cache, color: "bg-violet-500" },
     { key: "uploads", label: "Uploads", hint: "Files people attached", v: w.usageMb.uploads, color: "bg-emerald-500" },
+    { key: "shell", label: "SSH home folders", hint: "Members' private home folders (~)", v: sshHomesTotal(w), color: "bg-amber-500" },
   ]
   const running = db.sessions.some((s) => s.workspaceId === w.id && s.status === "running")
+  const sshUsers = sshConnectedUsers(db, w.id)
+  const clearBlocked = running ? "Caches can't be cleared while a session is running here." : sshUsers.length ? `Caches can't be cleared while someone is connected over SSH (${sshUsers.join(", ")}).` : null
   const clear = async () => {
-    if (await confirm({ title: "Clear caches?", description: `Frees ${mb(w.usageMb.cache)} of package and build caches (npm, pip, cargo, Go modules). Idle sessions on this workspace restart on their next turn, and the first build afterwards is slower. Your files are not touched.`, confirmText: "Clear caches" }))
+    if (await confirm({ title: "Clear caches?", description: `Frees ${mb(w.usageMb.cache)} of package and build caches (npm, pip, cargo, Go modules). Idle sessions and SSH sandboxes on this workspace restart the next time they are used, and the first build afterwards is slower. Your files are not touched.`, confirmText: "Clear caches" }))
       toastResult(clearCache(w.id), "Cache cleared")
   }
   return (
@@ -68,17 +72,22 @@ export function DiskMeter({ workspace: w, showClear = true }: { workspace: Works
           {warn && <Pill tone={over ? "rose" : "amber"}>{over ? "Over quota" : "Almost full"}</Pill>}
         </div>
         {showClear && (
-          <Button variant="outline" size="sm" onClick={() => void clear()} disabled={w.usageMb.cache === 0} title={running ? "A session is running on this workspace" : undefined}>
+          <Button variant="outline" size="sm" onClick={() => void clear()} disabled={w.usageMb.cache === 0 || !!clearBlocked} aria-describedby={clearBlocked ? `clear-why-${w.id}` : undefined}>
             Clear caches
           </Button>
         )}
       </div>
-      <div className="mt-3 flex h-2.5 w-full overflow-hidden rounded-full bg-muted" role="img" aria-label={`Disk usage ${Math.round(pct)}% of quota: workspace ${mb(w.usageMb.workspace)}, cache ${mb(w.usageMb.cache)}, uploads ${mb(w.usageMb.uploads)}`}>
+      {showClear && clearBlocked && w.usageMb.cache > 0 && (
+        <p id={`clear-why-${w.id}`} className="mt-1 text-right text-xs text-muted-foreground">
+          {clearBlocked}
+        </p>
+      )}
+      <div className="mt-3 flex h-2.5 w-full overflow-hidden rounded-full bg-muted" role="img" aria-label={`Disk usage ${Math.round(pct)}% of quota: ${buckets.map((b) => `${b.label} ${mb(b.v)}`).join(", ")}`}>
         {buckets.map((b) => (
           <span key={b.key} className={cn("h-full border-r border-background last:border-r-0", b.color)} style={{ width: seg(b.v) }} />
         ))}
       </div>
-      <dl className="mt-3 grid gap-x-6 gap-y-1.5 text-[0.8125rem] sm:grid-cols-3">
+      <dl className="mt-3 grid gap-x-6 gap-y-1.5 text-[0.8125rem] sm:grid-cols-2">
         {buckets.map((b) => (
           <div key={b.key} className="flex items-center gap-2">
             <span className={cn("size-2.5 shrink-0 rounded-sm", b.color)} aria-hidden />
@@ -90,7 +99,11 @@ export function DiskMeter({ workspace: w, showClear = true }: { workspace: Works
       </dl>
       {warn && (
         <p className="mt-3 text-[0.8125rem] text-amber-800 dark:text-amber-300">
-          {over ? "This workspace is over its quota. New turns are refused until you free up space." : "This workspace is at 85% or more of its quota. Sessions fail when it fills up."} Delete files or uploads, or clear caches.
+          {over ? "This workspace is over its quota. New turns are refused until you free up space." : "This workspace is at 85% or more of its quota. Sessions fail when it fills up."} Delete files or uploads, clear caches, or reset{" "}
+          <Link to={`/settings/workspace/${w.id}/ssh`} className="underline underline-offset-2">
+            SSH home folders
+          </Link>
+          .
         </p>
       )}
     </div>

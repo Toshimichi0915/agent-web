@@ -7,11 +7,13 @@ import { Switch } from "@/components/ui/switch"
 import { ChannelsManager } from "@/components/channels"
 import { CidrEditor } from "@/components/editors"
 import { CredentialsManager, McpManager } from "@/components/resources"
+import { SshHomesList, SshSandboxesList } from "@/components/ssh"
 import { Callout, CommitInput, ConfBadge, EmptyState, IntegrityBadge, Mono, PageHeader, Pill, Row, Rows, ScopeBadge, Section, toastResult, DOF_KIND_LABEL, PLATFORM_NAME } from "@/components/shared"
 import { resourceUsage, setResourceEnabled, updateWorkspace } from "@/lib/actions"
 import { fullTime, plural, relTime, usd, resetTime } from "@/lib/format"
 import { blpOk, dailyUsage, isMember, isSysAdmin, isWorkspaceAdmin, ownerLabel, scopeOk, userById, whyIneligible, workspaceMembers } from "@/lib/perms"
 import { confirm, useDb, useMe } from "@/lib/store"
+import { liveSshSandboxes, sshEndpoint } from "@/lib/ssh"
 import type { Scope, Workspace } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { DiskMeter } from "@/pages/files"
@@ -493,7 +495,7 @@ function Storage({ w, sys }: { w: Workspace; sys: boolean }) {
   const me = useMe()
   return (
     <>
-      <PageHeader title="Storage" description="Disk space used by this workspace's files, caches and uploads." />
+      <PageHeader title="Storage" description="Disk space used by this workspace's files, caches, uploads and members' SSH home folders." />
       <Section>
         <DiskMeter workspace={w} />
       </Section>
@@ -515,6 +517,53 @@ function Storage({ w, sys }: { w: Workspace; sys: boolean }) {
             <span className="text-sm text-muted-foreground">{db.config.workspaces.max_upload_mb} MB</span>
           </Row>
         </Rows>
+      </Section>
+    </>
+  )
+}
+
+function SshAccess({ w, admin, sys }: { w: Workspace; admin: boolean; sys: boolean }) {
+  const db = useDb()
+  const me = useMe()
+  const connected = liveSshSandboxes(db, (v) => v.workspaceId === w.id && v.connections > 0).length
+  const noRanges = w.egressAllowCidrs.length === 0 && db.config.network.egress_allow_cidrs.length === 0
+  const setEnabled = async (on: boolean) => {
+    if (!on && connected && !(await confirm({ title: "Turn off SSH for this workspace?", description: `${plural(connected, "person is", "people are")} connected right now. They are disconnected immediately and programs running in their SSH sandboxes are stopped. Home folders are kept.`, confirmText: "Turn off and disconnect", destructive: true })))
+      return
+    toastResult(updateWorkspace(w.id, { sshEnabled: on }), on ? "SSH turned on" : "SSH turned off")
+  }
+  return (
+    <>
+      <PageHeader title="SSH access" description="Members can open this workspace in their own terminal, code editor or file-transfer app. Each person gets a private sandbox with the workspace's files, but none of its credentials, connectors or data sources." />
+      {!sshEndpoint(db) && (
+        <div className="mb-5">
+          <Callout tone="amber">SSH is turned off for the whole hortus server, so these settings have no effect until a System Admin turns it on.</Callout>
+        </div>
+      )}
+      <Section>
+        <Rows>
+          <Row label="Allow SSH & SFTP" htmlFor="ssh-on" description={admin ? "Turning this off disconnects everyone immediately." : ADMIN_ONLY}>
+            <Switch id="ssh-on" checked={w.sshEnabled} disabled={!admin} onCheckedChange={(v) => void setEnabled(v)} />
+          </Row>
+          <Row
+            label="Reach internal networks over SSH"
+            htmlFor="ssh-internal"
+            description={`${sys ? "" : `${SYS_ONLY} `}When off, SSH sandboxes reach the public internet only. When on, they can also reach the internal ranges allowed under Network, such as a private Git server. Nothing typed over SSH gets automatic safety checks, so leave this off unless it's needed.${noRanges ? " No internal ranges are allowed under Network yet, so this has no effect for now." : ""}`}
+          >
+            <Switch id="ssh-internal" checked={w.sshAllowInternalEgress} disabled={!sys} onCheckedChange={(v) => toastResult(updateWorkspace(w.id, { sshAllowInternalEgress: v }), v ? "SSH sandboxes can now reach internal networks" : "SSH sandboxes are limited to the public internet")} />
+          </Row>
+        </Rows>
+        {isMember(db, me, w) && (
+          <Button asChild variant="link" size="sm" className="mt-1 px-0">
+            <Link to={`/w/${w.id}/ssh`}>How to connect</Link>
+          </Button>
+        )}
+      </Section>
+      <Section title="SSH sandboxes" description={admin || sys ? "Everyone's running SSH sandboxes on this workspace." : "Your running SSH sandbox. Workspace Admins can see everyone's."}>
+        <SshSandboxesList workspaceId={w.id} />
+      </Section>
+      <Section title="Home folders" description={`${admin || sys ? "Each member's" : "Your"} private home folder (~) on this workspace. It counts toward the disk quota. Resetting deletes it, for example to free up space or start over.`}>
+        <SshHomesList w={w} />
       </Section>
     </>
   )
@@ -676,6 +725,8 @@ export function WorkspaceSection({ workspace: w, section }: { workspace: Workspa
         )
       case "storage":
         return <Storage w={w} sys={sys} />
+      case "ssh":
+        return <SshAccess w={w} admin={admin} sys={sys} />
       case "network":
         return <Network w={w} sys={sys} />
       case "members":
@@ -690,7 +741,7 @@ export function WorkspaceSection({ workspace: w, section }: { workspace: Workspa
     <>
       {outsider && (
         <div className="mb-5">
-          <Callout title="You're viewing this workspace as a System Admin">You aren't a member, so you can't see its sessions or files. You can set its quota, daily ceiling and network rules, and delete it.</Callout>
+          <Callout title="You're viewing this workspace as a System Admin">You aren't a member, so you can't see its sessions or files. You can set its quota, daily ceiling, network and SSH rules, and delete it.</Callout>
         </div>
       )}
       {body}

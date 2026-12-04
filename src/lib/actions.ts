@@ -5,6 +5,7 @@ import { nowIso, todayUtc, uid } from "./format"
 import { blpOk, envCollisions, groupName, isTerminal, resourceEligible, scopeLabel, whyIneligible, workspaceAdmins, workspaceMembers, scopeOwner } from "./perms"
 import { effectiveBaseUrl, isSearchProvider, isValidLlmProviderName, knownModelPrice, LLM_ROLE_LABELS, LLM_ROLES, parseBaseUrl, SUGGESTED_MODELS } from "./llm"
 import { minIntervalMinutes } from "./rrule"
+import { diskUsedMb, fingerprint, liveSshSandboxes, MAX_SSH_KEYS, parsePublicKey, recentlyAuthenticated, sshConnectedUsers, sshEndpoint } from "./ssh"
 import { getDb, mutate } from "./store"
 import type {
   Credential,
@@ -28,6 +29,7 @@ import type {
   Role,
   Schedule,
   Session,
+  SshSandbox,
   TriggerChannel,
   Upload,
   Workspace,
@@ -192,6 +194,7 @@ export function login(username: string): Result {
   if (u.disabled) return fail("This account is disabled. Contact a System Admin.")
   mutate((db) => {
     db.authUserId = u.id
+    db.lastAuthAt[u.id] = nowIso()
   })
   return done()
 }
@@ -222,6 +225,7 @@ export function enroll(code: string, username: string): Result {
     d.enrollCodes = d.enrollCodes.filter((c) => c.id !== invite.id)
     d.consoleSessions.push({ id: uid("cs"), userId: id, device: "This browser", address: "203.0.113.24", created: nowIso(), lastSeen: nowIso(), current: true })
     d.authUserId = id
+    d.lastAuthAt[id] = nowIso()
   })
   return done()
 }
@@ -303,6 +307,7 @@ export function setUserDisabled(userId: ID, disabled: boolean): Result {
     u.disabled = disabled
     if (!disabled) return
     d.consoleSessions = d.consoleSessions.filter((c) => c.userId !== userId)
+    stopSshSandboxes(d, (v) => v.userId === userId)
     for (const s of d.sessions) {
       if (isTerminal(s)) continue
       const w = d.workspaces.find((x) => x.id === s.workspaceId)
@@ -430,6 +435,8 @@ export function removeGroupMember(gid: ID, userId: ID) {
     g.members = g.members.filter((m) => m.userId !== userId)
     const wids = db.workspaces.filter((w) => w.ownerKind === "group" && w.ownerId === gid).map((w) => w.id)
     db.notifications = db.notifications.filter((n) => !(n.userId === userId && n.workspaceId && wids.includes(n.workspaceId)))
+    stopSshSandboxes(db, (v) => v.userId === userId && wids.includes(v.workspaceId))
+    for (const w of db.workspaces) if (wids.includes(w.id)) delete w.sshHomesMb[userId]
     for (const s of db.sessions) {
       if (!wids.includes(s.workspaceId) || isTerminal(s) || s.currentActorUserId !== userId) continue
       if (s.status === "running" || s.status === "queued") abortSessionDraft(db, s, "access_revoked", "The acting user was removed from the group. The session was aborted.")
@@ -626,6 +633,8 @@ export function createWorkspace(input: { name: string; ownerKind: "user" | "grou
       egressAllowCidrs: [],
       alwaysEnableGateC: false,
       approvalPolicy: "actor_or_admin",
+      sshEnabled: true,
+      sshAllowInternalEgress: false,
       maxDailyUsd: daily,
       dailyUsd: daily,
       defaultSessionUsd: null,
@@ -637,6 +646,7 @@ export function createWorkspace(input: { name: string; ownerKind: "user" | "grou
       enabledCredentialIds: [],
       enabledMcpServerIds: [],
       usageMb: { workspace: 0, cache: 0, uploads: 0 },
+      sshHomesMb: {},
       files: { name: "workspace", type: "dir", children: [], modified: nowIso() },
       repos: [],
     })
@@ -672,6 +682,7 @@ export function updateWorkspace(id: ID, patch: Partial<Workspace>): Result {
   mutate((d) => {
     const i = d.workspaces.findIndex((x) => x.id === id)
     d.workspaces[i] = next as Draft<Workspace>
+    if (!next.sshEnabled) stopSshSandboxes(d, (v) => v.workspaceId === id)
   })
   return done()
 }
@@ -686,6 +697,7 @@ export function deleteWorkspace(id: ID) {
     db.notifications = db.notifications.filter((n) => n.workspaceId !== id)
     db.notificationChannels = db.notificationChannels.filter((c) => !(c.ownerKind === "workspace" && c.ownerId === id))
     db.dofs = db.dofs.filter((x) => x.ownerWorkspaceId !== id)
+    stopSshSandboxes(db, (v) => v.workspaceId === id)
     for (const t of db.triggerChannels) if (t.workspaceId === id) t.workspaceId = null
     db.workspaces = db.workspaces.filter((w) => w.id !== id)
   })
@@ -738,10 +750,13 @@ export function setResourceEnabled(wid: ID, kind: "dof" | "credential" | "mcp_se
 export function clearCache(wid: ID): Result {
   const db = getDb()
   if (db.sessions.some((s) => s.workspaceId === wid && s.status === "running")) return fail("A session is running on this workspace. Interrupt it or wait for the turn to finish.")
+  const connected = sshConnectedUsers(db, wid)
+  if (connected.length) return fail(`Caches can't be cleared while someone is connected over SSH (${connected.join(", ")}). Try again after they disconnect.`)
   mutate((d) => {
     const w = d.workspaces.find((x) => x.id === wid)
     if (w) w.usageMb.cache = 0
     for (const s of d.sessions) if (s.workspaceId === wid) s.vmWarm = false
+    stopSshSandboxes(d, (v) => v.workspaceId === wid)
   })
   return done()
 }
@@ -791,7 +806,7 @@ export function addUpload(wid: ID, file: { name: string; type: string; size: num
   if (!w) return fail("Workspace not found.")
   const maxMb = db.config.workspaces.max_upload_mb
   if (file.size > maxMb * 1024 * 1024) return fail(`“${file.name}” is larger than the ${maxMb} MB upload limit.`)
-  const used = w.usageMb.workspace + w.usageMb.cache + w.usageMb.uploads
+  const used = diskUsedMb(w)
   if (used + file.size / 1024 / 1024 > w.quotaMb) return fail("This upload would exceed the workspace quota. Free up space first.")
   const textual = /^(text\/|application\/(json|pdf|xml))/.test(file.type) || /\.(md|txt|csv|json|log|ya?ml|pdf)$/i.test(file.name)
   const upload: Upload = {
@@ -1073,6 +1088,93 @@ export function deleteSchedule(id: ID, abortActive: boolean): Result {
     revalidate(d)
   })
   return done()
+}
+
+// ───────────────────────── SSH & SFTP ─────────────────────────
+
+/** Shuts down SSH sandboxes (closing their connections) that match `pred`. */
+function stopSshSandboxes(db: D, pred: (v: SshSandbox) => boolean) {
+  db.sshSandboxes = db.sshSandboxes.filter((v) => !pred(v))
+}
+
+/** Re-checks the user's password or passkey; restarts the REAUTH_WINDOW_MS window for sensitive changes. */
+export function reauthenticate(userId: ID, password: string | null): Result {
+  if (password !== null && !password) return fail("Enter your password.")
+  mutate((db) => {
+    db.lastAuthAt[userId] = nowIso()
+  })
+  return done()
+}
+
+export async function addSshKey(userId: ID, name: string, text: string): Promise<Result> {
+  const db = getDb()
+  if (!recentlyAuthenticated(db, userId)) return fail("For your security, confirm your password or passkey again before adding a key.")
+  if (!name.trim()) return fail("Give the key a name, such as the computer it's on.")
+  if (db.sshKeys.filter((k) => k.userId === userId).length >= MAX_SSH_KEYS) return fail(`You can have at most ${MAX_SSH_KEYS} SSH keys. Delete one you no longer use first.`)
+  const parsed = parsePublicKey(text)
+  if (!parsed.ok) return fail(parsed.error)
+  const fp = await fingerprint(parsed.key.blob)
+  const clash = getDb().sshKeys.find((k) => k.fingerprint === fp)
+  if (clash) return fail(clash.userId === userId ? `You already added this key as “${clash.name}”.` : "This key is already registered to another user. Each key can belong to only one person.")
+  mutate((d) => {
+    d.sshKeys.push({ id: uid("sk"), userId, name: name.trim(), type: parsed.key.type, publicKey: text.trim(), fingerprint: fp, created: nowIso(), lastUse: null })
+  })
+  return done()
+}
+
+/** Deleting a key disconnects it everywhere and shuts down every sandbox it signed in to. */
+export function deleteSshKey(id: ID) {
+  mutate((db) => {
+    db.sshKeys = db.sshKeys.filter((k) => k.id !== id)
+    stopSshSandboxes(db, (v) => v.keyIds.includes(id))
+  })
+}
+
+export function disconnectSshSandbox(wid: ID, userId: ID) {
+  mutate((db) => stopSshSandboxes(db, (v) => v.workspaceId === wid && v.userId === userId))
+}
+
+/** Disconnects the user's SSH sandbox on the workspace, then deletes their home folder there. */
+export function resetSshHome(wid: ID, userId: ID) {
+  mutate((d) => {
+    stopSshSandboxes(d, (v) => v.workspaceId === wid && v.userId === userId)
+    const w = d.workspaces.find((x) => x.id === wid)
+    if (w) delete w.sshHomesMb[userId]
+  })
+}
+
+/** Demo only: what hortus does when someone connects with `ssh <workspace id>@host`. */
+export function simulateSshConnect(wid: ID, userId: ID): Result {
+  const db = getDb()
+  const w = db.workspaces.find((x) => x.id === wid)
+  const key = db.sshKeys.find((k) => k.userId === userId)
+  if (!sshEndpoint(db)) return fail("SSH is turned off on this hortus server.")
+  if (!key) return fail("Permission denied: add an SSH key under Settings → SSH keys first.")
+  if (!w || !workspaceMembers(db, w).includes(userId)) return fail("Workspace not found or you do not have access.")
+  if (!w.sshEnabled) return fail("SSH is turned off for this workspace by a Workspace Admin.")
+  if (db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb) return fail("The hortus server is low on disk space. Ask a System Admin to free some up.")
+  const mine = liveSshSandboxes(db, (v) => v.workspaceId === wid && v.userId === userId)[0]
+  if (!mine) {
+    if (diskUsedMb(w) >= w.quotaMb) return fail("This workspace is over its disk quota. Free up space before connecting.")
+    if (liveSshSandboxes(db, (v) => v.connections > 0).length >= db.config.vm.max_shell) return fail("All SSH sandboxes on this server are busy. Try again in a few minutes.")
+  }
+  mutate((d) => {
+    d.sshSandboxes = liveSshSandboxes(d as Db).filter((v) => !(v.workspaceId === wid && v.userId === userId)) as Draft<SshSandbox>[]
+    d.sshSandboxes.push({ workspaceId: wid, userId, keyIds: [...new Set([...(mine?.keyIds ?? []), key.id])], remoteIp: "203.0.113.24", connections: (mine?.connections ?? 0) + 1, connectedAt: mine?.connections ? mine.connectedAt : nowIso(), idleSince: null })
+    const k = d.sshKeys.find((x) => x.id === key.id)
+    if (k) k.lastUse = nowIso()
+    const dw = d.workspaces.find((x) => x.id === wid)
+    if (dw) dw.sshHomesMb[userId] ??= 1
+  })
+  return done()
+}
+
+/** Demo only: the user closes all their SSH connections; the sandbox idles before shutting down. */
+export function simulateSshDisconnect(wid: ID, userId: ID) {
+  mutate((db) => {
+    const v = db.sshSandboxes.find((x) => x.workspaceId === wid && x.userId === userId)
+    if (v) Object.assign(v, { connections: 0, idleSince: nowIso() })
+  })
 }
 
 // ───────────────────────── notifications ─────────────────────────

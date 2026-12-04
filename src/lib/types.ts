@@ -32,6 +32,28 @@ export type Passkey = {
   lastUse: string | null
 }
 
+export type SshKey = {
+  id: ID
+  userId: ID
+  name: string
+  type: string // e.g. ssh-ed25519
+  publicKey: string
+  fingerprint: string // SHA256:...
+  created: string
+  lastUse: string | null
+}
+
+/** A user's private SSH sandbox on one workspace (one per workspace and user). */
+export type SshSandbox = {
+  workspaceId: ID
+  userId: ID
+  keyIds: ID[] // keys that signed in to the connections this sandbox served
+  remoteIp: string
+  connections: number // open SSH/SFTP connections; 0 = idle, kept for a while so the next connect is fast
+  connectedAt: string
+  idleSince: string | null
+}
+
 export type EnrollCode = {
   id: ID // short hash prefix shown in the UI; plaintext is only shown once
   role: Role
@@ -114,6 +136,8 @@ export type Workspace = {
   egressAllowCidrs: CidrRule[]
   alwaysEnableGateC: boolean
   approvalPolicy: "actor_or_admin" | "any_member"
+  sshEnabled: boolean // set by Workspace Admins
+  sshAllowInternalEgress: boolean // set by System Admins only
   maxDailyUsd: number
   dailyUsd: number
   defaultSessionUsd: number | null
@@ -127,6 +151,7 @@ export type Workspace = {
   enabledMcpServerIds: ID[]
   // mock runtime state
   usageMb: { workspace: number; cache: number; uploads: number }
+  sshHomesMb: Record<ID, number> // per-member SSH home folder size
   files: FsNode
   repos: GitRepo[]
 }
@@ -472,6 +497,7 @@ export type ModelConfig = {
 
 export type HortusConfig = {
   console: { listen: string; base_url: string; tls: { cert: string; key: string } | null; trust_proxy: boolean }
+  ssh: { listen: string | null; public_host: string | null; proxy_protocol: boolean; keepalive_interval_s: number; keepalive_count_max: number }
   models: Record<LlmRole, ModelConfig>
   search: { provider: string; endpoint: string | null; max_results: number }
   vm: {
@@ -481,8 +507,10 @@ export type HortusConfig = {
     max_concurrent: number
     max_login: number
     max_inspect: number
+    max_shell: number
     inspect_idle_timeout_s: number
     idle_timeout_min: number
+    shell_idle_timeout_min: number
     boot_timeout_s: number
     image_dir: string
   }
@@ -511,6 +539,10 @@ export type Db = {
   authUserId: ID | null // logged-in Console user (null = signed out)
   users: User[]
   passkeys: Passkey[]
+  sshKeys: SshKey[]
+  lastAuthAt: Record<ID, string> // when each user last signed in or confirmed their password/passkey
+  sshSandboxes: SshSandbox[]
+  sshHostKeyFingerprint: string
   enrollCodes: EnrollCode[]
   consoleSessions: ConsoleSession[]
   groups: Group[]

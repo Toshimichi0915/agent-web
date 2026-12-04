@@ -29,6 +29,7 @@ import {
   TriangleAlertIcon,
   UserIcon,
   UsersIcon,
+  SquareTerminalIcon,
 } from "lucide-react"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
@@ -424,6 +425,14 @@ function AppSidebar({ current }: { current: Workspace | undefined }) {
                     </SidebarMenuButton>
                   </SidebarMenuItem>
                   <SidebarMenuItem>
+                    <SidebarMenuButton asChild tooltip="SSH & SFTP" isActive={at(`${base}/ssh`)}>
+                      <Link to={`${base}/ssh`} onClick={close}>
+                        <SquareTerminalIcon />
+                        <span>SSH & SFTP</span>
+                      </Link>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                  <SidebarMenuItem>
                     <SidebarMenuButton asChild tooltip="Schedules" isActive={at(`${base}/schedules`)}>
                       <Link to={`${base}/schedules`} onClick={close}>
                         <CalendarClockIcon />
@@ -552,6 +561,9 @@ function CommandPalette({ current }: { current: Workspace | undefined }) {
             <>
               <CommandItem onSelect={() => go(`/w/${current.id}/files`)}>
                 <FolderIcon /> Browse files
+              </CommandItem>
+              <CommandItem onSelect={() => go(`/w/${current.id}/ssh`)}>
+                <SquareTerminalIcon /> Connect with SSH or SFTP
               </CommandItem>
               <CommandItem onSelect={() => go(`/w/${current.id}/schedules`)}>
                 <CalendarClockIcon /> Schedules

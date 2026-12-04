@@ -1,5 +1,6 @@
 // Simulated hortusd session engine. It plays scripted agent turns against the
 // in-memory db so every lifecycle state in the v10 spec can be exercised from the UI.
+import { diskUsedMb } from "./ssh"
 import type { Draft } from "immer"
 import { abortSessionDraft, notify, pushEvent, validateSchedule, voidPendingApprovals, type Result } from "./actions"
 import { errorText, nowIso, resetTime, truncate, uid } from "./format"
@@ -433,7 +434,7 @@ export function blockedReason(db: Db, w: Workspace | undefined): string | null {
   if (db.paused) return "hortus is paused by a System Admin. New turns cannot start until it is resumed."
   if (!w) return "Workspace not found."
   if (w.configInvalid) return "This workspace needs setup before sessions can run. A Workspace Admin can fix it under Settings → Data & access."
-  const used = w.usageMb.workspace + w.usageMb.cache + w.usageMb.uploads
+  const used = diskUsedMb(w)
   if (used >= w.quotaMb) return "The workspace is over its disk quota. Free up space in Files before starting a turn."
   if (dailyHeadroom(db, w) <= 0) return `Today's budget for this workspace is used up. It resets at ${resetTime()}, or an admin can raise it.`
   return null
