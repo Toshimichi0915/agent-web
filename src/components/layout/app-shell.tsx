@@ -30,6 +30,7 @@ import {
   UserIcon,
   UsersIcon,
   SquareTerminalIcon,
+  GlobeIcon,
 } from "lucide-react"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
@@ -80,6 +81,7 @@ import { confirm, resetDb, useDb, useMe } from "@/lib/store"
 import type { Session, Workspace } from "@/lib/types"
 import { lastWorkspaceId, MOD, openNewWorkspace, openPalette, openShortcuts, rememberWorkspace, useUi } from "@/lib/ui"
 import { cn } from "@/lib/utils"
+import { webHostingOn } from "@/lib/web"
 
 export function useCurrentWorkspace(): Workspace | undefined {
   const db = useDb()
@@ -432,6 +434,16 @@ function AppSidebar({ current }: { current: Workspace | undefined }) {
                       </Link>
                     </SidebarMenuButton>
                   </SidebarMenuItem>
+                  {(webHostingOn(db) || db.webSites.some((x) => x.workspaceId === current.id)) && (
+                    <SidebarMenuItem>
+                      <SidebarMenuButton asChild tooltip="Web apps" isActive={at(`${base}/apps`)}>
+                        <Link to={`${base}/apps`} onClick={close}>
+                          <GlobeIcon />
+                          <span>Web apps</span>
+                        </Link>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  )}
                   <SidebarMenuItem>
                     <SidebarMenuButton asChild tooltip="Schedules" isActive={at(`${base}/schedules`)}>
                       <Link to={`${base}/schedules`} onClick={close}>
@@ -565,6 +577,11 @@ function CommandPalette({ current }: { current: Workspace | undefined }) {
               <CommandItem onSelect={() => go(`/w/${current.id}/ssh`)}>
                 <SquareTerminalIcon /> Connect with SSH or SFTP
               </CommandItem>
+              {(webHostingOn(db) || db.webSites.some((x) => x.workspaceId === current.id)) && (
+                <CommandItem onSelect={() => go(`/w/${current.id}/apps`)}>
+                  <GlobeIcon /> Web apps
+                </CommandItem>
+              )}
               <CommandItem onSelect={() => go(`/w/${current.id}/schedules`)}>
                 <CalendarClockIcon /> Schedules
               </CommandItem>

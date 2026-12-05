@@ -1,6 +1,6 @@
 import * as React from "react"
 import { toast } from "sonner"
-import { BanIcon, CalendarClockIcon, CheckIcon, CircleCheckIcon, CircleXIcon, ClipboardCheckIcon, FolderOpenIcon, InfoIcon, KeyRoundIcon, LockIcon, PlugIcon, ShieldAlertIcon, TriangleAlertIcon, Undo2Icon, XIcon } from "lucide-react"
+import { BanIcon, CalendarClockIcon, GlobeIcon, CheckIcon, CircleCheckIcon, CircleXIcon, ClipboardCheckIcon, FolderOpenIcon, InfoIcon, KeyRoundIcon, LockIcon, PlugIcon, ShieldAlertIcon, TriangleAlertIcon, Undo2Icon, XIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -8,12 +8,14 @@ import { Textarea } from "@/components/ui/textarea"
 import { Markdown } from "@/components/chat/markdown"
 import { ResourceChecklist } from "@/components/editors"
 import { ScheduleFields } from "@/components/schedule-form"
+import { confirmPublic, SiteFields, siteSpecProblems } from "@/components/web"
 import { Callout, ConfBadge, IntegrityBadge, ModeBadge, PiBadge, Pill, toastResult, SOURCE_LABEL } from "@/components/shared"
 import { relTime } from "@/lib/format"
 import { canDecide, envCollisions, userName } from "@/lib/perms"
 import { abortSession, decideApproval, type Decision } from "@/lib/sim"
 import { confirm, useDb, useMe } from "@/lib/store"
-import type { Access, Approval, ApprovalKind, GateBFinding, ID, ScheduleSpec, Session } from "@/lib/types"
+import type { Access, Approval, ApprovalKind, GateBFinding, ID, ScheduleSpec, Session, WebSiteSpec } from "@/lib/types"
+import { webHostingOn } from "@/lib/web"
 import { cn } from "@/lib/utils"
 
 const META: Record<ApprovalKind, { icon: typeof KeyRoundIcon; title: string }> = {
@@ -22,6 +24,7 @@ const META: Record<ApprovalKind, { icon: typeof KeyRoundIcon; title: string }> =
   add_mcp_server: { icon: PlugIcon, title: "Connector request" },
   rollback_to_plan: { icon: Undo2Icon, title: "Request to return to Plan mode" },
   schedule_register: { icon: CalendarClockIcon, title: "Schedule request" },
+  web_site_register: { icon: GlobeIcon, title: "Request to host a web app" },
   classifier_override: { icon: ShieldAlertIcon, title: "Paused by a safety check" },
 }
 
@@ -140,6 +143,7 @@ export function ApprovalCard({ approval: a, session: s }: { approval: Approval; 
   const [credIds, setCredIds] = React.useState<ID[]>(a.payload.credentialIds ?? [])
   const [mcpIds, setMcpIds] = React.useState<ID[]>(a.payload.mcpServerIds ?? [])
   const [spec, setSpec] = React.useState<ScheduleSpec | null>(a.payload.schedule ?? null)
+  const [site, setSite] = React.useState<WebSiteSpec | null>(a.payload.site ?? null)
   const [rejecting, setRejecting] = React.useState(false)
   const [reason, setReason] = React.useState("")
   const reasonRef = React.useRef<HTMLTextAreaElement>(null)
@@ -162,8 +166,10 @@ export function ApprovalCard({ approval: a, session: s }: { approval: Approval; 
   const requestedMcp = db.mcpServers.filter((m) => (a.payload.mcpServerIds ?? []).includes(m.id))
   const collisions = envCollisions(db.credentials.filter((c) => credIds.includes(c.id)))
 
-  const decide = (d: Decision) => {
-    const r = decideApproval(a.id, d, { reason: reason.trim() || undefined, planMd, credentialIds: credIds, mcpServerIds: mcpIds, schedule: spec ?? undefined })
+  const siteBlocked = a.kind === "web_site_register" && (!site || !webHostingOn(db) || siteSpecProblems(db, w.id, site))
+  const decide = async (d: Decision) => {
+    if (d === "approve" && site?.visibility === "public" && !(await confirmPublic())) return
+    const r = decideApproval(a.id, d, { reason: reason.trim() || undefined, planMd, credentialIds: credIds, mcpServerIds: mcpIds, schedule: spec ?? undefined, site: site ?? undefined })
     if (toastResult(r)) {
       setRejecting(false)
       setReason("")
@@ -297,6 +303,35 @@ export function ApprovalCard({ approval: a, session: s }: { approval: Approval; 
         </>
       )}
 
+      {a.kind === "web_site_register" && site && (
+        <>
+          <div className="space-y-4 border-t px-4 py-3.5">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              Requested from a session in <ModeBadge mode={a.payload.originMode ?? s.mode} /> mode
+            </div>
+            {a.payload.reason && (
+              <div>
+                <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                  Agent's reason <IntegrityBadge value="TAINTED" />
+                </p>
+                <p className="rounded-lg bg-muted/50 px-3 py-2 text-sm">{a.payload.reason}</p>
+              </div>
+            )}
+            {!webHostingOn(db) && <Callout tone="amber">Web hosting is turned off on this hortus server, so this request can't be approved.</Callout>}
+            <p className="text-xs text-muted-foreground">Check what the app will run and who can open it. You can change anything before approving.</p>
+            <fieldset disabled={!perm.approve} className="min-w-0">
+              <SiteFields idPrefix={`${uidp}-site`} workspaceId={w.id} value={site} onChange={setSite} />
+            </fieldset>
+          </div>
+          <Block title="What the agent read in this session">
+            <SourcesList accesses={s.accesses} workspaceRead={s.workspaceRead} />
+          </Block>
+          <Block title="Automatic check">
+            <Findings findings={a.payload.gateB ?? []} />
+          </Block>
+        </>
+      )}
+
       {a.kind === "classifier_override" && (
         <div className="space-y-3 border-t px-4 py-3.5">
           <p className="text-sm">
@@ -330,7 +365,7 @@ export function ApprovalCard({ approval: a, session: s }: { approval: Approval; 
           <form
             onSubmit={(e) => {
               e.preventDefault()
-              decide("reject")
+              void decide("reject")
             }}
             className="space-y-2"
           >
@@ -362,18 +397,18 @@ export function ApprovalCard({ approval: a, session: s }: { approval: Approval; 
           <div className="flex flex-wrap items-center gap-2">
             {a.kind === "classifier_override" ? (
               <>
-                <Button onClick={() => decide("deny_continue")} disabled={!perm.reject}>
+                <Button onClick={() => void decide("deny_continue")} disabled={!perm.reject}>
                   <XIcon /> Deny &amp; continue
                 </Button>
-                <Button variant="outline" onClick={() => decide("allow_once")} disabled={!perm.approve}>
+                <Button variant="outline" onClick={() => void decide("allow_once")} disabled={!perm.approve}>
                   <CheckIcon /> Allow once
                 </Button>
               </>
             ) : (
               <>
-                <Button onClick={() => decide("approve")} disabled={!perm.approve || planTooBig || collisions.length > 0}>
+                <Button onClick={() => void decide("approve")} disabled={!perm.approve || planTooBig || collisions.length > 0 || siteBlocked}>
                   <CheckIcon />
-                  {a.kind === "plan_to_execution" ? "Approve & start" : a.kind === "schedule_register" ? "Approve schedule" : a.kind === "rollback_to_plan" ? "Approve" : "Approve"}
+                  {a.kind === "plan_to_execution" ? "Approve & start" : a.kind === "schedule_register" ? "Approve schedule" : a.kind === "web_site_register" ? "Approve & start app" : "Approve"}
                 </Button>
                 <Button variant="outline" onClick={() => setRejecting(true)} disabled={!perm.reject}>
                   <XIcon /> {a.kind === "plan_to_execution" ? "Request changes" : "Reject"}

@@ -14,6 +14,7 @@ import { SchedulesPage } from "@/pages/schedules"
 import { SessionPage } from "@/pages/session"
 import { SettingsPage } from "@/pages/settings"
 import { SshPage } from "@/pages/ssh"
+import { WebAppsPage } from "@/pages/web"
 
 function Home() {
   const db = useDb()
@@ -57,6 +58,7 @@ export default function App() {
         <Route path="/w/:wid/files/*" element={<FilesPage />} />
         <Route path="/w/:wid/schedules" element={<SchedulesPage />} />
         <Route path="/w/:wid/ssh" element={<SshPage />} />
+        <Route path="/w/:wid/apps" element={<WebAppsPage />} />
         <Route path="/w/:wid/settings" element={<SettingsRedirect />} />
         <Route path="/inbox" element={<InboxPage />} />
         <Route path="/settings" element={<Navigate to="/settings/profile" replace />} />

@@ -2,16 +2,17 @@
 // in-memory db so every lifecycle state in the v10 spec can be exercised from the UI.
 import { diskUsedMb } from "./ssh"
 import type { Draft } from "immer"
-import { abortSessionDraft, notify, pushEvent, validateSchedule, voidPendingApprovals, type Result } from "./actions"
+import { abortSessionDraft, createSiteFromApproval, markSiteRestartedDraft, notify, pushEvent, resumeWebSandboxes, validateSchedule, validateSiteSpec, voidPendingApprovals, webAdmission, type Result } from "./actions"
 import { errorText, nowIso, resetTime, truncate, uid } from "./format"
 import { dailyHeadroom, eligibleApprovers, envCollisions, gateCActive, isTerminal, isWorkspaceAdmin, userName, workspaceAdmins } from "./perms"
 import { getDb, getMe, mutate, setActivity, setStream, useStream } from "./store"
-import type { Access, ApprovalKind, ApprovalPayload, Credential, Db, EventPayload, EventType, ID, McpServer, ScheduleSpec, Session, Workspace } from "./types"
+import type { Access, ApprovalKind, ApprovalPayload, Credential, Db, EventPayload, EventType, ID, McpServer, ScheduleSpec, Session, WebSiteSpec, Workspace } from "./types"
+import { siteState, siteUrl, sitesOf, SITE_STATE_LABEL, webHostingOn, webSandboxOf } from "./web"
 
 type D = Draft<Db>
 type Step =
   | { t: "say"; text: string }
-  | { t: "tool"; name: string; args: Record<string, unknown>; output: string; extra?: EventPayload; access?: Omit<Access, "firstSeen">; ms?: number }
+  | { t: "tool"; name: string; args: Record<string, unknown>; output: string; extra?: EventPayload; access?: Omit<Access, "firstSeen">; ms?: number; effect?: (db: D) => void }
   | { t: "deny"; name: string; args: Record<string, unknown>; reasoning: string }
   | { t: "approval"; kind: ApprovalKind; tool: string; args: Record<string, unknown>; payload: ApprovalPayload; event: EventType }
   | { t: "notice"; text: string }
@@ -21,7 +22,7 @@ const fail = (error: string): Result => ({ ok: false, error })
 
 const tokens = new Map<ID, { cancelled: boolean }>()
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
-const GATED = /^(Bash|browser_(navigate|click|type|eval)|mcp__|web_search|web_fetch)/
+const GATED = /^(Bash|browser_(navigate|click|type|eval)|mcp__|web_search|web_fetch|web_restart)/
 const READS = /^(Read|Grep|Glob|LS|Bash)$/
 
 function withSession(sid: ID, fn: (db: D, s: Draft<Session>, w: Draft<Workspace>) => void) {
@@ -46,7 +47,7 @@ function upsertAccess(s: Draft<Session>, a: Omit<Access, "firstSeen">) {
 }
 
 function activityLabel(name: string, args: Record<string, unknown>): string {
-  const target = (args.command ?? args.path ?? args.url ?? args.q ?? args.pattern ?? args.query ?? "") as string
+  const target = (args.command ?? args.path ?? args.url ?? args.q ?? args.pattern ?? args.query ?? args.site ?? "") as string
   const verb: Record<string, string> = {
     Bash: "Running",
     Read: "Reading",
@@ -60,6 +61,9 @@ function activityLabel(name: string, args: Record<string, unknown>): string {
     dof_search: "Searching data sources for",
     dof_read: "Reading",
     dof_list: "Listing data sources",
+    web_list: "Listing web apps",
+    web_logs: "Reading logs of",
+    web_restart: "Restarting web app",
   }
   return `${verb[name] ?? `Calling ${name}`} ${truncate(String(target), 60)}`.trim()
 }
@@ -163,6 +167,7 @@ async function play(sid: ID, steps: Step[]) {
       withSession(sid, (db, s) => {
         pushEvent(db, s, "tool_result", { callId, name: step.name, output: step.output, ...step.extra }, 0.006)
         if (step.access) upsertAccess(s, step.access)
+        step.effect?.(db)
       })
       setActivity(sid, "Thinking")
       await sleep(350)
@@ -207,7 +212,7 @@ async function play(sid: ID, steps: Step[]) {
       db.approvals.push({ id: uid("a"), kind: step.kind, sessionId: s.id, requestedBy: s.currentActorUserId, payload: { ...step.payload, callId }, status: "pending", decidedBy: null, reason: null, created: nowIso(), decidedAt: null })
       s.status = "awaiting_approval"
       if (step.kind === "plan_to_execution") s.vmWarm = false
-      const targets = step.kind === "schedule_register" ? workspaceAdmins(db, w) : eligibleApprovers(db, s, w)
+      const targets = step.kind === "schedule_register" || step.kind === "web_site_register" ? workspaceAdmins(db, w) : eligibleApprovers(db, s, w)
       notify(db, targets, { workspaceId: w.id, sessionId: s.id, eventType: step.event, title: s.title })
     })
     return
@@ -241,6 +246,10 @@ const MCP_RE = /\b(linear|sentry|figma|internal docs|mcp|issue tracker|design fi
 const ROLLBACK_RE = /\b(re-?plan|roll ?back|rethink|start over|wrong approach)\b/i
 const RISKY_RE = /\b(curl|exfil|paste(bin)?|upload (the )?(env|secrets?)|send (the )?(env|secrets?))\b/i
 
+const HOST_RE = /\b(host (it|this|that|them|the \w+)|hosting|hosted|serve it|deploy a preview)\b/i
+const WEBAPP_RE = /\b(web ?apps?|hosted apps?)\b/i
+const RESTART_RE = /\b(restart|reload|logs?|crash(ed|es|ing)?|down|not loading|broken)\b/i
+
 const topic = (text: string) => truncate(text.replace(/\s+/g, " ").trim().replace(/[.?!]+$/, ""), 80)
 
 function repoPath(w: Workspace): string {
@@ -269,6 +278,77 @@ function scheduleSpec(text: string): ScheduleSpec {
     tzid: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
     maxRuntimeMin: 30,
   }
+}
+
+function siteSpecFor(db: Db, w: Workspace, text: string): WebSiteSpec {
+  const used = new Set(sitesOf(db, w.id).map((x) => x.port))
+  let port = 3000
+  while (used.has(port)) port++
+  const name = /dashboard/i.test(text) ? "dashboard" : /docs?/i.test(text) ? "docs-preview" : "preview"
+  const taken = new Set(sitesOf(db, w.id).map((x) => x.name))
+  let unique = name
+  for (let i = 2; taken.has(unique); i++) unique = `${name}-${i}`
+  return { name: unique, subdomain: "", command: "npm run dev -- --port $PORT --host 127.0.0.1", port, cwd: w.repos.find((r) => r.path.includes("web"))?.path ?? w.repos[0]?.path ?? ".", visibility: /\bpublic(ly)?\b|anyone|customers/i.test(text) ? "public" : "private", credentialIds: [] }
+}
+
+function webListOutput(db: Db, w: Workspace): string {
+  const list = sitesOf(db, w.id)
+  if (!list.length) return "No web apps in this workspace."
+  return list.map((x) => `${x.name}  ${siteUrl(db, x) ?? "(web hosting off)"}  port ${x.port}  ${x.visibility}  ${SITE_STATE_LABEL[siteState(db, x)].toLowerCase()}`).join("\n")
+}
+
+/** Steps for a request to host something, or to fix/restart a hosted app. Null when not about web apps. */
+function webSteps(db: Db, s: Session, w: Workspace, text: string, originMode: "plan" | "execution"): Step[] | null {
+  if (s.isScheduled || !webHostingOn(db)) return null
+  const named = sitesOf(db, w.id).find((x) => x.enabled && new RegExp(`\\b${x.name.replace(/[-_]/g, "[-_ ]")}\\b`, "i").test(text))
+  const enabled = sitesOf(db, w.id).filter((x) => x.enabled)
+  // Without a name, only guess the app when there is exactly one.
+  const existing = RESTART_RE.test(text) ? (named ?? ((HOST_RE.test(text) || WEBAPP_RE.test(text)) && enabled.length === 1 ? enabled[0] : undefined)) : undefined
+  if (!existing && !HOST_RE.test(text)) return null
+  if (existing) {
+    const logs = { t: "tool" as const, name: "web_logs", args: { site: existing.name, lines: 100 }, output: existing.logs.slice(-6).map((l) => l.text).join("\n") || "(no output yet)", access: { sourceKind: "web_logs" as const, sourceRef: existing.name, confidentiality: db.credentials.some((c) => existing.credentialIds.includes(c.id) && c.confidentiality === "PRIVATE") ? ("PRIVATE" as const) : ("PUBLIC" as const), integrity: "TAINTED" as const, piFlagged: false } }
+    if (originMode === "plan")
+      return [
+        { t: "tool", name: "web_list", args: {}, output: webListOutput(db, w) },
+        logs,
+        { t: "say", text: `\`${existing.name}\` is ${SITE_STATE_LABEL[siteState(db, existing)].toLowerCase()}. The logs above show what it printed last. Plan mode can't change files or restart apps — switch to Execution if you want me to fix and restart it.` },
+      ]
+    const vmUp = webSandboxOf(db, w.id)?.status === "running"
+    const dir = `/workspace/${existing.cwd === "." ? "" : `${existing.cwd}/`}`
+    return [
+      { t: "tool", name: "web_list", args: {}, output: webListOutput(db, w) },
+      logs,
+      { t: "tool", name: "Edit", args: { path: `${dir}package.json`, old_string: '"main": "server"', new_string: '"main": "server.js"' }, output: `Edited ${dir}package.json (1 replacement)` },
+      vmUp
+        ? { t: "tool", name: "web_restart", args: { site: existing.name }, output: `{ "site": "${existing.name}", "status": "running", "url": "${siteUrl(db, existing)}" }`, ms: 1800, effect: (d: D) => {
+            if (d.webSandboxes.find((v) => v.workspaceId === w.id)?.status === "running") markSiteRestartedDraft(d, existing.id)
+          } }
+        : { t: "tool", name: "web_restart", args: { site: existing.name }, output: "The web sandbox for this workspace is stopped. A Workspace Admin must start it first.", extra: { isError: true } },
+      { t: "say", text: vmUp ? `I fixed the start script and restarted \`${existing.name}\`. It's running again at ${siteUrl(db, existing)}.` : `I fixed the start script, but couldn't restart \`${existing.name}\` because the web sandbox is stopped. A Workspace Admin can start it under **Web apps**.` },
+    ]
+  }
+  const spec = siteSpecFor(db, w, text)
+  return [
+    { t: "tool", name: "web_list", args: {}, output: webListOutput(db, w) },
+    { t: "tool", name: "Read", args: { path: `/workspace/${spec.cwd === "." ? "" : `${spec.cwd}/`}package.json` }, output: '{ "scripts": { "dev": "vite", "build": "vite build" } }' },
+    { t: "say", text: `I'm asking to host this as a ${spec.visibility === "public" ? "**public** web app (anyone with the link can open it)" : "private web app (only members of this workspace can open it)"}. A Workspace Admin needs to approve it.` },
+    {
+      t: "approval",
+      kind: "web_site_register",
+      tool: "request_web_site",
+      args: { name: spec.name, command: spec.command, port: spec.port, cwd: spec.cwd, visibility: spec.visibility },
+      event: "web_site_approval_needed",
+      payload: {
+        site: spec,
+        originMode,
+        reason: `Host “${topic(text)}” so people can open it in a browser.`,
+        gateB: [
+          { severity: "info", text: "The request matches what the user asked for." },
+          ...(spec.visibility === "public" ? [{ severity: "warn" as const, text: "The app would be public: anyone with the link can open it without signing in." }] : []),
+        ],
+      },
+    },
+  ]
 }
 
 function planMarkdown(text: string, creds: Credential[], mcp: McpServer[], facts: string[]): string {
@@ -302,6 +382,9 @@ function planScript(db: Db, s: Session, w: Workspace, text: string): Step[] {
       { t: "approval", kind: "schedule_register", tool: "request_schedule", args: { name: spec.name, mode: spec.mode, rrule: spec.rrule }, event: "schedule_approval_needed", payload: { schedule: spec, originMode: "plan", gateB: [{ severity: "info", text: "Schedule prompt matches the user's request. Plan-mode schedules mount no credentials." }] } },
     ]
   }
+
+  const web = webSteps(db, s, w, text, "plan")
+  if (web) return web
 
   const privateDof = db.dofs.find((d) => w.enabledDofIds.includes(d.id) && d.confidentiality === "PRIVATE" && d.kind !== "workspace_logs")
   if (PRIVATE_RE.test(text) && privateDof) {
@@ -368,6 +451,8 @@ function execScript(db: Db, s: Session, w: Workspace, text: string): Step[] {
         { t: "approval", kind: "schedule_register", tool: "request_schedule", args: { name: spec.name, mode: spec.mode, rrule: spec.rrule }, event: "schedule_approval_needed", payload: { schedule: spec, originMode: "execution", gateB: [{ severity: "info", text: "Schedule prompt matches the user's request." }] } },
       ]
     }
+    const web = webSteps(db, s, w, text, "execution")
+    if (web) return web
     if (ROLLBACK_RE.test(text) && s.entryMode === "plan") {
       const reason = "The current approach no longer fits the request; I need to re-read the data sources before continuing."
       return [
@@ -756,7 +841,7 @@ export function followUpInPlan(sid: ID): Result<ID> {
 
 export type Decision = "approve" | "reject" | "abort" | "allow_once" | "deny_continue"
 
-export function decideApproval(aid: ID, decision: Decision, extra: { reason?: string; planMd?: string; credentialIds?: ID[]; mcpServerIds?: ID[]; schedule?: ScheduleSpec } = {}): Result {
+export function decideApproval(aid: ID, decision: Decision, extra: { reason?: string; planMd?: string; credentialIds?: ID[]; mcpServerIds?: ID[]; schedule?: ScheduleSpec; site?: WebSiteSpec } = {}): Result {
   const db = getDb()
   const a = db.approvals.find((x) => x.id === aid)
   const s = a && db.sessions.find((x) => x.id === a.sessionId)
@@ -900,6 +985,34 @@ export function decideApproval(aid: ID, decision: Decision, extra: { reason?: st
       }
       return ok()
     }
+    case "web_site_register": {
+      if (decision === "approve") {
+        if (!isWorkspaceAdmin(db, me, w)) return fail("Only a Workspace Admin can approve web apps.")
+        if (!webHostingOn(db)) return fail("Web hosting is turned off on this hortus server.")
+        const v = validateSiteSpec(db, w.id, extra.site ?? a.payload.site!, null)
+        if (!v.ok) return v
+        const why = webAdmission(db, w)
+        if (why) return fail(why)
+        let url = ""
+        withSession(sid, (d, x) => {
+          mark(d, "approved")
+          const id = createSiteFromApproval(d, w.id, v.value, me.id)
+          url = siteUrl(d as Db, v.value) ?? ""
+          pushEvent(d, x, "tool_result", { callId, name: "request_web_site", output: JSON.stringify({ site_id: id, name: v.value.name, url, status: "starting" }) })
+        })
+        start(sid, [
+          { t: "tool", name: "web_list", args: {}, output: webListOutput(getDb(), w), ms: 2600 },
+          { t: "say", text: `**${v.value.name}** is up at ${url}. ${v.value.visibility === "public" ? "Anyone with the link can open it." : "Members of this workspace can open it after signing in to hortus."} You can see its logs or restart it under **Web apps**.` },
+        ])
+      } else {
+        withSession(sid, (d, x) => {
+          mark(d, "rejected")
+          pushEvent(d, x, "tool_result", { callId, name: "request_web_site", output: `Web app request rejected by ${me.username}${extra.reason ? `: ${extra.reason}` : ""}`, isError: true })
+        })
+        start(sid, [{ t: "say", text: "Okay — I won't host it. You can still run it inside this session for testing." }])
+      }
+      return ok()
+    }
     case "classifier_override": {
       const tool = a.payload.tool ?? "Bash"
       if (decision === "allow_once") {
@@ -931,6 +1044,7 @@ let booted = false
 export function bootEngine() {
   if (booted) return
   booted = true
+  resumeWebSandboxes()
   for (const s of getDb().sessions) {
     if (s.status !== "running") continue
     if (s.isScheduled) {

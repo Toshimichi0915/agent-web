@@ -69,6 +69,10 @@ function toolSummary(name: string, args: Record<string, unknown> = {}): { verb: 
   if (name === "request_mcp_server") return { verb: "Requested connector", target: a("name") }
   if (name === "request_plan_rollback") return { verb: "Asked to return to Plan mode", target: "" }
   if (name === "request_schedule") return { verb: "Requested a schedule", target: a("name") }
+  if (name === "request_web_site") return { verb: "Asked to host a web app", target: a("name") }
+  if (name === "web_list") return { verb: "Listed web apps", target: "" }
+  if (name === "web_logs") return { verb: "Read logs of web app", target: a("site") }
+  if (name === "web_restart") return { verb: "Restarted web app", target: a("site") }
   return { verb: `Used ${name.replace(/_/g, " ")}`, target: "" }
 }
 

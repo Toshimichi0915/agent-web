@@ -54,6 +54,41 @@ export type SshSandbox = {
   idleSince: string | null
 }
 
+/** A web app hosted from a workspace (workspace_web_sites), plus mock runtime state. */
+export type WebVisibility = "private" | "public"
+export type WebSiteSpec = {
+  name: string
+  subdomain: string // empty = generate one
+  command: string
+  port: number
+  cwd: string // relative to /workspace
+  visibility: WebVisibility
+  credentialIds: ID[] // env credentials only
+}
+export type WebSiteProcess = "starting" | "running" | "crash_loop"
+export type WebLogLine = { at: string; stream: "out" | "err"; text: string }
+export type WebSite = WebSiteSpec & {
+  id: ID
+  workspaceId: ID
+  createdBy: ID | null
+  enabled: boolean
+  lastError: string | null // e.g. credential_revoked when hortus turned it off
+  created: string
+  updated: string
+  // mock runtime state
+  process: WebSiteProcess
+  exitCode: number | null
+  logs: WebLogLine[] // host-side ring buffer, secrets already hidden
+}
+
+/** The one web sandbox per workspace that runs all of its turned-on web apps. */
+export type WebSandbox = {
+  workspaceId: ID
+  status: "starting" | "running" | "stopped"
+  error: string | null // why it stopped, if hortus stopped it
+  since: string
+}
+
 export type EnrollCode = {
   id: ID // short hash prefix shown in the UI; plaintext is only shown once
   role: Role
@@ -138,6 +173,7 @@ export type Workspace = {
   approvalPolicy: "actor_or_admin" | "any_member"
   sshEnabled: boolean // set by Workspace Admins
   sshAllowInternalEgress: boolean // set by System Admins only
+  webAllowInternalEgress: boolean // set by System Admins only
   maxDailyUsd: number
   dailyUsd: number
   defaultSessionUsd: number | null
@@ -269,6 +305,7 @@ export type SessionStatus =
 export type AccessKind =
   | "dof"
   | "web"
+  | "web_logs"
   | "trigger_channel"
   | "rollback"
   | "upload"
@@ -391,6 +428,7 @@ export type ApprovalKind =
   | "add_mcp_server"
   | "rollback_to_plan"
   | "schedule_register"
+  | "web_site_register"
   | "classifier_override"
 
 export type GateBFinding = { severity: "info" | "warn"; text: string; span?: string }
@@ -421,6 +459,8 @@ export type ApprovalPayload = {
   // schedule_register
   schedule?: ScheduleSpec
   originMode?: Mode
+  // web_site_register
+  site?: WebSiteSpec
   // classifier_override
   callId?: string
   tool?: string
@@ -449,6 +489,7 @@ export const EVENT_TYPES = [
   "mcp_approval_needed",
   "rollback_approval_needed",
   "schedule_approval_needed",
+  "web_site_approval_needed",
   "classifier_halted",
   "workspace_config_invalid",
   "resource_revoked",
@@ -457,6 +498,8 @@ export const EVENT_TYPES = [
   "session_failed",
   "budget_or_timeout_reached",
   "quota_exceeded",
+  "web_site_crashed",
+  "web_vm_stopped",
 ] as const
 export type EventType = (typeof EVENT_TYPES)[number]
 
@@ -498,6 +541,17 @@ export type ModelConfig = {
 export type HortusConfig = {
   console: { listen: string; base_url: string; tls: { cert: string; key: string } | null; trust_proxy: boolean }
   ssh: { listen: string | null; public_host: string | null; proxy_protocol: boolean; keepalive_interval_s: number; keepalive_count_max: number }
+  web: {
+    base_domain: string | null // null = web hosting off
+    max_sites_per_workspace: number
+    max_conns_per_site: number
+    max_request_body_mb: number
+    request_timeout_s: number
+    stream_idle_timeout_s: number
+    public_rate_limit_rpm: number
+    public_max_conns_per_ip: number
+    public_max_stream_min: number
+  }
   models: Record<LlmRole, ModelConfig>
   search: { provider: string; endpoint: string | null; max_results: number }
   vm: {
@@ -508,6 +562,10 @@ export type HortusConfig = {
     max_login: number
     max_inspect: number
     max_shell: number
+    max_web: number
+    web_cpus: number
+    web_mem_mb: number
+    web_scratch_mb: number
     inspect_idle_timeout_s: number
     idle_timeout_min: number
     shell_idle_timeout_min: number
@@ -543,6 +601,8 @@ export type Db = {
   lastAuthAt: Record<ID, string> // when each user last signed in or confirmed their password/passkey
   sshSandboxes: SshSandbox[]
   sshHostKeyFingerprint: string
+  webSites: WebSite[]
+  webSandboxes: WebSandbox[]
   enrollCodes: EnrollCode[]
   consoleSessions: ConsoleSession[]
   groups: Group[]

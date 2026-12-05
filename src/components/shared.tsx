@@ -228,9 +228,9 @@ export function PageHeader({ title, description, actions }: { title: string; des
   )
 }
 
-export function Section({ title, description, actions, children, className }: { title?: string; description?: React.ReactNode; actions?: React.ReactNode; children: React.ReactNode; className?: string }) {
+export function Section({ title, description, actions, children, className, id }: { title?: string; description?: React.ReactNode; actions?: React.ReactNode; children: React.ReactNode; className?: string; id?: string }) {
   return (
-    <section className={cn("mb-8", className)}>
+    <section id={id} className={cn("mb-8", className)}>
       {(title || actions) && (
         <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
           <div className="min-w-0">
@@ -325,7 +325,7 @@ export function CommitInput({
     }
     const r = onCommit(text.trim())
     if (r && !r.ok) {
-      toast.error(r.error)
+      if (r.error) toast.error(r.error) // empty: the caller handles it, e.g. by asking for confirmation first
       setText(initial)
     } else toast.success("Saved")
   }
@@ -436,6 +436,7 @@ export function DemoTag() {
 export const SOURCE_LABEL: Record<string, string> = {
   dof: "data source",
   web: "web page",
+  web_logs: "web app logs",
   upload: "uploaded file",
   trigger_channel: "chat message",
   mcp: "connector",

@@ -15,8 +15,8 @@ import { useDb, useMe } from "@/lib/store"
 import type { EventType } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
-const ACTION_EVENTS: EventType[] = ["plan_approval_needed", "credential_approval_needed", "mcp_approval_needed", "rollback_approval_needed", "schedule_approval_needed", "classifier_halted"]
-const PROBLEM_EVENTS: EventType[] = ["session_failed", "budget_or_timeout_reached", "quota_exceeded", "workspace_config_invalid", "resource_revoked", "credential_revoked"]
+const ACTION_EVENTS: EventType[] = ["plan_approval_needed", "credential_approval_needed", "mcp_approval_needed", "rollback_approval_needed", "schedule_approval_needed", "web_site_approval_needed", "classifier_halted"]
+const PROBLEM_EVENTS: EventType[] = ["session_failed", "budget_or_timeout_reached", "quota_exceeded", "workspace_config_invalid", "resource_revoked", "credential_revoked", "web_site_crashed", "web_vm_stopped"]
 
 export function InboxPage() {
   const db = useDb()

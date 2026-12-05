@@ -1,7 +1,7 @@
 import * as React from "react"
 import { Link } from "react-router"
 import { toast } from "sonner"
-import { BlocksIcon, CirclePauseIcon, KeyRoundIcon, SquareTerminalIcon, CirclePlayIcon, DatabaseIcon, HashIcon, PencilIcon, PlusIcon, RefreshCwIcon, RotateCwIcon, SettingsIcon, TicketIcon, Trash2Icon, UserIcon, UsersIcon } from "lucide-react"
+import { BlocksIcon, CirclePauseIcon, GlobeIcon, KeyRoundIcon, SquareTerminalIcon, CirclePlayIcon, DatabaseIcon, HashIcon, PencilIcon, PlusIcon, RefreshCwIcon, RotateCwIcon, SettingsIcon, TicketIcon, Trash2Icon, UserIcon, UsersIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -15,6 +15,9 @@ import { Textarea } from "@/components/ui/textarea"
 import { AclEditor, CidrEditor, ConfidentialityField, DnsZoneEditor, FieldBlock, StringListEditor, validateCidr } from "@/components/editors"
 import { CredentialsManager, McpManager } from "@/components/resources"
 import { SshKeysList, SshSandboxesList } from "@/components/ssh"
+import { WebSandboxesList } from "@/components/web"
+import { liveWebSandboxes, SUBDOMAIN_RE, webHostingOn } from "@/lib/web"
+import { setWebHosting } from "@/lib/actions"
 import { Callout, CommitInput, ConfBadge, CopyButton, EmptyState, IntegrityBadge, Mono, PageHeader, Pill, Row, RowMenu, Rows, Section, SecretInput, toastResult } from "@/components/shared"
 import {
   addGroupMember,
@@ -104,6 +107,7 @@ function Overview() {
   const invalid = db.workspaces.filter((w) => w.configInvalid)
   const lowDisk = db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb
   const sshOpen = liveSshSandboxes(db, (v) => v.connections > 0).length
+  const webLive = liveWebSandboxes(db).length
   const rows = db.usageDaily.filter((u) => u.bucket === "global").sort((a, b) => a.day.localeCompare(b.day)).slice(-14)
   const max = Math.max(1, ...rows.map((r) => r.usd))
   const top = db.workspaces
@@ -127,7 +131,7 @@ function Overview() {
             <ul className="list-disc space-y-0.5 pl-5">
               <li>No new model calls are made; running turns stop at their next step.</li>
               <li>New sessions, replies, scheduled runs and chat triggers are refused.</li>
-              <li>Files, settings, the Console and SSH connections stay available.</li>
+              <li>Files, settings, the Console, SSH connections and web apps stay available.</li>
             </ul>
           </>
         ),
@@ -165,11 +169,12 @@ function Overview() {
       </Section>
 
       <Section>
-        <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {[
             { k: "Running sessions", v: `${running} of ${db.config.vm.max_concurrent}`, sub: "sandboxes in use" },
             { k: "Pending approvals", v: String(waitingApproval), sub: "across all workspaces" },
             { k: "SSH sandboxes", v: `${sshOpen} of ${db.config.vm.max_shell}`, sub: sshEndpoint(db) ? "with open connections" : "SSH server is off" },
+            { k: "Web sandboxes", v: `${webLive} of ${db.config.vm.max_web}`, sub: webHostingOn(db) ? "hosting web apps" : "web hosting is off" },
             { k: "Active users", v: String(db.users.filter((u) => !u.disabled).length), sub: `${db.workspaces.length} workspaces` },
             { k: "Server free disk", v: mb(db.hostFreeDiskMb), sub: lowDisk ? "below the minimum — sessions can't start" : `minimum ${mb(db.config.workspaces.min_free_disk_mb)}`, warn: lowDisk },
           ].map((s) => (
@@ -232,6 +237,10 @@ function Overview() {
 
       <Section title="SSH sandboxes" description="Private sandboxes of people working on a workspace through SSH, SFTP or a code editor. Idle ones shut down on their own after a few minutes.">
         <SshSandboxesList />
+      </Section>
+
+      <Section title="Web sandboxes" description="One per workspace that hosts web apps. They keep running until their apps are turned off or someone stops them.">
+        <WebSandboxesList />
       </Section>
 
       {invalid.length > 0 && (
@@ -812,7 +821,7 @@ function AdminWorkspaces() {
     <>
       <PageHeader
         title="Workspaces"
-        description="Every workspace on this instance. You can create and delete them and set their quota, daily ceiling, network and SSH rules; you only see sessions and files of workspaces you belong to."
+        description="Every workspace on this instance. You can create and delete them and set their quota, daily ceiling, network, SSH and web app rules; you only see sessions and files of workspaces you belong to."
         actions={
           <Button onClick={() => setOpen(true)}>
             <PlusIcon /> New workspace
@@ -845,6 +854,8 @@ function AdminWorkspaces() {
                       {w.configInvalid && <Pill tone="amber">Needs setup</Pill>}
                       {w.egressAllowCidrs.length > 0 && <Pill>Internal network</Pill>}
                       {!w.sshEnabled ? <Pill>SSH off</Pill> : w.sshAllowInternalEgress && <Pill>SSH reaches internal network</Pill>}
+                      {db.webSites.some((x) => x.workspaceId === w.id && x.enabled && x.visibility === "public") && <Pill tone="amber">Public web app</Pill>}
+                      {w.webAllowInternalEgress && <Pill>Web apps reach internal network</Pill>}
                     </div>
                     <p className="text-xs text-muted-foreground">{w.ownerKind === "group" ? `Group · ${ownerLabel(db, w)}` : `Personal · ${ownerLabel(db, w)}`}</p>
                   </TableCell>
@@ -874,6 +885,11 @@ function AdminWorkspaces() {
                       <DropdownMenuItem asChild>
                         <Link to={`/settings/workspace/${w.id}/ssh`}>
                           <SquareTerminalIcon /> SSH access
+                        </Link>
+                      </DropdownMenuItem>
+                      <DropdownMenuItem asChild>
+                        <Link to={`/settings/workspace/${w.id}/web`}>
+                          <GlobeIcon /> Web apps
                         </Link>
                       </DropdownMenuItem>
                       <DropdownMenuSeparator />
@@ -1767,6 +1783,7 @@ function System() {
         </Rows>
       </Section>
       <SshServer />
+      <WebHosting />
       <Section title="Sandboxes" description="Every session runs in its own isolated sandbox. Set how big each one is and how many may run at once.">
         <Rows>
           <NumRow id="v-cpus" label="CPU cores per sandbox" value={c.vm.cpus} min={1} max={64} restart onSet={(x, n) => (x.vm.cpus = n)} />
@@ -1778,6 +1795,10 @@ function System() {
           <NumRow id="v-inspect-idle" label="Diff viewer idle timeout" suffix="s" value={c.vm.inspect_idle_timeout_s} min={5} restart onSet={(x, n) => (x.vm.inspect_idle_timeout_s = n)} />
           <NumRow id="v-shell" label="SSH sandboxes at once" description="One per person and workspace while connected. Idle ones are shut down first to make room." value={c.vm.max_shell} min={0} max={256} restart onSet={(x, n) => (x.vm.max_shell = n)} />
           <NumRow id="v-shell-idle" label="Keep idle SSH sandboxes for" description="After the last SSH connection closes, so reconnecting is quick." suffix="min" value={c.vm.shell_idle_timeout_min} min={1} restart onSet={(x, n) => (x.vm.shell_idle_timeout_min = n)} />
+          <NumRow id="v-web" label="Web sandboxes at once" description="One per workspace that hosts web apps. When all are in use, other workspaces can't start apps; running ones are never stopped to make room." value={c.vm.max_web} min={0} max={256} restart onSet={(x, n) => (x.vm.max_web = n)} />
+          <NumRow id="v-web-cpus" label="CPU cores per web sandbox" value={c.vm.web_cpus} min={1} max={64} restart onSet={(x, n) => (x.vm.web_cpus = n)} />
+          <NumRow id="v-web-mem" label="Memory per web sandbox" suffix="MB" value={c.vm.web_mem_mb} min={256} restart onSet={(x, n) => (x.vm.web_mem_mb = n)} />
+          <NumRow id="v-web-scratch" label="Temporary disk per web sandbox" description="For files apps write outside /workspace. Cleared when the sandbox restarts." suffix="MB" value={c.vm.web_scratch_mb} min={256} restart onSet={(x, n) => (x.vm.web_scratch_mb = n)} />
           <NumRow id="v-idle" label="Put idle sandboxes to sleep after" description="The session stays open; its sandbox wakes up again on the next message." suffix="min" value={c.vm.idle_timeout_min} min={1} restart onSet={(x, n) => (x.vm.idle_timeout_min = n)} />
           <NumRow id="v-boot" label="Boot timeout" suffix="s" value={c.vm.boot_timeout_s} min={5} restart onSet={(x, n) => (x.vm.boot_timeout_s = n)} />
           <TextRow id="v-img" label="Sandbox image directory" value={c.vm.image_dir} restart onSet={(x, v) => (x.vm.image_dir = v)} />
@@ -1792,6 +1813,144 @@ function System() {
         </Rows>
       </Section>
     </>
+  )
+}
+
+function WebHosting() {
+  const db = useDb()
+  const wcfg = db.config.web
+  const saved = () => toast.success("Saved")
+  const [draft, setDraft] = React.useState(wcfg.base_domain ?? "")
+  React.useEffect(() => {
+    if (window.location.hash === "#web-hosting") document.getElementById("web-hosting")?.scrollIntoView({ block: "start" })
+  }, [])
+  const consoleHost = (() => {
+    try {
+      return new URL(db.config.console.base_url).hostname
+    } catch {
+      return ""
+    }
+  })()
+  const domainError = (v: string): string | null => {
+    const d = v.trim().toLowerCase()
+    if (!d) return "Enter a domain such as apps.example.net."
+    if (/[:/]/.test(d)) return "Enter just the domain, without https://, a port or a path."
+    if (/^\d+(\.\d+){3}$/.test(d) || d.includes("[")) return "Use a domain name, not an IP address."
+    if (!d.split(".").every((label) => SUBDOMAIN_RE.test(label))) return "That isn't a valid domain name."
+    if (consoleHost.endsWith(`.${d}`)) return `The Console (${consoleHost}) can't be under this domain. Use a sibling domain such as apps.${consoleHost.split(".").slice(-2).join(".")}.`
+    return null
+  }
+  const draftError = draft.trim() ? domainError(draft) : null
+  const setOn = async (on: boolean) => {
+    if (on) {
+      setWebHosting(draft.trim().toLowerCase())
+      saved()
+      return
+    }
+    const live = liveWebSandboxes(db).length
+    const ok = await confirm({
+      title: "Turn off web hosting?",
+      description: `Every web app on this server stops being reachable${live ? ` and ${live === 1 ? "the running web sandbox is" : `all ${live} running web sandboxes are`} stopped` : ""}. Pending requests to host apps are cancelled. Apps and their settings are kept; Workspace Admins can still turn them off or delete them.`,
+      confirmText: "Turn off",
+      destructive: true,
+    })
+    if (!ok) return
+    setDraft(wcfg.base_domain ?? "")
+    setWebHosting(null)
+    saved()
+  }
+  const nested = !!wcfg.base_domain && wcfg.base_domain.endsWith(`.${consoleHost}`)
+  return (
+    <Section id="web-hosting" className="scroll-mt-4" title="Web hosting" description="Lets workspaces host web apps, APIs and dashboards at their own addresses. Each workspace's apps run in one sandbox with only that workspace's files.">
+      <Rows>
+        <Row
+          label={
+            <span className="flex flex-wrap items-center gap-2">
+              Allow web apps <Restart />
+            </span>
+          }
+          htmlFor="web-on"
+          description={wcfg.base_domain ? "When off, existing apps stop being reachable. Workspace Admins can still turn them off or delete them." : "Enter the domain for apps below first."}
+        >
+          <Switch id="web-on" checked={!!wcfg.base_domain} disabled={!wcfg.base_domain && (!draft.trim() || !!draftError)} onCheckedChange={(v) => void setOn(v)} />
+        </Row>
+        {!wcfg.base_domain && (
+          <Row
+            label="Domain for apps"
+            htmlFor="web-domain-draft"
+            description={
+              <>
+                Each app gets an address under it, such as docs-a1b2.apps.example.com. You'll need a wildcard DNS record and TLS certificate for it pointing at this server. Use localhost to try it out on this machine.
+                {draftError && (
+                  <span id="web-domain-error" role="alert" className="mt-1 block text-destructive">
+                    {draftError}
+                  </span>
+                )}
+              </>
+            }
+          >
+            <Input id="web-domain-draft" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="apps.example.com" aria-invalid={!!draftError} aria-describedby={draftError ? "web-domain-error" : undefined} className="w-full font-mono text-[0.8125rem] sm:w-64" spellCheck={false} />
+          </Row>
+        )}
+        {wcfg.base_domain && (
+          <>
+            <Row
+              label={
+                <span className="flex flex-wrap items-center gap-2">
+                  Domain for apps <Restart />
+                </span>
+              }
+              htmlFor="web-domain"
+              description={`Each app gets an address under it, such as docs-a1b2.${wcfg.base_domain}. Point a wildcard DNS record (*.${wcfg.base_domain}) and a wildcard TLS certificate at this server. Use localhost to try it out on this machine.`}
+            >
+              <CommitInput
+                id="web-domain"
+                value={wcfg.base_domain}
+                className="[&_input]:font-mono [&_input]:text-[0.8125rem]"
+                onCommit={(v) => {
+                  const err = domainError(v)
+                  if (err) return { ok: false, error: err }
+                  const next = v.trim().toLowerCase()
+                  if (next === wcfg.base_domain) return
+                  void confirm({
+                    title: "Change the domain for apps?",
+                    description: `Every web app gets a new address under ${next}, and links people already have stop working. Set up the wildcard DNS record and TLS certificate for *.${next} first.`,
+                    confirmText: "Change domain",
+                  }).then((ok) => {
+                    if (ok) {
+                      updateConfig((x) => void (x.web.base_domain = next))
+                      toast.success("Saved")
+                    }
+                  })
+                  return { ok: false, error: "" }
+                }}
+              />
+            </Row>
+            <NumRow id="web-max-sites" label="Apps per workspace" value={wcfg.max_sites_per_workspace} min={1} max={100} restart onSet={(x, n) => (x.web.max_sites_per_workspace = n)} />
+            <NumRow id="web-conns" label="Open connections per app" description="Visitors beyond this get a “try again later” page." value={wcfg.max_conns_per_site} min={1} restart onSet={(x, n) => (x.web.max_conns_per_site = n)} />
+            <NumRow id="web-body" label="Largest upload to an app" suffix="MB" value={wcfg.max_request_body_mb} min={1} restart onSet={(x, n) => (x.web.max_request_body_mb = n)} />
+            <NumRow id="web-timeout" label="Wait for an app to answer" description="If an app takes longer to start replying, the visitor gets a timeout error." suffix="s" value={wcfg.request_timeout_s} min={1} restart onSet={(x, n) => (x.web.request_timeout_s = n)} />
+            <NumRow id="web-idle" label="Close silent live connections after" description="Live updates and WebSockets with no traffic in either direction." suffix="s" value={wcfg.stream_idle_timeout_s} min={10} restart onSet={(x, n) => (x.web.stream_idle_timeout_s = n)} />
+          </>
+        )}
+      </Rows>
+      {wcfg.base_domain && (
+        <>
+          <h3 className="mt-5 mb-2 text-sm font-medium">Limits for public apps</h3>
+          <p className="mb-3 text-[0.8125rem] text-muted-foreground">Public apps can be opened without signing in, so each visitor's address is limited to protect the server.</p>
+          <Rows>
+            <NumRow id="web-rpm" label="Requests per minute per visitor" value={wcfg.public_rate_limit_rpm} min={1} restart onSet={(x, n) => (x.web.public_rate_limit_rpm = n)} />
+            <NumRow id="web-ipconns" label="Open connections per visitor" value={wcfg.public_max_conns_per_ip} min={1} restart onSet={(x, n) => (x.web.public_max_conns_per_ip = n)} />
+            <NumRow id="web-stream" label="Longest live connection" description="Live updates and WebSockets to public apps are closed after this long; visitors' pages usually reconnect by themselves." suffix="min" value={wcfg.public_max_stream_min} min={1} restart onSet={(x, n) => (x.web.public_max_stream_min = n)} />
+          </Rows>
+        </>
+      )}
+      {nested && (
+        <div className="mt-3">
+          <Callout tone="amber">The app domain is inside the Console's domain. Apps could then show passkey prompts for the Console. A sibling domain (such as apps.example.net next to hortus.example.net) is safer.</Callout>
+        </div>
+      )}
+    </Section>
   )
 }
 

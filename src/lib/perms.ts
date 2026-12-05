@@ -172,12 +172,13 @@ export function canDecide(db: Db, u: User | undefined, s: Session, a: Approval):
   const w = db.workspaces.find((x) => x.id === s.workspaceId)
   if (!u || !w || u.disabled) return { approve: false, reject: false, why: "No access" }
   const policyOk = eligibleApprovers(db, s, w).includes(u.id)
-  if (a.kind === "schedule_register") {
+  if (a.kind === "schedule_register" || a.kind === "web_site_register") {
     const admin = isWorkspaceAdmin(db, u, w)
+    const what = a.kind === "schedule_register" ? "schedules" : "web apps"
     return {
       approve: admin,
       reject: admin || policyOk,
-      why: admin ? undefined : "Only a Workspace Admin can approve schedules. You can still reject this request.",
+      why: admin ? undefined : policyOk ? `Only a Workspace Admin can approve ${what}. You can still reject this request.` : `Only a Workspace Admin can approve ${what}.`,
     }
   }
   return {

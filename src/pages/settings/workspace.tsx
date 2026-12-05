@@ -8,6 +8,8 @@ import { ChannelsManager } from "@/components/channels"
 import { CidrEditor } from "@/components/editors"
 import { CredentialsManager, McpManager } from "@/components/resources"
 import { SshHomesList, SshSandboxesList } from "@/components/ssh"
+import { WebSandboxPanel, WebSitesList } from "@/components/web"
+import { webHostingOn } from "@/lib/web"
 import { Callout, CommitInput, ConfBadge, EmptyState, IntegrityBadge, Mono, PageHeader, Pill, Row, Rows, ScopeBadge, Section, toastResult, DOF_KIND_LABEL, PLATFORM_NAME } from "@/components/shared"
 import { resourceUsage, setResourceEnabled, updateWorkspace } from "@/lib/actions"
 import { fullTime, plural, relTime, usd, resetTime } from "@/lib/format"
@@ -106,8 +108,8 @@ function Resources({ w, admin }: { w: Workspace; admin: boolean }) {
   const triggers = db.triggerChannels.filter((t) => t.workspaceId === w.id)
   const toggle = (kind: "dof" | "credential" | "mcp_server", id: string, name: string) => async (v: boolean) => {
     if (v || kind === "dof") return void toastResult(setResourceEnabled(w.id, kind, id, v), `${name} turned ${v ? "on" : "off"}`)
-    const { sessions, schedules } = resourceUsage(db, w.id, kind, id)
-    if (sessions.length || schedules.length) {
+    const { sessions, schedules, webSites } = resourceUsage(db, w.id, kind, id)
+    if (sessions.length || schedules.length || webSites.length) {
       const ok = await confirm({
         title: `Turn off ${name}?`,
         description: (
@@ -123,6 +125,11 @@ function Resources({ w, admin }: { w: Workspace; admin: boolean }) {
               {schedules.length > 0 && (
                 <li>
                   {plural(schedules.length, "schedule")} will stop running until edited: {schedules.map((x) => `“${x.name}”`).join(", ")}.
+                </li>
+              )}
+              {webSites.length > 0 && (
+                <li>
+                  {plural(webSites.length, "web app")} will be turned off: {webSites.map((x) => `“${x.name}”`).join(", ")}. Other web apps in this workspace restart.
                 </li>
               )}
             </ul>
@@ -569,6 +576,47 @@ function SshAccess({ w, admin, sys }: { w: Workspace; admin: boolean; sys: boole
   )
 }
 
+function WebApps({ w, sys }: { w: Workspace; sys: boolean }) {
+  const db = useDb()
+  const me = useMe()
+  const hosting = webHostingOn(db)
+  const noRanges = w.egressAllowCidrs.length === 0 && db.config.network.egress_allow_cidrs.length === 0
+  return (
+    <>
+      <PageHeader title="Web apps" description="Web apps, APIs and dashboards this workspace hosts from its files. Workspace Admins add, change and turn off apps; any member can restart them and read their logs." />
+      {!hosting && (
+        <div className="mb-5">
+          <Callout tone="amber">Web hosting is turned off for the whole hortus server. Existing apps aren't reachable, but you can still turn them off or delete them.</Callout>
+        </div>
+      )}
+      <Section title="Apps">
+        <WebSitesList w={w} />
+        {isMember(db, me, w) && hosting && (
+          <Button asChild variant="link" size="sm" className="mt-1 px-0">
+            <Link to={`/w/${w.id}/apps`}>Open the Web apps page</Link>
+          </Button>
+        )}
+      </Section>
+      {hosting && (
+        <Section>
+          <WebSandboxPanel w={w} />
+        </Section>
+      )}
+      <Section title="Network">
+        <Rows>
+          <Row
+            label="Let web apps reach internal networks"
+            htmlFor="web-internal"
+            description={`${sys ? "" : `${SYS_ONLY} `}When off, apps reach the public internet only. When on, they can also reach the internal ranges allowed under Network, such as a company database. Apps get no automatic safety checks, so leave this off unless an app needs it.${noRanges ? " No internal ranges are allowed under Network yet, so this has no effect for now." : ""}`}
+          >
+            <Switch id="web-internal" checked={w.webAllowInternalEgress} disabled={!sys} onCheckedChange={(v) => toastResult(updateWorkspace(w.id, { webAllowInternalEgress: v }), v ? "Web apps can now reach internal networks" : "Web apps are limited to the public internet")} />
+          </Row>
+        </Rows>
+      </Section>
+    </>
+  )
+}
+
 function Network({ w, sys }: { w: Workspace; sys: boolean }) {
   const db = useDb()
   const n = db.config.network
@@ -727,6 +775,8 @@ export function WorkspaceSection({ workspace: w, section }: { workspace: Workspa
         return <Storage w={w} sys={sys} />
       case "ssh":
         return <SshAccess w={w} admin={admin} sys={sys} />
+      case "web":
+        return <WebApps w={w} sys={sys} />
       case "network":
         return <Network w={w} sys={sys} />
       case "members":
@@ -741,7 +791,7 @@ export function WorkspaceSection({ workspace: w, section }: { workspace: Workspa
     <>
       {outsider && (
         <div className="mb-5">
-          <Callout title="You're viewing this workspace as a System Admin">You aren't a member, so you can't see its sessions or files. You can set its quota, daily ceiling, network and SSH rules, and delete it.</Callout>
+          <Callout title="You're viewing this workspace as a System Admin">You aren't a member, so you can't see its sessions or files. You can set its quota, daily ceiling, network, SSH and web app rules, stop or restart its web sandbox, and delete it.</Callout>
         </div>
       )}
       {body}

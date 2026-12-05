@@ -7,6 +7,7 @@ import { effectiveBaseUrl, isSearchProvider, isValidLlmProviderName, knownModelP
 import { minIntervalMinutes } from "./rrule"
 import { diskUsedMb, fingerprint, liveSshSandboxes, MAX_SSH_KEYS, parsePublicKey, recentlyAuthenticated, sshConnectedUsers, sshEndpoint } from "./ssh"
 import { getDb, mutate } from "./store"
+import { cwdError, generateSubdomain, liveWebSandboxes, MAX_LOG_LINES, SITE_NAME_RE, siteUrl, subdomainError, webHostingOn, webOwnerProblem, webSandboxOf } from "./web"
 import type {
   Credential,
   Db,
@@ -32,6 +33,9 @@ import type {
   SshSandbox,
   TriggerChannel,
   Upload,
+  WebLogLine,
+  WebSite,
+  WebSiteSpec,
   Workspace,
 } from "./types"
 import { EVENT_TYPES } from "./types"
@@ -179,6 +183,7 @@ export function revalidate(db: D) {
       ]
       if (missing.length) reasons.push(`Schedule “${sch.name}” uses a credential or connector that is no longer turned on. Edit the schedule or turn it back on.`)
     }
+    revalidateWebApps(db, w)
     const wasInvalid = w.configInvalid
     w.configInvalid = reasons.length > 0
     w.configInvalidReason = reasons.length ? reasons.join("\n") : null
@@ -635,6 +640,7 @@ export function createWorkspace(input: { name: string; ownerKind: "user" | "grou
       approvalPolicy: "actor_or_admin",
       sshEnabled: true,
       sshAllowInternalEgress: false,
+      webAllowInternalEgress: false,
       maxDailyUsd: daily,
       dailyUsd: daily,
       defaultSessionUsd: null,
@@ -683,6 +689,10 @@ export function updateWorkspace(id: ID, patch: Partial<Workspace>): Result {
     const i = d.workspaces.findIndex((x) => x.id === id)
     d.workspaces[i] = next as Draft<Workspace>
     if (!next.sshEnabled) stopSshSandboxes(d, (v) => v.workspaceId === id)
+    if (patch.quotaMb !== undefined && diskUsedMb(next) >= next.quotaMb && d.webSandboxes.some((v) => v.workspaceId === id && v.status !== "stopped")) {
+      stopWebSandboxDraft(d, id, "quota_exceeded")
+      notify(d, workspaceAdmins(d, next), { workspaceId: id, sessionId: null, eventType: "quota_exceeded", title: next.name })
+    }
   })
   return done()
 }
@@ -698,6 +708,8 @@ export function deleteWorkspace(id: ID) {
     db.notificationChannels = db.notificationChannels.filter((c) => !(c.ownerKind === "workspace" && c.ownerId === id))
     db.dofs = db.dofs.filter((x) => x.ownerWorkspaceId !== id)
     stopSshSandboxes(db, (v) => v.workspaceId === id)
+    db.webSites = db.webSites.filter((x) => x.workspaceId !== id)
+    db.webSandboxes = db.webSandboxes.filter((x) => x.workspaceId !== id)
     for (const t of db.triggerChannels) if (t.workspaceId === id) t.workspaceId = null
     db.workspaces = db.workspaces.filter((w) => w.id !== id)
   })
@@ -713,7 +725,8 @@ export function resourceUsage(db: Db, wid: ID, kind: "credential" | "mcp_server"
       ((kind === "credential" ? s.approvedCredentialIds : s.approvedMcpServerIds).includes(rid) || db.approvals.some((a) => a.sessionId === s.id && a.status === "pending" && uses(a.payload))),
   )
   const schedules = db.schedules.filter((x) => x.workspaceId === wid && (kind === "credential" ? x.credentialIds : x.mcpServerIds).includes(rid))
-  return { sessions, schedules }
+  const webSites = kind === "credential" ? db.webSites.filter((x) => x.workspaceId === wid && x.enabled && x.credentialIds.includes(rid)) : []
+  return { sessions, schedules, webSites }
 }
 
 export function setResourceEnabled(wid: ID, kind: "dof" | "credential" | "mcp_server", rid: ID, enabled: boolean): Result {
@@ -962,6 +975,8 @@ export function saveCredential(input: Omit<Credential, "id" | "created" | "updat
       ...db.schedules.filter((s) => s.enabled && s.credentialIds.includes(input.id!)).map((s) => ({ label: `schedule “${s.name}”`, ids: s.credentialIds })),
       ...db.sessions.filter((s) => !isTerminal(s) && s.approvedCredentialIds.includes(input.id!)).map((s) => ({ label: `session “${s.title}”`, ids: s.approvedCredentialIds })),
       ...db.approvals.filter((a) => a.status === "pending" && a.payload.credentialIds?.includes(input.id!)).map((a) => ({ label: "a pending approval", ids: a.payload.credentialIds! })),
+      ...db.approvals.filter((a) => a.status === "pending" && a.payload.site?.credentialIds.includes(input.id!)).map((a) => ({ label: "a pending web app request", ids: a.payload.site!.credentialIds })),
+      ...db.webSites.filter((x) => x.enabled && x.credentialIds.includes(input.id!)).map((x) => ({ label: `web app “${x.name}”`, ids: x.credentialIds })),
     ]
     for (const g of groups) {
       const set = g.ids.map((id) => (id === input.id ? candidate : db.credentials.find((c) => c.id === id))).filter(Boolean) as Credential[]
@@ -1176,6 +1191,360 @@ export function simulateSshDisconnect(wid: ID, userId: ID) {
     if (v) Object.assign(v, { connections: 0, idleSince: nowIso() })
   })
 }
+
+// ───────────────────────── web apps ─────────────────────────
+
+const bootTokens = new Map<ID, number>()
+let bootSeq = 0
+
+function appendLogs(site: Draft<WebSite>, lines: { stream?: WebLogLine["stream"]; text: string }[]) {
+  for (const l of lines) site.logs.push({ at: nowIso(), stream: l.stream ?? "out", text: l.text })
+  if (site.logs.length > MAX_LOG_LINES) site.logs.splice(0, site.logs.length - MAX_LOG_LINES)
+}
+
+function startupLines(site: WebSite): { text: string }[] {
+  return [{ text: `$ cd /workspace/${site.cwd === "." ? "" : site.cwd} && ${site.command}`.replace("/workspace/ &&", "/workspace &&") }, { text: `Listening on http://127.0.0.1:${site.port}` }]
+}
+
+/** Marks the sandbox (or one app) as running a moment after it was started. */
+function finishStarting(wid: ID, siteId?: ID) {
+  const token = ++bootSeq
+  bootTokens.set(siteId ?? wid, token)
+  setTimeout(() => {
+    if (bootTokens.get(siteId ?? wid) !== token) return
+    bootTokens.delete(siteId ?? wid)
+    mutate((db) => {
+      const vm = db.webSandboxes.find((v) => v.workspaceId === wid)
+      if (!vm || vm.status === "stopped") return
+      if (vm.status === "starting") Object.assign(vm, { status: "running", since: nowIso(), error: null })
+      for (const site of db.webSites) {
+        if (site.workspaceId !== wid || !site.enabled || site.process !== "starting" || (siteId && site.id !== siteId)) continue
+        site.process = "running"
+        site.exitCode = null
+        appendLogs(site, startupLines(site as WebSite))
+      }
+    })
+  }, 2200)
+}
+
+/** Starts (or restarts from scratch) a workspace's web sandbox for its turned-on apps. */
+function bootWebSandboxDraft(db: D, wid: ID) {
+  const vm = db.webSandboxes.find((v) => v.workspaceId === wid)
+  if (vm) Object.assign(vm, { status: "starting", error: null, since: nowIso() })
+  else db.webSandboxes.push({ workspaceId: wid, status: "starting", error: null, since: nowIso() })
+  for (const site of db.webSites) if (site.workspaceId === wid && site.enabled) site.process = "starting"
+  finishStarting(wid)
+}
+
+/** Stops a workspace's web sandbox. `error` says why when hortus (not a person) stopped it. */
+function stopWebSandboxDraft(db: D, wid: ID, error: string | null, notifyAdmins = false) {
+  const vm = db.webSandboxes.find((v) => v.workspaceId === wid)
+  if (!vm || vm.status === "stopped") return
+  bootTokens.delete(wid)
+  for (const x of db.webSites) if (x.workspaceId === wid) bootTokens.delete(x.id)
+  Object.assign(vm, { status: "stopped", error, since: nowIso() })
+  const w = db.workspaces.find((x) => x.id === wid)
+  if (notifyAdmins && w) notify(db, workspaceAdmins(db, w), { workspaceId: wid, sessionId: null, eventType: "web_vm_stopped", title: w.name })
+}
+
+/** After a change to apps: start the sandbox if an app is on, stop it if none is. */
+function syncWebSandboxDraft(db: D, wid: ID) {
+  const anyOn = db.webSites.some((x) => x.workspaceId === wid && x.enabled)
+  const vm = db.webSandboxes.find((v) => v.workspaceId === wid)
+  if (!anyOn) {
+    if (vm && vm.status !== "stopped") stopWebSandboxDraft(db, wid, null)
+    return
+  }
+  if (!vm || vm.status === "stopped") bootWebSandboxDraft(db, wid)
+}
+
+/** Runs from revalidate(): turns off apps whose credentials became unusable and stops sandboxes whose owner can't run them. */
+function revalidateWebApps(db: D, w: Draft<Workspace>) {
+  const vm = db.webSandboxes.find((v) => v.workspaceId === w.id)
+  const live = !!vm && vm.status !== "stopped"
+  let revoked = false
+  for (const site of db.webSites) {
+    if (site.workspaceId !== w.id || !site.enabled) continue
+    const bad = site.credentialIds.some((cid) => {
+      const c = db.credentials.find((x) => x.id === cid)
+      return !c || c.kind !== "env" || !w.enabledCredentialIds.includes(cid) || !resourceEligible(db, w, c)
+    })
+    if (!bad) continue
+    site.enabled = false
+    site.lastError = "credential_revoked"
+    revoked = true
+    notify(db, workspaceAdmins(db, w), { workspaceId: w.id, sessionId: null, eventType: "credential_revoked", title: `Web app “${site.name}” in ${w.name}` })
+  }
+  const owner = webOwnerProblem(db, w as Workspace)
+  if (live && owner) {
+    stopWebSandboxDraft(db, w.id, owner)
+    return
+  }
+  // Credentials may have been in the sandbox's memory: throw it away and start a clean one for the remaining apps.
+  if (revoked && live) {
+    stopWebSandboxDraft(db, w.id, null)
+    if (webHostingOn(db as Db) && db.webSites.some((x) => x.workspaceId === w.id && x.enabled)) bootWebSandboxDraft(db, w.id)
+  }
+}
+
+/** Why a workspace's web sandbox can't start right now, or null. */
+function webAdmission(db: Db, w: Workspace): string | null {
+  if (!webHostingOn(db)) return "Web hosting is turned off on this hortus server."
+  const owner = webOwnerProblem(db, w)
+  if (owner === "user_disabled") return "The owner of this workspace is disabled, so its web apps can't run."
+  if (owner === "no_active_admin") return "This group has no active Workspace Admin, so its web apps can't run."
+  const vm = webSandboxOf(db, w.id)
+  if (vm && vm.status !== "stopped") return null
+  if (db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb) return "The hortus server is low on disk space. Ask a System Admin to free some up."
+  if (diskUsedMb(w) >= w.quotaMb) return "This workspace is over its disk quota. Free up space first."
+  if (liveWebSandboxes(db).length >= db.config.vm.max_web) return `All ${db.config.vm.max_web} web sandboxes on this server are in use by other workspaces. Ask a System Admin to raise the limit, or try again later.`
+  return null
+}
+
+/** Checks an app's settings; returns the cleaned-up spec or an error. */
+export function validateSiteSpec(db: Db, wid: ID, spec: WebSiteSpec, id: ID | null): Result<WebSiteSpec> {
+  const w = db.workspaces.find((x) => x.id === wid)
+  if (!w) return fail("Workspace not found.")
+  const name = spec.name.trim()
+  if (!SITE_NAME_RE.test(name)) return fail("Name the app with letters, digits, - and _ only, such as docs or status-page.")
+  if (db.webSites.some((x) => x.workspaceId === wid && x.id !== id && x.name === name)) return fail(`This workspace already has an app named “${name}”.`)
+  const command = spec.command.trim()
+  if (!command) return fail("Enter the command that starts the app, such as npm start.")
+  if (new Blob([command]).size > 4096) return fail("The start command must be 4 KB or shorter.")
+  if (command.includes("\0")) return fail("The start command contains an invalid character.")
+  if (!Number.isInteger(spec.port) || spec.port < 1024 || spec.port > 65535) return fail("Use a port between 1024 and 65535.")
+  const portClash = db.webSites.find((x) => x.workspaceId === wid && x.id !== id && x.port === spec.port)
+  if (portClash) return fail(`Port ${spec.port} is already used by “${portClash.name}”. Each app in a workspace needs its own port.`)
+  const cwd = spec.cwd.trim() || "."
+  const cwdErr = cwdError(cwd)
+  if (cwdErr) return fail(cwdErr)
+  let subdomain = spec.subdomain.trim().toLowerCase()
+  const subErr = subdomainError(subdomain)
+  if (subErr) return fail(subErr)
+  if (subdomain && db.webSites.some((x) => x.id !== id && x.subdomain === subdomain)) return fail(`The address ${subdomain} is already taken on this server. Pick another one.`)
+  if (!subdomain) subdomain = generateSubdomain(db, name, id ?? undefined)
+  if (!id && db.webSites.filter((x) => x.workspaceId === wid).length >= db.config.web.max_sites_per_workspace)
+    return fail(`A workspace can have at most ${db.config.web.max_sites_per_workspace} web apps. Delete one first.`)
+  const creds: Credential[] = []
+  for (const cid of spec.credentialIds) {
+    const c = db.credentials.find((x) => x.id === cid)
+    if (!c) return fail("A selected credential no longer exists.")
+    if (c.kind !== "env") return fail(`“${c.name}” is a browser login. Web apps can only use API key credentials.`)
+    if (!w.enabledCredentialIds.includes(cid)) return fail(`“${c.name}” isn't turned on for this workspace. Turn it on under Data & access first.`)
+    if (!resourceEligible(db, w, c)) return fail(`This workspace can't use “${c.name}”.`)
+    creds.push(c)
+  }
+  const col = envCollisions(creds)
+  if (col.length) return fail(`${col[0].key} is set by both “${col[0].names[0]}” and “${col[0].names[1]}”. Pick only one of them.`)
+  return ok({ name, subdomain, command, port: spec.port, cwd, visibility: spec.visibility, credentialIds: [...spec.credentialIds] })
+}
+
+/** Creates or edits a web app (Workspace Admins). Turning it on starts the web sandbox if needed. */
+export function saveSite(wid: ID, id: ID | null, spec: WebSiteSpec, enabled: boolean, userId: ID): Result<ID> {
+  const db = getDb()
+  const w = db.workspaces.find((x) => x.id === wid)
+  if (!w) return fail("Workspace not found.")
+  if (!webHostingOn(db)) return fail("Web hosting is turned off on this hortus server, so apps can't be added or changed. You can still turn apps off or delete them.")
+  const v = validateSiteSpec(db, wid, spec, id)
+  if (!v.ok) return v
+  const cur = id ? db.webSites.find((x) => x.id === id) : undefined
+  if (id && !cur) return fail("This app no longer exists.")
+  if (enabled && !cur?.enabled) {
+    const why = webAdmission(db, w)
+    if (why) return fail(why)
+  }
+  const siteId = id ?? uid("web")
+  mutate((d) => {
+    let site = d.webSites.find((x) => x.id === siteId)
+    const restart = !!site && site.enabled && enabled && (site.port !== v.value.port || site.command !== v.value.command || site.cwd !== v.value.cwd || site.credentialIds.join() !== v.value.credentialIds.join())
+    if (site?.enabled && !enabled) appendLogs(site, [{ text: "Stopped (app turned off)" }])
+    if (site) Object.assign(site, v.value, { enabled, updated: nowIso(), ...(enabled ? { lastError: null } : {}) })
+    else {
+      d.webSites.push({ ...v.value, id: siteId, workspaceId: wid, createdBy: userId, enabled, lastError: null, created: nowIso(), updated: nowIso(), process: "starting", exitCode: null, logs: [] })
+      site = d.webSites[d.webSites.length - 1]
+    }
+    const vm = d.webSandboxes.find((x) => x.workspaceId === wid)
+    if (enabled && vm && vm.status !== "stopped" && (restart || site.process !== "running" || !cur?.enabled)) {
+      site.process = "starting"
+      if (vm.status === "running") finishStarting(wid, siteId)
+    }
+    syncWebSandboxDraft(d, wid)
+  })
+  return ok(siteId)
+}
+
+export function setSiteEnabled(id: ID, enabled: boolean): Result {
+  const db = getDb()
+  const site = db.webSites.find((x) => x.id === id)
+  const w = site && db.workspaces.find((x) => x.id === site.workspaceId)
+  if (!site || !w) return fail("This app no longer exists.")
+  if (enabled) {
+    if (!webHostingOn(db)) return fail("Web hosting is turned off on this hortus server, so apps can't be turned on.")
+    const v = validateSiteSpec(db, w.id, site, id)
+    if (!v.ok) return v
+    const why = webAdmission(db, w)
+    if (why) return fail(why)
+  }
+  mutate((d) => {
+    const x = d.webSites.find((y) => y.id === id)!
+    x.enabled = enabled
+    x.updated = nowIso()
+    if (enabled) {
+      x.lastError = null
+      x.process = "starting"
+      const vm = d.webSandboxes.find((y) => y.workspaceId === w.id)
+      if (vm?.status === "running") finishStarting(w.id, id)
+    } else appendLogs(x, [{ text: "Stopped (app turned off)" }])
+    syncWebSandboxDraft(d, w.id)
+  })
+  return done()
+}
+
+export function deleteSite(id: ID) {
+  mutate((d) => {
+    const site = d.webSites.find((x) => x.id === id)
+    if (!site) return
+    d.webSites = d.webSites.filter((x) => x.id !== id)
+    syncWebSandboxDraft(d, site.workspaceId)
+  })
+}
+
+/** Restarts one turned-on app (any member), e.g. after editing its code. */
+export function restartSite(id: ID): Result {
+  const db = getDb()
+  const site = db.webSites.find((x) => x.id === id)
+  if (!site) return fail("This app no longer exists.")
+  if (!webHostingOn(db)) return fail("Web hosting is turned off on this hortus server.")
+  if (!site.enabled) return fail("This app is turned off. A Workspace Admin can turn it on.")
+  const vm = webSandboxOf(db, site.workspaceId)
+  if (!vm || vm.status === "stopped") return fail("The web sandbox is stopped. A Workspace Admin can start it.")
+  mutate((d) => {
+    const x = d.webSites.find((y) => y.id === id)!
+    appendLogs(x, [{ text: "Restarting…" }])
+    x.process = "starting"
+    if (vm.status === "running") finishStarting(site.workspaceId, id)
+  })
+  return done()
+}
+
+export function startWebSandbox(wid: ID): Result {
+  const db = getDb()
+  const w = db.workspaces.find((x) => x.id === wid)
+  if (!w) return fail("Workspace not found.")
+  if (!db.webSites.some((x) => x.workspaceId === wid && x.enabled)) return fail("Turn on at least one app first.")
+  const why = webAdmission(db, w)
+  if (why) return fail(why)
+  mutate((d) => bootWebSandboxDraft(d, wid))
+  return done()
+}
+
+/** Stops a web sandbox by hand. When a System Admin from outside the workspace does it, its Workspace Admins are told. */
+export function stopWebSandbox(wid: ID, byUserId: ID) {
+  mutate((d) => {
+    const w = d.workspaces.find((x) => x.id === wid)
+    const byWsAdmin = !!w && workspaceAdmins(d, w).includes(byUserId)
+    stopWebSandboxDraft(d, wid, byWsAdmin ? "stopped_manually" : "stopped_by_system_admin", !byWsAdmin)
+    for (const x of d.webSites) if (x.workspaceId === wid && x.enabled) appendLogs(x, [{ text: "Stopped (web sandbox stopped)" }])
+  })
+}
+
+export function restartWebSandbox(wid: ID): Result {
+  const db = getDb()
+  const w = db.workspaces.find((x) => x.id === wid)
+  if (!w) return fail("Workspace not found.")
+  if (!webHostingOn(db)) return fail("Web hosting is turned off on this hortus server.")
+  if (!db.webSites.some((x) => x.workspaceId === wid && x.enabled)) return fail("Turn on at least one app first.")
+  const vm = webSandboxOf(db, wid)
+  if (!vm || vm.status === "stopped") return startWebSandbox(wid)
+  mutate((d) => {
+    for (const x of d.webSites) if (x.workspaceId === wid && x.enabled) appendLogs(x, [{ text: "Restarting (web sandbox restarted)…" }])
+    bootWebSandboxDraft(d, wid)
+  })
+  return done()
+}
+
+/** Turns web hosting on (with a domain) or off for the whole server. */
+export function setWebHosting(domain: string | null) {
+  mutate((d) => {
+    const wasOn = !!d.config.web.base_domain
+    d.config.web.base_domain = domain
+    if (!domain) {
+      // Apps become unreachable: stop every web sandbox and cancel pending requests to host apps.
+      for (const vm of d.webSandboxes) if (vm.status !== "stopped") stopWebSandboxDraft(d, vm.workspaceId, "hosting_off")
+      for (const a of d.approvals) {
+        if (a.status !== "pending" || a.kind !== "web_site_register") continue
+        const s = d.sessions.find((x) => x.id === a.sessionId)
+        a.status = "voided"
+        a.decidedAt = nowIso()
+        for (const n of d.notifications) if (n.sessionId === a.sessionId && n.eventType === "web_site_approval_needed") n.read = true
+        if (!s) continue
+        closeUnanswered(d, s, "voided")
+        pushEvent(d, s, "system_notice", { text: "Web hosting was turned off on this server, so the request to host a web app was cancelled.", tag: "revoked" })
+        s.status = "waiting"
+      }
+    } else if (!wasOn) {
+      // Like a server start: bring back workspaces that have apps turned on.
+      for (const w of d.workspaces) {
+        const vm = d.webSandboxes.find((v) => v.workspaceId === w.id)
+        const anyOn = d.webSites.some((x) => x.workspaceId === w.id && x.enabled)
+        if (anyOn && (!vm || vm.status === "stopped" && (vm.error === "hosting_off" || !vm.error)) && !webOwnerProblem(d as Db, w as Workspace) && liveWebSandboxes(d as Db).length < d.config.vm.max_web) bootWebSandboxDraft(d, w.id)
+      }
+    }
+  })
+}
+
+/** Used by the simulated agent's web_restart: the app comes back up. */
+export function markSiteRestartedDraft(db: D, id: ID) {
+  const site = db.webSites.find((x) => x.id === id)
+  if (!site || !site.enabled) return
+  appendLogs(site, [{ text: "Restarting…" }, ...startupLines(site as WebSite)])
+  site.process = "running"
+  site.exitCode = null
+}
+
+/** Demo only: the whole web sandbox crashes repeatedly, so hortus stops it and tells Workspace Admins. */
+export function simulateWebSandboxCrash(wid: ID) {
+  mutate((d) => {
+    stopWebSandboxDraft(d, wid, "vm_crash_loop", true)
+    for (const x of d.webSites) if (x.workspaceId === wid && x.enabled) appendLogs(x, [{ stream: "err", text: "Web sandbox crashed 5 times in 10 minutes and was stopped." }])
+  })
+}
+
+/** Demo only: an app exits over and over, so hortus stops restarting it. */
+export function simulateSiteCrash(id: ID) {
+  mutate((d) => {
+    const site = d.webSites.find((x) => x.id === id)
+    const w = site && d.workspaces.find((x) => x.id === site.workspaceId)
+    if (!site || !w || !site.enabled) return
+    bootTokens.delete(id)
+    for (let i = 1; i <= 5; i++) appendLogs(site, [{ stream: "err", text: `Error: Cannot find module './server'` }, { stream: "err", text: `Exited with code 1 — restarting in ${2 ** (i - 1)}s (${i} of 5)` }])
+    appendLogs(site, [{ stream: "err", text: "Crashed 5 times in a row. Not restarting until someone restarts the app." }])
+    site.process = "crash_loop"
+    site.exitCode = 1
+    notify(d, workspaceAdmins(d, w), { workspaceId: w.id, sessionId: null, eventType: "web_site_crashed", title: `Web app “${site.name}” in ${w.name}` })
+  })
+}
+
+/** Turns an approved request_web_site into an app. Used by the approval flow. */
+export function createSiteFromApproval(db: D, wid: ID, spec: WebSiteSpec, userId: ID): ID {
+  const id = uid("web")
+  db.webSites.push({ ...spec, id, workspaceId: wid, createdBy: userId, enabled: true, lastError: null, created: nowIso(), updated: nowIso(), process: "starting", exitCode: null, logs: [] })
+  const vm = db.webSandboxes.find((x) => x.workspaceId === wid)
+  if (vm?.status === "running") finishStarting(wid, id)
+  syncWebSandboxDraft(db, wid)
+  return id
+}
+
+/** After a page load: finish any web sandbox or app that was still starting. */
+export function resumeWebSandboxes() {
+  const db = getDb()
+  for (const vm of db.webSandboxes) {
+    if (vm.status === "starting") finishStarting(vm.workspaceId)
+    else if (vm.status === "running") for (const x of db.webSites) if (x.workspaceId === vm.workspaceId && x.enabled && x.process === "starting") finishStarting(vm.workspaceId, x.id)
+  }
+}
+
+export { webAdmission, siteUrl }
 
 // ───────────────────────── notifications ─────────────────────────
 

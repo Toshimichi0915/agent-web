@@ -15,7 +15,7 @@ import type {
   Workspace,
 } from "./types"
 
-export const DB_VERSION = 13
+export const DB_VERSION = 14
 
 const f = (name: string, content: string, modifiedAgo = 2 * DAY): FsNode => ({
   name,
@@ -178,6 +178,7 @@ function ws(p: Partial<Workspace> & Pick<Workspace, "id" | "name" | "ownerKind" 
     approvalPolicy: "actor_or_admin",
     sshEnabled: true,
     sshAllowInternalEgress: false,
+    webAllowInternalEgress: false,
     maxDailyUsd: 20,
     dailyUsd: 20,
     defaultSessionUsd: null,
@@ -506,6 +507,31 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
     })
   }
 
+  // 6b — request_web_site pending (Execution origin)
+  {
+    const b = builder("s_web", 40 * MIN, "execution")
+    b.user("Build a small preview of the new invoices page and host it so the team can click through it.", "u_bob")
+    b.tool("Write", { path: "/workspace/web-dashboard/src/pages/invoices.tsx" }, "Wrote /workspace/web-dashboard/src/pages/invoices.tsx (142 lines)")
+    b.tool("Bash", { command: "cd /workspace/web-dashboard && npm run build" }, "vite v6.0.3 building for production...\n✓ 212 modules transformed.\n✓ built in 3.41s")
+    b.say("The preview builds. I'm asking to host it as a private web app so only members of this workspace can open it.")
+    const callId = b.call("request_web_site", { name: "invoices-preview", command: "npm run preview -- --port $PORT --host 127.0.0.1", port: 4173, cwd: "web-dashboard", visibility: "private" })
+    sessions.push(sess({ id: "s_web", workspaceId: "w_api", title: "Invoices page preview", entryMode: "direct_execution", mode: "execution", status: "awaiting_approval", workspaceRead: true, vmWarm: true, initiatorUserId: "u_bob", currentActorUserId: "u_bob" }, b))
+    ap({
+      id: "a_web",
+      kind: "web_site_register",
+      sessionId: "s_web",
+      requestedBy: "u_bob",
+      created: ago(36 * MIN),
+      payload: {
+        callId,
+        originMode: "execution",
+        reason: "Let the team click through the new invoices page before it is merged.",
+        site: { name: "invoices-preview", subdomain: "", command: "npm run preview -- --port $PORT --host 127.0.0.1", port: 4173, cwd: "web-dashboard", visibility: "private", credentialIds: [] },
+        gateB: [{ severity: "info", text: "The request matches what the user asked for. The app is private and uses no credentials." }],
+      },
+    })
+  }
+
   // 7 — queued
   {
     const b = builder("s_queue", 3 * MIN, "execution")
@@ -741,6 +767,17 @@ function buildUsage(): UsageDaily[] {
 export const DEFAULT_CONFIG: HortusConfig = {
   console: { listen: "127.0.0.1:7443", base_url: "https://hortus.example.net", tls: null, trust_proxy: false },
   ssh: { listen: "0.0.0.0:2222", public_host: null, proxy_protocol: false, keepalive_interval_s: 30, keepalive_count_max: 3 },
+  web: {
+    base_domain: "apps.example.net",
+    max_sites_per_workspace: 5,
+    max_conns_per_site: 128,
+    max_request_body_mb: 25,
+    request_timeout_s: 60,
+    stream_idle_timeout_s: 300,
+    public_rate_limit_rpm: 600,
+    public_max_conns_per_ip: 48,
+    public_max_stream_min: 60,
+  },
   models: {
     agent: { provider: "anthropic", model: "claude-opus-5-5", effort: "high" },
     classifier_stage1: { provider: "anthropic", model: "claude-haiku-5-5", reasoning: false, max_tokens: 8 },
@@ -756,6 +793,10 @@ export const DEFAULT_CONFIG: HortusConfig = {
     max_login: 2,
     max_inspect: 2,
     max_shell: 4,
+    max_web: 4,
+    web_cpus: 2,
+    web_mem_mb: 2048,
+    web_scratch_mb: 4096,
     inspect_idle_timeout_s: 60,
     idle_timeout_min: 15,
     shell_idle_timeout_min: 10,
@@ -876,6 +917,104 @@ export function seedDb(): Db {
       { workspaceId: "w_api", userId: "u_bob", keyIds: ["sk_3"], remoteIp: "203.0.113.80", connections: 0, connectedAt: ago(40 * MIN), idleSince: ago(4 * MIN) },
     ],
     sshHostKeyFingerprint: "SHA256:Bczq487hmzVwP5CWS3lZNBGBCw8RgdantMO4nTuweyY",
+    webSites: [
+      {
+        id: "web_docs",
+        workspaceId: "w_api",
+        createdBy: "u_alice",
+        name: "api-docs",
+        subdomain: "api-docs-7k2p",
+        command: "npm run docs:serve -- --port $PORT",
+        port: 4000,
+        cwd: "api",
+        visibility: "private",
+        credentialIds: [],
+        enabled: true,
+        lastError: null,
+        created: ago(12 * DAY),
+        updated: ago(3 * DAY),
+        process: "running",
+        exitCode: null,
+        logs: [
+          { at: ago(2 * DAY), stream: "out", text: "$ cd /workspace/api && npm run docs:serve -- --port $PORT" },
+          { at: ago(2 * DAY), stream: "out", text: "> @acme/api@3.14.2 docs:serve" },
+          { at: ago(2 * DAY), stream: "out", text: "Listening on http://127.0.0.1:4000" },
+          { at: ago(3 * HOUR), stream: "out", text: "GET /guide/retries 200 4ms" },
+          { at: ago(40 * MIN), stream: "out", text: "GET /reference/sync 200 6ms" },
+        ],
+      },
+      {
+        id: "web_status",
+        workspaceId: "w_api",
+        createdBy: "u_bob",
+        name: "status-page",
+        subdomain: "status-acme",
+        command: "node status/server.js",
+        port: 8080,
+        cwd: "web-dashboard",
+        visibility: "public",
+        credentialIds: [],
+        enabled: true,
+        lastError: null,
+        created: ago(30 * DAY),
+        updated: ago(30 * DAY),
+        process: "running",
+        exitCode: null,
+        logs: [
+          { at: ago(2 * DAY), stream: "out", text: "$ cd /workspace/web-dashboard && node status/server.js" },
+          { at: ago(2 * DAY), stream: "out", text: "status page listening on :8080" },
+          { at: ago(6 * HOUR), stream: "err", text: "warn: upstream check for billing took 2140ms" },
+          { at: ago(5 * MIN), stream: "out", text: "GET / 200 3ms" },
+        ],
+      },
+      {
+        id: "web_deploys",
+        workspaceId: "w_api",
+        createdBy: "u_alice",
+        name: "deploy-board",
+        subdomain: "deploy-board-q9xe",
+        command: "python3 -m deployboard --port $PORT",
+        port: 5000,
+        cwd: "tools/deploy-board",
+        visibility: "private",
+        credentialIds: ["c_aws_stg"],
+        enabled: true,
+        lastError: null,
+        created: ago(8 * DAY),
+        updated: ago(DAY),
+        process: "crash_loop",
+        exitCode: 1,
+        logs: [
+          { at: ago(2 * HOUR), stream: "out", text: "$ cd /workspace/tools/deploy-board && python3 -m deployboard --port $PORT" },
+          { at: ago(2 * HOUR), stream: "err", text: "ModuleNotFoundError: No module named 'deployboard'" },
+          { at: ago(2 * HOUR), stream: "err", text: "Exited with code 1 — restarting in 16s (5 of 5)" },
+          { at: ago(2 * HOUR), stream: "err", text: "Crashed 5 times in a row. Not restarting until someone restarts the app." },
+        ],
+      },
+      {
+        id: "web_landing",
+        workspaceId: "w_growth",
+        createdBy: "u_bob",
+        name: "landing-preview",
+        subdomain: "landing-preview-3m8d",
+        command: "npm run dev -- --port $PORT",
+        port: 3000,
+        cwd: ".",
+        visibility: "public",
+        credentialIds: ["c_vercel"],
+        enabled: false,
+        lastError: "credential_revoked",
+        created: ago(20 * DAY),
+        updated: ago(2 * DAY),
+        process: "running",
+        exitCode: null,
+        logs: [{ at: ago(2 * DAY), stream: "out", text: "Stopped (credential turned off)" }],
+      },
+    ],
+    webSandboxes: [
+      { workspaceId: "w_api", status: "running", error: null, since: ago(2 * DAY) },
+      { workspaceId: "w_growth", status: "stopped", error: null, since: ago(2 * DAY) },
+    ],
     enrollCodes: [
       { id: "9f2c41ab", role: "member", createdBy: "u_alice", expiresAt: ago(-2 * DAY), created: ago(DAY) },
       { id: "17e0b3d5", role: "member", createdBy: "u_alice", expiresAt: ago(3 * DAY), created: ago(10 * DAY) },
@@ -946,6 +1085,8 @@ export function seedDb(): Db {
       { id: "n_2", workspaceId: "w_api", userId: "u_alice", sessionId: "s_halt", eventType: "classifier_halted", title: "Clean up stale feature flags", read: false, created: ago(110 * MIN) },
       { id: "n_3", workspaceId: "w_api", userId: "u_alice", sessionId: "s_cred", eventType: "credential_approval_needed", title: "Deploy staging build", read: false, created: ago(30 * MIN) },
       { id: "n_4", workspaceId: "w_api", userId: "u_alice", sessionId: "s_sched", eventType: "schedule_approval_needed", title: "Set up weekly incident digest", read: false, created: ago(64 * MIN) },
+      { id: "n_web1", workspaceId: "w_api", userId: "u_alice", sessionId: "s_web", eventType: "web_site_approval_needed", title: "Invoices page preview", read: false, created: ago(36 * MIN) },
+      { id: "n_web2", workspaceId: "w_api", userId: "u_alice", sessionId: null, eventType: "web_site_crashed", title: "Web app “deploy-board” in platform-api", read: false, created: ago(2 * HOUR) },
       { id: "n_5", workspaceId: "w_api", userId: "u_alice", sessionId: "s_trig", eventType: "plan_approval_needed", title: "acme/api#482: crash on empty sync payload", read: false, created: ago(88 * MIN) },
       { id: "n_6", workspaceId: "w_api", userId: "u_alice", sessionId: "s_budget", eventType: "budget_or_timeout_reached", title: "Migrate dashboard tests to vitest", read: true, created: ago(4 * HOUR) },
       { id: "n_7", workspaceId: "w_api", userId: "u_alice", sessionId: "s_sched_done", eventType: "session_completed", title: "Nightly dependency audit", read: true, created: ago(26 * HOUR) },

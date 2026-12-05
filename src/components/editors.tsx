@@ -300,6 +300,7 @@ export const EVENT_LABEL: Record<string, string> = {
   mcp_approval_needed: "Connector request",
   rollback_approval_needed: "Request to return to Plan mode",
   schedule_approval_needed: "Schedule needs approval",
+  web_site_approval_needed: "Web app needs approval",
   classifier_halted: "Paused by a safety check",
   workspace_config_invalid: "Workspace needs setup",
   resource_revoked: "Resource revoked",
@@ -308,6 +309,8 @@ export const EVENT_LABEL: Record<string, string> = {
   session_failed: "Session failed",
   budget_or_timeout_reached: "Budget or timeout reached",
   quota_exceeded: "Disk quota exceeded",
+  web_site_crashed: "Web app keeps crashing",
+  web_vm_stopped: "Web apps stopped",
 }
 
 export function EventsPicker({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
