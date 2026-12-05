@@ -509,7 +509,9 @@ export function saveProvider(name: string, input: { api?: LlmApi; apiKey?: strin
   return done()
 }
 
-export const providerBlockers = (db: Db, name: string) => LLM_ROLES.filter((r) => db.config.models[r].provider === name).map((r) => LLM_ROLE_LABELS[r])
+/** Roles (per preset) that still point at this provider, e.g. "Agent in “Balanced”". */
+export const providerBlockers = (db: Db, name: string) =>
+  db.config.model_presets.flatMap((p) => LLM_ROLES.filter((r) => p.models[r].provider === name).map((r) => `${LLM_ROLE_LABELS[r]} in “${p.name}”`))
 
 export function deleteProvider(name: string): Result {
   const blockers = providerBlockers(getDb(), name)
@@ -553,6 +555,7 @@ export async function listProviderModels(name: string, signal?: AbortSignal): Pr
 }
 
 export function updateModelRole(
+  presetId: ID,
   role: LlmRole,
   input: { provider: string; model: string; effort: LlmEffort | null; reasoning: boolean | null; maxTokens: number | null; contextTokens: number | null; usdPerMtok: { input: number; output: number } | null },
 ): Result {
@@ -560,6 +563,7 @@ export function updateModelRole(
   const model = input.model.trim()
   if (!provider || !model) return fail("Choose a provider and enter a model ID.")
   if (!input.usdPerMtok && !knownModelPrice(model)) return fail(`No built-in price is known for “${model}”. Enter input and output prices (0 for local or free models).`)
+  if (!getDb().config.model_presets.some((p) => p.id === presetId)) return fail("That preset no longer exists. Reload the page.")
   mutate((db) => {
     const m: ModelConfig = { provider, model }
     if (input.effort) m.effort = input.effort
@@ -567,7 +571,95 @@ export function updateModelRole(
     if (input.maxTokens) m.max_tokens = input.maxTokens
     if (input.contextTokens) m.context_tokens = input.contextTokens
     if (input.usdPerMtok) m.usd_per_mtok = input.usdPerMtok
-    db.config.models[role] = m
+    const preset = db.config.model_presets.find((p) => p.id === presetId)
+    if (!preset) return
+    preset.models[role] = m
+    preset.updated = nowIso()
+  })
+  return done()
+}
+
+// ───────────────────────── model presets ─────────────────────────
+
+export const defaultModelPreset = (db: Db) => db.config.model_presets.find((p) => p.id === db.config.default_model_preset) ?? db.config.model_presets[0]
+
+/** The preset a workspace's sessions use: its chosen preset, or the instance default. */
+export const workspaceModelPreset = (db: Db, w: Pick<Workspace, "modelPresetId">) =>
+  (w.modelPresetId && db.config.model_presets.find((p) => p.id === w.modelPresetId)) || defaultModelPreset(db)
+
+/** Workspaces that explicitly chose this preset (not counting those that follow the default). */
+export const presetWorkspaces = (db: Db, presetId: ID) => db.workspaces.filter((w) => w.modelPresetId === presetId)
+
+function presetNameError(db: Db, name: string, exceptId: ID | null): string | null {
+  if (!name) return "Enter a name."
+  if (name.length > 48) return "Use at most 48 characters."
+  if (db.config.model_presets.some((p) => p.id !== exceptId && p.name.toLowerCase() === name.toLowerCase())) return `A preset named “${name}” already exists.`
+  return null
+}
+
+export function createModelPreset(input: { name: string; description: string; sysAdminOnly: boolean; copyFrom: ID }): Result<ID> {
+  const db = getDb()
+  const name = input.name.trim()
+  const description = input.description.trim()
+  const nameError = presetNameError(db, name, null)
+  if (nameError) return fail(nameError)
+  if (description.length > 200) return fail("Use at most 200 characters for the description.")
+  const source = db.config.model_presets.find((p) => p.id === input.copyFrom)
+  if (!source) return fail("The preset to copy from no longer exists. Reload the page.")
+  const id = uid("mp")
+  mutate((d) => {
+    d.config.model_presets.push({ id, name, description, sysAdminOnly: input.sysAdminOnly, models: structuredClone(source.models), updated: nowIso() })
+  })
+  return ok(id)
+}
+
+export function updateModelPreset(id: ID, input: { name: string; description: string; sysAdminOnly: boolean }): Result {
+  const db = getDb()
+  const name = input.name.trim()
+  const description = input.description.trim()
+  if (!db.config.model_presets.some((p) => p.id === id)) return fail("That preset no longer exists. Reload the page.")
+  const nameError = presetNameError(db, name, id)
+  if (nameError) return fail(nameError)
+  if (description.length > 200) return fail("Use at most 200 characters for the description.")
+  mutate((d) => {
+    const p = d.config.model_presets.find((x) => x.id === id)
+    if (p) Object.assign(p, { name, description, sysAdminOnly: input.sysAdminOnly, updated: nowIso() })
+  })
+  return done()
+}
+
+export function setDefaultModelPreset(id: ID): Result {
+  if (!getDb().config.model_presets.some((p) => p.id === id)) return fail("That preset no longer exists. Reload the page.")
+  mutate((d) => {
+    d.config.default_model_preset = id
+  })
+  return done()
+}
+
+/** Choose the preset a workspace uses (null = follow the default). Workspace Admins can't pick System-Admin-only presets. */
+export function setWorkspaceModelPreset(workspaceId: ID, presetId: ID | null, asSysAdmin: boolean): Result {
+  const db = getDb()
+  const w = db.workspaces.find((x) => x.id === workspaceId)
+  if (!w) return fail("Workspace not found.")
+  if (presetId) {
+    const p = db.config.model_presets.find((x) => x.id === presetId)
+    if (!p) return fail("That model preset no longer exists. Reload the page.")
+    if (p.sysAdminOnly && !asSysAdmin && w.modelPresetId !== presetId) return fail(`Only a System Admin can choose “${p.name}” for a workspace.`)
+  }
+  mutate((d) => {
+    const x = d.workspaces.find((v) => v.id === workspaceId)
+    if (x) x.modelPresetId = presetId
+  })
+  return done()
+}
+
+export function deleteModelPreset(id: ID): Result {
+  const db = getDb()
+  if (db.config.default_model_preset === id) return fail("The default preset can't be deleted. Make another preset the default first.")
+  if (!db.config.model_presets.some((p) => p.id === id)) return fail("That preset no longer exists. Reload the page.")
+  mutate((d) => {
+    d.config.model_presets = d.config.model_presets.filter((p) => p.id !== id)
+    for (const w of d.workspaces) if (w.modelPresetId === id) w.modelPresetId = null
   })
   return done()
 }
@@ -617,7 +709,7 @@ export function setPaused(paused: boolean) {
 
 // ───────────────────────── workspaces ─────────────────────────
 
-export function createWorkspace(input: { name: string; ownerKind: "user" | "group"; ownerId: ID; bySysAdmin?: boolean }): Result<ID> {
+export function createWorkspace(input: { name: string; ownerKind: "user" | "group"; ownerId: ID; bySysAdmin?: boolean; modelPresetId?: ID | null }): Result<ID> {
   const db = getDb()
   const name = input.name.trim()
   if (!/^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,47}$/.test(name)) return fail("Use 1–48 letters, digits, spaces, dots, - or _.")
@@ -645,6 +737,7 @@ export function createWorkspace(input: { name: string; ownerKind: "user" | "grou
       dailyUsd: daily,
       defaultSessionUsd: null,
       defaultMaxTurns: null,
+      modelPresetId: input.modelPresetId && d.config.model_presets.some((p) => p.id === input.modelPresetId) ? input.modelPresetId : null,
       configInvalid: false,
       configInvalidReason: null,
       created: nowIso(),
@@ -682,6 +775,7 @@ export function updateWorkspace(id: ID, patch: Partial<Workspace>): Result {
     if (patch.defaultSessionUsd > next.dailyUsd) return fail(`The per-session default cannot exceed the daily budget of $${next.dailyUsd}.`)
   }
   if (next.defaultMaxTurns != null && !(next.defaultMaxTurns > 0)) return fail("Max turns must be greater than 0.")
+  if (patch.modelPresetId !== undefined && patch.modelPresetId !== w.modelPresetId) return fail("Change the model preset on the workspace's AI models page.")
   // Lowering a ceiling clamps everything beneath it.
   next.dailyUsd = Math.min(next.dailyUsd, next.maxDailyUsd)
   if (next.defaultSessionUsd != null) next.defaultSessionUsd = Math.min(next.defaultSessionUsd, next.dailyUsd)

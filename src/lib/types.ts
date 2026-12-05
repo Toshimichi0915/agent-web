@@ -178,6 +178,7 @@ export type Workspace = {
   dailyUsd: number
   defaultSessionUsd: number | null
   defaultMaxTurns: number | null
+  modelPresetId: ID | null // null = follow the instance's default model preset
   configInvalid: boolean
   configInvalidReason: string | null
   created: string
@@ -538,6 +539,15 @@ export type ModelConfig = {
   usd_per_mtok?: { input: number; output: number }
 }
 
+export type ModelPreset = {
+  id: ID
+  name: string
+  description: string
+  sysAdminOnly: boolean // when true, only System Admins can assign it to a workspace
+  models: Record<LlmRole, ModelConfig>
+  updated: string
+}
+
 export type HortusConfig = {
   console: { listen: string; base_url: string; tls: { cert: string; key: string } | null; trust_proxy: boolean }
   ssh: { listen: string | null; public_host: string | null; proxy_protocol: boolean; keepalive_interval_s: number; keepalive_count_max: number }
@@ -552,7 +562,8 @@ export type HortusConfig = {
     public_max_conns_per_ip: number
     public_max_stream_min: number
   }
-  models: Record<LlmRole, ModelConfig>
+  model_presets: ModelPreset[]
+  default_model_preset: ID
   search: { provider: string; endpoint: string | null; max_results: number }
   vm: {
     cpus: number

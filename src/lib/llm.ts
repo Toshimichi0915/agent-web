@@ -18,6 +18,13 @@ export const LLM_ROLE_LABELS: Record<LlmRole, string> = {
   pi_detector: "Prompt-injection check",
 }
 
+export const LLM_ROLE_DESCRIPTIONS: Record<LlmRole, string> = {
+  agent: "Plans work, answers questions and runs tools in sessions.",
+  classifier_stage1: "Quickly decides whether a tool call needs a full safety review.",
+  classifier_stage2: "Reviews flagged tool calls, plans and scheduled tasks.",
+  pi_detector: "Scans untrusted files, web pages and messages for hidden instructions.",
+}
+
 export const DEFAULT_BASE_URL: Record<LlmApi, string> = {
   anthropic: "https://api.anthropic.com",
   openai_responses: "https://api.openai.com/v1",
@@ -115,4 +122,19 @@ export const SUGGESTED_MODELS: Record<LlmApi, readonly string[]> = {
   anthropic: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-sonnet-4-6", "claude-haiku-4-5-20251001"],
   openai_responses: ["gpt-5.4", "gpt-5-mini", "gpt-5-nano", "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini", "o3", "o4-mini"],
   openai_chat: ["gpt-5.4", "gpt-5-mini", "gpt-5-nano", "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini", "o3", "o4-mini"],
+}
+
+/** Price per 1M tokens for a model config: the custom price if set, else the built-in one. */
+export function effectiveModelPrice(m: { model: string; usd_per_mtok?: { input: number; output: number } }): { input: number; output: number } | null {
+  return m.usd_per_mtok ?? knownModelPrice(m.model)
+}
+
+/** A short, friendly model name like "Opus 5.5" or "GPT-5.4"; falls back to the model ID. */
+export function modelDisplayName(model: string): string {
+  const id = model.trim().replace(/^(anthropic|openai)\//, "")
+  const claude = /^claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:[.-](\d{1,2}))?(?:-\d{8})?$/i.exec(id)
+  if (claude) return `${claude[1][0].toUpperCase()}${claude[1].slice(1).toLowerCase()} ${claude[2]}${claude[3] ? `.${claude[3]}` : ""}`
+  const gpt = /^gpt-(.+)$/i.exec(id)
+  if (gpt) return `GPT-${gpt[1]}`
+  return id
 }

@@ -15,7 +15,7 @@ import type {
   Workspace,
 } from "./types"
 
-export const DB_VERSION = 14
+export const DB_VERSION = 15
 
 const f = (name: string, content: string, modifiedAgo = 2 * DAY): FsNode => ({
   name,
@@ -183,6 +183,7 @@ function ws(p: Partial<Workspace> & Pick<Workspace, "id" | "name" | "ownerKind" 
     dailyUsd: 20,
     defaultSessionUsd: null,
     defaultMaxTurns: null,
+    modelPresetId: null,
     configInvalid: false,
     configInvalidReason: null,
     created: ago(40 * DAY),
@@ -778,12 +779,35 @@ export const DEFAULT_CONFIG: HortusConfig = {
     public_max_conns_per_ip: 48,
     public_max_stream_min: 60,
   },
-  models: {
-    agent: { provider: "anthropic", model: "claude-opus-5-5", effort: "high" },
-    classifier_stage1: { provider: "anthropic", model: "claude-haiku-5-5", reasoning: false, max_tokens: 8 },
-    classifier_stage2: { provider: "anthropic", model: "claude-sonnet-5-5", reasoning: true },
-    pi_detector: { provider: "openrouter", model: "qwen/qwen3-30b-a3b", reasoning: false, max_tokens: 16, usd_per_mtok: { input: 0.08, output: 0.28 } },
-  },
+  model_presets: [
+    {
+      id: "mp_balanced",
+      name: "Balanced",
+      description: "Strong agent model with fast, low-cost safety checks.",
+      sysAdminOnly: false,
+      updated: ago(30 * DAY),
+      models: {
+        agent: { provider: "anthropic", model: "claude-opus-5-5", effort: "high" },
+        classifier_stage1: { provider: "anthropic", model: "claude-haiku-5-5", reasoning: false, max_tokens: 8 },
+        classifier_stage2: { provider: "anthropic", model: "claude-sonnet-5-5", reasoning: true },
+        pi_detector: { provider: "openrouter", model: "qwen/qwen3-30b-a3b", reasoning: false, max_tokens: 16, usd_per_mtok: { input: 0.08, output: 0.28 } },
+      },
+    },
+    {
+      id: "mp_economy",
+      name: "Economy",
+      description: "Cheaper models for experiments and personal sandboxes.",
+      sysAdminOnly: false,
+      updated: ago(12 * DAY),
+      models: {
+        agent: { provider: "anthropic", model: "claude-sonnet-5-5", effort: "medium" },
+        classifier_stage1: { provider: "anthropic", model: "claude-haiku-5-5", reasoning: false, max_tokens: 8 },
+        classifier_stage2: { provider: "anthropic", model: "claude-haiku-5-5", reasoning: true },
+        pi_detector: { provider: "openrouter", model: "qwen/qwen3-30b-a3b", reasoning: false, max_tokens: 16, usd_per_mtok: { input: 0.08, output: 0.28 } },
+      },
+    },
+  ],
+  default_model_preset: "mp_balanced",
   search: { provider: "brave", endpoint: null, max_results: 10 },
   vm: {
     cpus: 2,
@@ -888,7 +912,7 @@ export function seedDb(): Db {
       enabledCredentialIds: ["c_aws_stg", "c_vercel"],
       usageMb: { workspace: 8700, cache: 420, uploads: 0 },
     }),
-    ws({ id: "w_bob", name: "sandbox", ownerKind: "user", ownerId: "u_bob", enabledDofIds: ["d_logs_w_bob"] }),
+    ws({ id: "w_bob", name: "sandbox", ownerKind: "user", ownerId: "u_bob", modelPresetId: "mp_economy", enabledDofIds: ["d_logs_w_bob"] }),
   ]
 
   return {

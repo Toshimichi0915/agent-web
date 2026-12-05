@@ -1,7 +1,7 @@
 import * as React from "react"
 import { Link } from "react-router"
 import { toast } from "sonner"
-import { BlocksIcon, CirclePauseIcon, GlobeIcon, KeyRoundIcon, SquareTerminalIcon, CirclePlayIcon, DatabaseIcon, HashIcon, PencilIcon, PlusIcon, RefreshCwIcon, RotateCwIcon, SettingsIcon, TicketIcon, Trash2Icon, UserIcon, UsersIcon } from "lucide-react"
+import { BlocksIcon, CirclePauseIcon, CpuIcon, GlobeIcon, KeyRoundIcon, SquareTerminalIcon, CirclePlayIcon, DatabaseIcon, HashIcon, PencilIcon, PlusIcon, RefreshCwIcon, RotateCwIcon, SettingsIcon, TicketIcon, Trash2Icon, UserIcon, UsersIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -17,7 +17,8 @@ import { CredentialsManager, McpManager } from "@/components/resources"
 import { SshKeysList, SshSandboxesList } from "@/components/ssh"
 import { WebSandboxesList } from "@/components/web"
 import { liveWebSandboxes, SUBDOMAIN_RE, webHostingOn } from "@/lib/web"
-import { setWebHosting } from "@/lib/actions"
+import { defaultModelPreset, setWebHosting, workspaceModelPreset } from "@/lib/actions"
+import { modelDisplayName } from "@/lib/llm"
 import { Callout, CommitInput, ConfBadge, CopyButton, EmptyState, IntegrityBadge, Mono, PageHeader, Pill, Row, RowMenu, Rows, Section, SecretInput, toastResult } from "@/components/shared"
 import {
   addGroupMember,
@@ -808,12 +809,14 @@ function AdminWorkspaces() {
   const [name, setName] = React.useState("")
   const [kind, setKind] = React.useState<"group" | "user">("group")
   const [owner, setOwner] = React.useState("")
+  const [preset, setPreset] = React.useState("__default")
   const [error, setError] = React.useState<string | null>(null)
   React.useEffect(() => {
     if (open) {
       setName("")
       setKind("group")
       setOwner("")
+      setPreset("__default")
       setError(null)
     }
   }, [open])
@@ -821,7 +824,7 @@ function AdminWorkspaces() {
     <>
       <PageHeader
         title="Workspaces"
-        description="Every workspace on this instance. You can create and delete them and set their quota, daily ceiling, network, SSH and web app rules; you only see sessions and files of workspaces you belong to."
+        description="Every workspace on this instance. You can create and delete them and set their AI model preset, quota, daily ceiling, network, SSH and web app rules; you only see sessions and files of workspaces you belong to."
         actions={
           <Button onClick={() => setOpen(true)}>
             <PlusIcon /> New workspace
@@ -857,7 +860,10 @@ function AdminWorkspaces() {
                       {db.webSites.some((x) => x.workspaceId === w.id && x.enabled && x.visibility === "public") && <Pill tone="amber">Public web app</Pill>}
                       {w.webAllowInternalEgress && <Pill>Web apps reach internal network</Pill>}
                     </div>
-                    <p className="text-xs text-muted-foreground">{w.ownerKind === "group" ? `Group · ${ownerLabel(db, w)}` : `Personal · ${ownerLabel(db, w)}`}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {w.ownerKind === "group" ? `Group · ${ownerLabel(db, w)}` : `Personal · ${ownerLabel(db, w)}`} · Models: {workspaceModelPreset(db, w).name}
+                      {w.modelPresetId ? "" : " (default)"}
+                    </p>
                   </TableCell>
                   <TableCell className={cn("hidden text-[0.8125rem] tabular-nums sm:table-cell", pct >= 85 && "font-medium text-amber-700 dark:text-amber-400")}>
                     {mb(used)} of {mb(w.quotaMb)}
@@ -867,6 +873,11 @@ function AdminWorkspaces() {
                   </TableCell>
                   <TableCell>
                     <RowMenu label={`Actions for ${w.name}`}>
+                      <DropdownMenuItem asChild>
+                        <Link to={`/settings/workspace/${w.id}/models`}>
+                          <CpuIcon /> AI models
+                        </Link>
+                      </DropdownMenuItem>
                       <DropdownMenuItem asChild>
                         <Link to={`/settings/workspace/${w.id}/storage`}>
                           <SettingsIcon /> Disk quota
@@ -910,7 +921,7 @@ function AdminWorkspaces() {
             onSubmit={(e) => {
               e.preventDefault()
               if (!owner) return setError(kind === "group" ? "Choose the owning group." : "Choose the owning user.")
-              const r = createWorkspace({ name, ownerKind: kind, ownerId: owner, bySysAdmin: true })
+              const r = createWorkspace({ name, ownerKind: kind, ownerId: owner, bySysAdmin: true, modelPresetId: preset === "__default" ? null : preset })
               if (!r.ok) return setError(r.error)
               toast.success(`Workspace “${name.trim()}” created`)
               setOpen(false)
@@ -943,6 +954,22 @@ function AdminWorkspaces() {
                     {(kind === "group" ? db.groups.map((g) => ({ id: g.id, label: g.name })) : db.users.filter((u) => !u.disabled).map((u) => ({ id: u.id, label: u.username }))).map((o) => (
                       <SelectItem key={o.id} value={o.id}>
                         {o.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </FieldBlock>
+              <FieldBlock label="AI models" htmlFor="aws-preset" hint="The model preset this workspace uses. Workspace Admins can switch it later, except to presets only System Admins can assign.">
+                <Select value={preset} onValueChange={setPreset}>
+                  <SelectTrigger id="aws-preset" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__default">Use the default (currently “{defaultModelPreset(db).name}”)</SelectItem>
+                    {db.config.model_presets.map((p) => (
+                      <SelectItem key={p.id} value={p.id}>
+                        {p.name} · {modelDisplayName(p.models.agent.model)}
+                        {p.sysAdminOnly && p.id !== db.config.default_model_preset ? " (only System Admins can assign)" : ""}
                       </SelectItem>
                     ))}
                   </SelectContent>

@@ -44,6 +44,7 @@ export const MINE: NavItem[] = [
 ]
 export const WORKSPACE: NavItem[] = [
   { id: "general", label: "General", icon: SettingsIcon },
+  { id: "models", label: "AI models", icon: CpuIcon },
   { id: "resources", label: "Data & access", icon: ToggleRightIcon },
   { id: "shared", label: "Team credentials & connectors", icon: KeyRoundIcon },
   { id: "schedules", label: "Schedules", icon: CalendarClockIcon },

@@ -1,6 +1,6 @@
 import * as React from "react"
 import { Link, useNavigate } from "react-router"
-import { DatabaseIcon, HashIcon, KeyRoundIcon, PlugIcon, ShieldCheckIcon, Trash2Icon, UserIcon } from "lucide-react"
+import { CpuIcon, DatabaseIcon, HashIcon, KeyRoundIcon, PlugIcon, ShieldCheckIcon, Trash2Icon, UserIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Switch } from "@/components/ui/switch"
@@ -11,12 +11,13 @@ import { SshHomesList, SshSandboxesList } from "@/components/ssh"
 import { WebSandboxPanel, WebSitesList } from "@/components/web"
 import { webHostingOn } from "@/lib/web"
 import { Callout, CommitInput, ConfBadge, EmptyState, IntegrityBadge, Mono, PageHeader, Pill, Row, Rows, ScopeBadge, Section, toastResult, DOF_KIND_LABEL, PLATFORM_NAME } from "@/components/shared"
-import { resourceUsage, setResourceEnabled, updateWorkspace } from "@/lib/actions"
+import { defaultModelPreset, resourceUsage, setResourceEnabled, setWorkspaceModelPreset, updateWorkspace, workspaceModelPreset } from "@/lib/actions"
 import { fullTime, plural, relTime, usd, resetTime } from "@/lib/format"
 import { blpOk, dailyUsage, isMember, isSysAdmin, isWorkspaceAdmin, ownerLabel, scopeOk, userById, whyIneligible, workspaceMembers } from "@/lib/perms"
 import { confirm, useDb, useMe } from "@/lib/store"
 import { liveSshSandboxes, sshEndpoint } from "@/lib/ssh"
-import type { Scope, Workspace } from "@/lib/types"
+import { effectiveModelPrice, LLM_ROLE_DESCRIPTIONS, LLM_ROLE_LABELS, LLM_ROLES, modelDisplayName } from "@/lib/llm"
+import type { ModelConfig, ModelPreset, Scope, Workspace } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { DiskMeter } from "@/pages/files"
 import { SchedulesList } from "@/pages/schedules"
@@ -71,6 +72,112 @@ function General({ w, admin }: { w: Workspace; admin: boolean }) {
               {relTime(w.created)}
             </span>
           </Row>
+        </Rows>
+      </Section>
+    </>
+  )
+}
+
+const FOLLOW_DEFAULT = "__default"
+
+const modelLine = (m: ModelConfig) => `${m.provider} / ${m.model}${m.reasoning === false ? " · Reasoning off" : m.effort ? ` · Reasoning: ${m.effort}` : ""}`
+
+function presetSummary(p: ModelPreset) {
+  const agent = p.models.agent
+  const price = effectiveModelPrice(agent)
+  return `Agent: ${modelDisplayName(agent.model)}${price ? ` · $${price.input} / $${price.output} per 1M tokens` : ""}`
+}
+
+function Models({ w, admin, sys }: { w: Workspace; admin: boolean; sys: boolean }) {
+  const db = useDb()
+  const canEdit = admin || sys
+  const presets = db.config.model_presets
+  const def = defaultModelPreset(db)
+  const active = workspaceModelPreset(db, w)
+  const value = w.modelPresetId ?? FOLLOW_DEFAULT
+  const restricted = (id: string | null) => {
+    const p = presets.find((x) => x.id === id)
+    return !!p && p.sysAdminOnly
+  }
+  const options: { value: string; label: string; description: string; summary: string; locked: boolean }[] = [
+    { value: FOLLOW_DEFAULT, label: `Use the default (currently “${def.name}”)`, description: "Switches automatically if a System Admin changes the default.", summary: presetSummary(def), locked: false },
+    ...presets.map((p) => ({
+      value: p.id,
+      label: p.name,
+      description: p.description,
+      summary: presetSummary(p),
+      locked: restricted(p.id) && !sys && w.modelPresetId !== p.id,
+    })),
+  ]
+  const choose = async (v: string) => {
+    const nextId = v === FOLLOW_DEFAULT ? null : v
+    const current = presets.find((p) => p.id === w.modelPresetId)
+    if (!sys && current && restricted(current.id) && nextId !== current.id) {
+      const ok = await confirm({
+        title: `Switch away from “${current.name}”?`,
+        description: `Only a System Admin can choose “${current.name}”, so you won't be able to switch back yourself. The change applies to new requests, including in sessions already running.`,
+        confirmText: "Switch preset",
+      })
+      if (!ok) return
+    }
+    const name = nextId ? (presets.find((p) => p.id === nextId)?.name ?? "") : def.name
+    toastResult(setWorkspaceModelPreset(w.id, nextId, sys), nextId ? `This workspace now uses “${name}”` : `This workspace now follows the default (“${name}”)`)
+  }
+  return (
+    <>
+      <PageHeader title="AI models" description="Choose which set of AI models this workspace's sessions and scheduled runs use." />
+      <ReadOnlyNote admin={canEdit} />
+      <Section
+        title="Model preset"
+        description={
+          sys ? (
+            <>
+              Presets are managed under{" "}
+              <Link to="/settings/admin/providers" className="underline underline-offset-2">
+                AI &amp; models
+              </Link>
+              . Changes apply to new requests, including in sessions already running.
+            </>
+          ) : (
+            "System Admins manage the presets. Changes apply to new requests, including in sessions already running."
+          )
+        }
+      >
+        <RadioGroup
+          value={value}
+          disabled={!canEdit}
+          onValueChange={(v) => void choose(v)}
+          className="grid gap-2"
+          aria-label="Model preset"
+        >
+          {options.map((o) => {
+            const off = !canEdit || o.locked
+            return (
+              <label key={o.value} htmlFor={`mp-${o.value}`} className={cn("flex cursor-pointer items-start gap-2.5 rounded-xl border bg-card p-3.5 text-sm has-data-[state=checked]:border-foreground/40", off && "cursor-not-allowed opacity-70")}>
+                <RadioGroupItem id={`mp-${o.value}`} value={o.value} disabled={o.locked} aria-describedby={`mp-${o.value}-desc`} className="mt-0.5" />
+                <span className="min-w-0">
+                  <span className="font-medium">{o.label}</span>
+                  <span id={`mp-${o.value}-desc`} className="block">
+                    {o.description && <span className="block text-[0.8125rem] text-muted-foreground">{o.description}</span>}
+                    <span className="mt-0.5 block text-xs text-muted-foreground">{o.summary}</span>
+                    {o.locked && <span className="mt-1 block text-xs text-muted-foreground">{o.value === def.id ? "Only a System Admin can pin this preset. You can still use it through “Use the default”." : "Only a System Admin can choose this preset."}</span>}
+                  </span>
+                </span>
+              </label>
+            )
+          })}
+        </RadioGroup>
+      </Section>
+      <Section title="Models in use" description={`From the “${active.name}” preset${w.modelPresetId ? "" : " (the default)"}.`}>
+        <Rows>
+          {LLM_ROLES.map((role) => (
+            <Row key={role} label={LLM_ROLE_LABELS[role]} description={LLM_ROLE_DESCRIPTIONS[role]}>
+              <span className="flex items-center gap-1.5 font-mono text-xs break-all text-muted-foreground">
+                <CpuIcon className="size-3.5 shrink-0" />
+                {modelLine(active.models[role])}
+              </span>
+            </Row>
+          ))}
         </Rows>
       </Section>
     </>
@@ -748,6 +855,8 @@ export function WorkspaceSection({ workspace: w, section }: { workspace: Workspa
     switch (section) {
       case "general":
         return <General w={w} admin={admin} />
+      case "models":
+        return <Models w={w} admin={admin} sys={sys} />
       case "resources":
         return <Resources w={w} admin={admin} />
       case "shared":
@@ -791,7 +900,7 @@ export function WorkspaceSection({ workspace: w, section }: { workspace: Workspa
     <>
       {outsider && (
         <div className="mb-5">
-          <Callout title="You're viewing this workspace as a System Admin">You aren't a member, so you can't see its sessions or files. You can set its quota, daily ceiling, network, SSH and web app rules, stop or restart its web sandbox, and delete it.</Callout>
+          <Callout title="You're viewing this workspace as a System Admin">You aren't a member, so you can't see its sessions or files. You can set its AI model preset, quota, daily ceiling, network, SSH and web app rules, stop or restart its web sandbox, and delete it.</Callout>
         </div>
       )}
       {body}

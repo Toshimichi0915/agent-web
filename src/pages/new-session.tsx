@@ -1,12 +1,15 @@
 import * as React from "react"
 import { Link, useNavigate, useParams } from "react-router"
 import { toast } from "sonner"
-import { BugIcon, CalendarClockIcon, FileSearchIcon, FolderXIcon, MessagesSquareIcon, RocketIcon } from "lucide-react"
+import { BugIcon, CalendarClockIcon, CpuIcon, FileSearchIcon, FolderXIcon, MessagesSquareIcon, RocketIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Composer, ComposerNote, type ComposerHandle } from "@/components/chat/composer"
 import { EntrySelect, ResourcePicker, type Entry } from "@/components/chat/pickers"
 import { TopBar } from "@/components/layout/app-shell"
 import { Callout, EmptyState } from "@/components/shared"
+import { workspaceModelPreset } from "@/lib/actions"
+import { LLM_ROLE_LABELS, LLM_ROLES, modelDisplayName } from "@/lib/llm"
 import { isMember, isWorkspaceAdmin } from "@/lib/perms"
 import { blockedReason, createSession } from "@/lib/sim"
 import { useDb, useMe } from "@/lib/store"
@@ -67,6 +70,7 @@ export function NewSessionPage() {
   if (!w || !isMember(db, me, w)) return <WorkspaceMissing />
   const blocked = blockedReason(db, w)
   const admin = isWorkspaceAdmin(db, me, w)
+  const preset = workspaceModelPreset(db, w)
 
   const submit = (text: string, attachmentIds: ID[]) => {
     const r = createSession({ workspaceId: w.id, entry, text, attachmentIds, credentialIds: entry === "direct_execution" ? creds : [], mcpServerIds: entry === "direct_execution" ? mcp : [] })
@@ -115,6 +119,36 @@ export function NewSessionPage() {
               <>
                 <EntrySelect value={entry} onChange={setEntry} disabled={!!blocked} />
                 {entry === "direct_execution" && <ResourcePicker workspace={w} credentialIds={creds} mcpServerIds={mcp} onChange={(c, m) => (setCreds(c), setMcp(m))} disabled={!!blocked} />}
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <Button type="button" variant="ghost" size="sm" className="h-8 max-w-48 gap-1.5 rounded-full px-2.5 font-normal text-muted-foreground hover:text-foreground" aria-label={`${modelDisplayName(preset.models.agent.model)}, AI models: ${preset.name} preset`}>
+                      <CpuIcon />
+                      <span className="truncate text-xs">{modelDisplayName(preset.models.agent.model)}</span>
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" className="w-72 p-0">
+                    <div className="border-b px-3 py-2.5">
+                      <p className="text-sm font-medium">{preset.name}</p>
+                      <p className="text-xs text-muted-foreground">{w.modelPresetId ? "Model preset chosen for this workspace" : "This workspace uses the default model preset"}</p>
+                    </div>
+                    <dl className="space-y-1.5 px-3 py-2.5 text-xs">
+                      {LLM_ROLES.map((role) => (
+                        <div key={role} className="flex justify-between gap-3">
+                          <dt className="text-muted-foreground">{LLM_ROLE_LABELS[role]}</dt>
+                          <dd className="truncate font-medium" title={preset.models[role].model}>
+                            {modelDisplayName(preset.models[role].model)}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                    <div className="border-t px-3 py-2">
+                      <Link to={`/settings/workspace/${w.id}/models`} target="_blank" rel="noopener" className="text-xs font-medium underline-offset-2 hover:underline">
+                        {admin ? "Change in workspace settings" : "View workspace AI model settings"} <span aria-hidden>↗</span>
+                        <span className="sr-only"> (opens in a new tab)</span>
+                      </Link>
+                    </div>
+                  </PopoverContent>
+                </Popover>
               </>
             }
           />
