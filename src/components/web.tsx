@@ -3,18 +3,24 @@ import {
   CircleStopIcon,
   ExternalLinkIcon,
   GlobeIcon,
+  Link2Icon,
   LockIcon,
   PencilIcon,
   PlusIcon,
   PowerIcon,
+  RefreshCwIcon,
   RotateCwIcon,
   ScrollTextIcon,
   ServerIcon,
+  ShieldCheckIcon,
+  ShieldOffIcon,
   Trash2Icon,
+  ZapIcon,
 } from "lucide-react"
 import * as React from "react"
 import { Link } from "react-router"
 
+import { canShowPurgeCache, CustomDomainDialog, PurgeCacheDialog, QuotaSwapDialog } from "@/components/custom-domain-dialog"
 import { DialogForm, FieldBlock, FormDialog, RadioCards, useEdit } from "@/components/editors"
 import { ResourceChecklist } from "@/components/sessions"
 import { Callout, CopyButton, DemoTag, EmptyState, Pill, RowButton, RowMenu, toastResult, type Tone } from "@/components/shared"
@@ -23,14 +29,18 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { InputGroup, InputGroupAddon } from "@/components/ui/input-group"
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { useBusy } from "@/hooks/use-busy"
 import {
   deleteSite,
+  reactivatePausedCustomDomains,
+  reenablePausedSites,
   restartSite,
   restartWebSandbox,
+  retryRelayCert,
   saveSite,
   setSiteEnabled,
   simulateSiteCrash,
@@ -41,9 +51,28 @@ import {
 import { focusOrHeir } from "@/lib/focus"
 import { clockTime, fullTime, plural, relTime } from "@/lib/format"
 import { isMember, isSysAdmin, isWorkspaceAdmin, ownerLabel, unavailableAccess } from "@/lib/perms"
+import {
+  CACHE_MODE_META,
+  CUSTOM_DOMAIN_STATUS_META,
+  CUSTOM_DOMAIN_WWW_STATUS_META,
+  customDomainQuotaInfo,
+  isActiveCustomDomainStatus,
+  isDomainBlocked,
+  isSubdomainBlocked,
+  relayConnected,
+  relayCustomDomainsCapable,
+  relayEnabled,
+  relayL7EdgeActive,
+  relayPlanLabel,
+  relayRestartRequired,
+  siteCanonicalUrl,
+  siteEdgeMode,
+  siteQuotaInfo,
+  siteTlsSummary,
+} from "@/lib/relay"
 import { confirm, getDb, useDb, useMe } from "@/lib/store"
 import { dismissToast, toast } from "@/lib/toast"
-import type { ID, WebSandbox, WebSite, WebSiteSpec, Workspace } from "@/lib/types"
+import type { CacheMode, ID, WebSandbox, WebSite, WebSiteSpec, Workspace } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import {
   canRestartSite,
@@ -84,13 +113,92 @@ export function SiteStatePill({ state }: { state: SiteState }) {
   )
 }
 
-function VisibilityPill({ visibility }: { visibility: WebSite["visibility"] }) {
-  return visibility === "public" ? (
-    <Pill tone="amber" icon={<GlobeIcon aria-hidden />}>
-      Public
+export function VisibilityPill({ visibility, cacheMode }: { visibility: WebSite["visibility"]; cacheMode?: CacheMode }) {
+  const db = useDb()
+  const edge = siteEdgeMode(db, { visibility })
+  if (edge === "direct") {
+    return visibility === "public" ? (
+      <Pill tone="amber" icon={<GlobeIcon aria-hidden />} title="Anyone with the link can open it, without signing in.">
+        Public
+      </Pill>
+    ) : (
+      <Pill icon={<LockIcon aria-hidden />} title="Only members of this workspace can open it, after signing in to hortus.">
+        Members only
+      </Pill>
+    )
+  }
+  if (visibility === "private") {
+    return (
+      <Pill
+        icon={<LockIcon aria-hidden />}
+        title="End-to-end encrypted straight to your server. Only members of this workspace can open it; the Relay never sees the content."
+      >
+        Private · Encrypted
+      </Pill>
+    )
+  }
+  if (edge === "l7_edge") {
+    const cached = (cacheMode ?? "static_assets") !== "bypass"
+    return (
+      <Pill
+        tone="sky"
+        icon={<ZapIcon aria-hidden />}
+        title="Public app accelerated by the Relay edge (HTTP/3, Brotli/gzip compression, traffic limits, and edge caching). Anyone with the link can open it without signing in."
+      >
+        {cached ? "Public · Edge cached" : "Public · Edge"}
+      </Pill>
+    )
+  }
+  return (
+    <Pill
+      tone="amber"
+      icon={<GlobeIcon aria-hidden />}
+      title="End-to-end encrypted straight to your server. Anyone with the link can open it without signing in."
+    >
+      Public · Encrypted
     </Pill>
-  ) : (
-    <Pill icon={<LockIcon aria-hidden />}>Members only</Pill>
+  )
+}
+
+function SiteTlsPill({ site, hideWhenReady }: { site: WebSite; hideWhenReady?: boolean }) {
+  const db = useDb()
+  const me = useMe()
+  const tls = siteTlsSummary(db, site)
+  if (tls.state === "none" || (hideWhenReady && tls.state === "ready")) return null
+  const expiryHint = tls.notAfter ? ` Expires ${relTime(tls.notAfter)}.` : ""
+  const shaHint = tls.certSha256 ? ` SHA-256: ${tls.certSha256.slice(0, 12)}…` : ""
+  const retryDisabled = !relayConnected(db) || relayRestartRequired(db)
+  return (
+    <span className="inline-flex items-center gap-1">
+      <Pill
+        tone={tls.tone}
+        icon={
+          tls.state === "provisioning" ? (
+            <Spinner decorative className="size-3" />
+          ) : tls.state === "ready" ? (
+            <ShieldCheckIcon aria-hidden />
+          ) : (
+            <ShieldOffIcon aria-hidden />
+          )
+        }
+        title={`${tls.detail}${expiryHint}${shaHint}`}
+      >
+        {tls.label}
+      </Pill>
+      {tls.state === "error" && tls.canRetryLocal && tls.certKey && isSysAdmin(me) && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={retryDisabled}
+          title={retryDisabled ? "Reconnect or restart the Relay before retrying HTTPS" : undefined}
+          className="h-5 px-1.5 text-[0.6875rem]"
+          onClick={() => toastResult(retryRelayCert(tls.certKey!), "HTTPS certificate renewed")}
+        >
+          <RefreshCwIcon className="size-3" /> Retry HTTPS
+        </Button>
+      )}
+    </span>
   )
 }
 
@@ -117,6 +225,10 @@ const VISIBILITY = [
   ["public", "Anyone with the link", "No sign-in. Search engines and strangers can reach it."],
 ] as const
 
+const CACHE_MODES = (["static_assets", "respect_origin", "bypass"] as const).map(
+  (mode) => [mode, CACHE_MODE_META[mode].label, CACHE_MODE_META[mode].description] as const,
+)
+
 export function SiteFields({
   w,
   value,
@@ -136,6 +248,7 @@ export function SiteFields({
 }) {
   const db = useDb()
   const set = (patch: Partial<WebSiteSpec>) => onChange({ ...value, ...patch })
+  const current = siteId ? db.webSites.find((s) => s.id === siteId) : undefined
   const problems = specProblems(db, w, value, siteId)
   const usable = siteCredentials(db, w).filter((c) => !offered || offered.includes(c.id))
   const missing = unavailableAccess(db, w, value.credentialIds, [])
@@ -217,7 +330,7 @@ export function SiteFields({
           after={`.${base}`}
           value={value.subdomain}
           onChange={(e) => set({ subdomain: e.target.value.toLowerCase() })}
-          placeholder={siteId ? db.webSites.find((s) => s.id === siteId)?.subdomain : "automatic"}
+          placeholder={current?.subdomain ?? "automatic"}
           spellCheck={false}
           autoComplete="off"
           disabled={disabled}
@@ -233,11 +346,64 @@ export function SiteFields({
           disabled={disabled}
         />
       </FieldBlock>
+      {value.visibility === "private" && current?.visibility === "public" && current.customDomain && (
+        <Callout
+          tone="amber"
+          title={
+            isActiveCustomDomainStatus(current.customDomainStatus)
+              ? `Custom domain ${current.customDomain} will pause`
+              : `Custom domain ${current.customDomain} stays paused while Private`
+          }
+        >
+          {isActiveCustomDomainStatus(current.customDomainStatus) ? (
+            <>
+              Private apps stay end-to-end encrypted on your default address only. Switching to Private pauses{" "}
+              <span className="font-mono">{current.customDomain}</span> and clears its edge certificate immediately.
+            </>
+          ) : (
+            <>
+              Private apps stay end-to-end encrypted on your default address only. <span className="font-mono">{current.customDomain}</span> will remain saved
+              as paused while the app is Private.
+            </>
+          )}
+        </Callout>
+      )}
+      {value.visibility === "public" && relayEnabled(db) && db.relay && !db.relay.allowPublicSites && (
+        <Callout
+          tone="rose"
+          title="Relay account verification required for public apps"
+          action={
+            !disabled ? (
+              <Button type="button" size="sm" variant="outline" onClick={() => set({ visibility: "private" })}>
+                Switch to Private
+              </Button>
+            ) : undefined
+          }
+        >
+          Your Relay currently blocks publishing public apps until your account is verified. Switch to Workspace members (Private) or verify your Relay account
+          first.
+        </Callout>
+      )}
       {value.visibility === "public" && (
         <Callout tone="amber" title="Public apps are on the open internet">
           hortus limits how fast visitors can send requests, but mistakes in the app itself, such as a missing login or serving files it shouldn't, are open to
           everyone. Don't give a public app credentials it doesn't need, and keep sensitive work in a separate workspace.
         </Callout>
+      )}
+      {value.visibility === "public" && relayL7EdgeActive(db) && (
+        <FieldBlock
+          label="Edge caching"
+          hint="Controls how your Relay caches public responses. Responses with cookies or private headers are never shared across visitors."
+        >
+          <RadioCards
+            idPrefix={`${idPrefix}-cache`}
+            value={value.cacheMode ?? "static_assets"}
+            onChange={(cacheMode) => set({ cacheMode })}
+            options={CACHE_MODES}
+            className="space-y-2"
+            disabled={disabled}
+          />
+        </FieldBlock>
       )}
       <div className="space-y-1.5">
         <p className="text-sm font-medium">Credentials (optional)</p>
@@ -294,7 +460,10 @@ export const confirmPublic = () =>
 const confirmTurnOff = (site: WebSite) =>
   confirm({
     title: `Turn off ${site.name}?`,
-    description: "The app stops and its address shows “not found” until it's turned on again. Its settings and logs are kept.",
+    description:
+      site.customDomain && isActiveCustomDomainStatus(site.customDomainStatus)
+        ? `The app stops and its addresses (including ${site.customDomain}) stop responding. When you turn the app back on later, its custom domain stays paused until you activate it again.`
+        : "The app stops and its address shows “not found” until it's turned on again. Its settings and logs are kept.",
     confirmText: "Turn off",
   })
 
@@ -302,12 +471,22 @@ function SiteForm({ w, site, onDone }: { w: Workspace; site: WebSite | null; onD
   const db = useDb()
   const me = useMe()
   const id = React.useId()
+  const [busyDraft, runDraft] = useBusy()
   const [spec, setSpec] = React.useState<WebSiteSpec>(() => (site ? specOf(site) : emptySpec(freePort(db, w.id))))
   const [enabled, setEnabled] = React.useState(site?.enabled ?? true)
+  const [swapSiteId, setSwapSiteId] = React.useState("")
   const ready = !hasProblems(specProblems(db, w, spec, site?.id))
   const url = site && siteUrl(db, site)
-  const save = async () => {
+  const onRelay = relayEnabled(db)
+  const quota = siteQuotaInfo(db, me, site?.id)
+  const swappable = quota.accessibleActiveSites.filter((s) => s.canSwap)
+  const needsSlot = enabled && !site?.enabled && quota.atLimit
+  const effectiveSwapId = swappable.some((s) => s.siteId === swapSiteId) ? swapSiteId : (swappable[0]?.siteId ?? "")
+  const publicUnverifiedBlocked = enabled && spec.visibility === "public" && onRelay && !!db.relay && !db.relay.allowPublicSites
+
+  const saveWith = async (targetEnabled: boolean) => {
     const subdomain = spec.subdomain.trim().toLowerCase()
+    if (targetEnabled && spec.visibility === "public" && onRelay && db.relay && !db.relay.allowPublicSites) return null
     if (spec.visibility === "public" && site?.visibility !== "public" && !(await confirmPublic())) return null
     if (
       site &&
@@ -320,19 +499,23 @@ function SiteForm({ w, site, onDone }: { w: Workspace; site: WebSite | null; onD
       }))
     )
       return null
-    if (site?.enabled && !enabled && !(await confirmTurnOff(site))) return null
-    return saveSite(w.id, site?.id ?? null, { ...spec, subdomain: site && !subdomain ? site.subdomain : subdomain }, enabled, me.id)
+    if (site?.enabled && !targetEnabled && !(await confirmTurnOff(site))) return null
+    const useSwap = targetEnabled && !site?.enabled && quota.atLimit ? effectiveSwapId || undefined : undefined
+    return saveSite(w.id, site?.id ?? null, { ...spec, subdomain: site && !subdomain ? site.subdomain : subdomain }, targetEnabled, me.id, {
+      swapSiteId: useSwap,
+    })
   }
+
   return (
     <DialogForm
       title={site ? `Edit ${site.name}` : "New web app"}
       description="Run a web app, API or dashboard from this workspace's files, at its own address."
-      submitLabel={site ? "Save" : "Add app"}
+      submitLabel={needsSlot ? (site ? "Swap & save" : "Swap & start") : site ? "Save" : enabled ? "Add app" : "Save as turned off"}
       errorTitle={site ? "Could not save the app" : "Could not add the app"}
-      canSubmit={ready}
-      save={save}
+      canSubmit={ready && !publicUnverifiedBlocked && (!needsSlot || !!effectiveSwapId) && !busyDraft}
+      save={() => saveWith(enabled)}
       onSaved={() => {
-        toast.success(site ? "Saved" : enabled ? "App added. It's starting…" : "App added")
+        toast.success(needsSlot ? "Swapped active app — starting now…" : site ? "Saved" : enabled ? "App added. It's starting…" : "App saved as turned off")
         onDone()
       }}
       onCancel={onDone}
@@ -346,11 +529,80 @@ function SiteForm({ w, site, onDone }: { w: Workspace; site: WebSite | null; onD
           <p id={`${id}-on-hint`} className="text-xs text-muted-foreground">
             {site?.enabled
               ? "Saving restarts the app if you changed how it starts. Changing the port or address closes open connections."
-              : "When off, the app is saved but doesn't run."}
+              : onRelay
+                ? "When off, the app is saved as a draft without using a Relay published-app slot."
+                : "When off, the app is saved but doesn't run."}
           </p>
         </div>
         <Switch id={`${id}-on`} checked={enabled} onCheckedChange={setEnabled} aria-describedby={`${id}-on-hint`} />
       </div>
+      {needsSlot && (
+        <div className="space-y-3 rounded-xl border border-amber-600/30 bg-amber-500/8 p-3.5 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-medium text-amber-950 dark:text-amber-200">
+              Published app limit reached ({quota.activeCount} of {quota.effectiveCap}
+              {quota.plan !== "oss" ? ` · ${relayPlanLabel(quota.plan)}` : ""})
+            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs"
+                disabled={!ready || busyDraft}
+                onClick={() =>
+                  void runDraft(async () => {
+                    const r = await saveWith(false)
+                    if (r && toastResult(r, "App saved as turned off")) onDone()
+                  })
+                }
+              >
+                Save as turned off
+              </Button>
+              {quota.upgradeUrl && (
+                <Button asChild size="sm" variant="outline" className="h-7 text-xs">
+                  <a href={quota.upgradeUrl} target="_blank" rel="noopener noreferrer">
+                    Upgrade plan <ExternalLinkIcon className="size-3" />
+                  </a>
+                </Button>
+              )}
+            </div>
+          </div>
+          <p className="text-xs text-amber-900/90 dark:text-amber-200/90">Save this app as turned off, or swap it with an active app below.</p>
+          {swappable.length > 0 ? (
+            <RadioGroup value={effectiveSwapId} onValueChange={setSwapSiteId} className="space-y-1.5" aria-label="Active app to swap out">
+              {swappable.map((s) => {
+                const itemId = `${id}-swap-${s.siteId}`
+                return (
+                  <label
+                    key={s.siteId}
+                    htmlFor={itemId}
+                    className="flex cursor-pointer items-center gap-2.5 rounded-lg border bg-background/80 px-2.5 py-2 text-xs has-data-[state=checked]:border-foreground/40"
+                  >
+                    <RadioGroupItem id={itemId} value={s.siteId} />
+                    <span className="min-w-0 flex-1 truncate">
+                      <span className="font-medium text-foreground">{s.name}</span>{" "}
+                      <span className="text-muted-foreground">
+                        in {s.workspaceName} · {s.canonicalHost}
+                        {s.customDomain ? (s.customDomain === s.canonicalHost ? " · custom domain will also pause" : ` · pauses ${s.customDomain}`) : ""}
+                      </span>
+                    </span>
+                  </label>
+                )
+              })}
+            </RadioGroup>
+          ) : (
+            <p className="text-xs text-amber-900/90 dark:text-amber-200/90">
+              Active slots are held by workspaces you don't administer. Save as turned off or ask an admin to turn one off.
+            </p>
+          )}
+          {quota.inaccessibleActiveCount > 0 && (
+            <p className="text-[0.6875rem] text-muted-foreground">
+              +{quota.inaccessibleActiveCount} active {quota.inaccessibleActiveCount === 1 ? "app" : "apps"} in workspaces you don't have access to.
+            </p>
+          )}
+        </div>
+      )}
     </DialogForm>
   )
 }
@@ -441,9 +693,10 @@ async function restartApp(site: WebSite) {
   const db = getDb()
   const now = db.webSites.find((s) => s.id === site.id)
   const state = now ? siteState(db, now) : "off"
-  if (state === "running") toast.success(`${site.name} restarted`)
+  const purged = r.value.cachePurged ? " · Edge cache cleared" : ""
+  if (state === "running") toast.success(`${site.name} restarted${purged}`)
   else if (state === "starting" || state === "restarting")
-    toast.message(`${site.name} restarted but isn't accepting connections yet. If it doesn't come up, check its logs.`)
+    toast.message(`${site.name} restarted${purged}, but isn't accepting connections yet. If it doesn't come up, check its logs.`)
   else toast.error(`${site.name} stopped right after starting. Check its logs.`)
 }
 
@@ -455,20 +708,55 @@ function LogsDialog({ site, onClose }: { site: WebSite | undefined; onClose: () 
   )
 }
 
-function SiteRow({ site, w, onEdit, onLogs }: { site: WebSite; w: Workspace; onEdit: () => void; onLogs: () => void }) {
+function SiteRow({
+  site,
+  w,
+  onEdit,
+  onLogs,
+  onDomain,
+  onPurge,
+  onSwap,
+}: {
+  site: WebSite
+  w: Workspace
+  onEdit: () => void
+  onLogs: () => void
+  onDomain: () => void
+  onPurge: () => void
+  onSwap: () => void
+}) {
   const db = useDb()
   const me = useMe()
   const [, run] = useBusy()
   const admin = isWorkspaceAdmin(db, me, w)
+  const member = isMember(db, me, w)
   const hosting = hostingOn(db)
   const state = siteState(db, site)
-  const url = siteUrl(db, site)
+  const { primaryUrl, defaultUrl, usesCustomDomain } = siteCanonicalUrl(db, site)
   const credentials = site.credentialIds.map((id) => db.credentials.find((c) => c.id === id)?.name ?? "a credential you can't see")
+  const rEnabled = relayEnabled(db)
+  const l7Active = relayL7EdgeActive(db)
+  const rConnected = relayConnected(db)
+  const rRestart = relayRestartRequired(db)
+  const siteQuota = siteQuotaInfo(db, me)
+  const showPurge = member && canShowPurgeCache(db, site)
+  const purgeDisabled = !rConnected || rRestart
+  const isPublicL7 = site.visibility === "public" && l7Active
 
   const setEnabled = (on: boolean) =>
     run(async () => {
-      if (!on && !(await confirmTurnOff(site))) return
-      toastResult(setSiteEnabled(site.id, on), on ? "Turned on. It's starting…" : "Turned off")
+      if (!on) {
+        if (!(await confirmTurnOff(site))) return
+        toastResult(setSiteEnabled(site.id, false, { actorUserId: me.id }), "Turned off")
+        return
+      }
+      const blockedBeforeSwap =
+        rRestart || !!isSubdomainBlocked(db, site.subdomain) || (site.visibility === "public" && !!db.relay && !db.relay.allowPublicSites)
+      if (rEnabled && siteQuota.atLimit && !blockedBeforeSwap) {
+        onSwap()
+        return
+      }
+      toastResult(setSiteEnabled(site.id, true, { actorUserId: me.id }), "Turned on. It's starting…")
     })
   const remove = () =>
     run(async () => {
@@ -489,30 +777,78 @@ function SiteRow({ site, w, onEdit, onLogs }: { site: WebSite; w: Workspace; onE
       <div className="min-w-0 flex-1">
         <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
           <span className="break-all">{site.name}</span>
-          <VisibilityPill visibility={site.visibility} />
+          <VisibilityPill visibility={site.visibility} cacheMode={site.cacheMode} />
           <SiteStatePill state={state} />
+          <SiteTlsPill site={site} hideWhenReady={usesCustomDomain} />
         </p>
-        {url && (
-          <span className="mt-0.5 flex max-w-full items-center gap-0.5">
-            {state === "running" ? (
-              <a
-                href={url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-sky-700 underline-offset-2 hover:underline dark:text-sky-400"
+        {primaryUrl && (
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="flex max-w-full items-center gap-0.5">
+              {state === "running" ? (
+                <a
+                  href={primaryUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-sky-700 underline-offset-2 hover:underline dark:text-sky-400"
+                >
+                  <span className="truncate">{shortUrl(primaryUrl)}</span>
+                  <ExternalLinkIcon className="size-3 shrink-0" aria-hidden />
+                  <span className="sr-only">(opens in a new tab)</span>
+                </a>
+              ) : (
+                <span className="truncate font-mono text-xs text-muted-foreground">{shortUrl(primaryUrl)}</span>
+              )}
+              <CopyButton text={primaryUrl} label={`Copy address of ${site.name}`} className="size-6" />
+            </span>
+            {usesCustomDomain && site.customDomainStatus && (
+              <button
+                type="button"
+                onClick={onDomain}
+                className="inline-flex items-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                title="Manage custom domain and HTTPS details"
               >
-                <span className="truncate">{shortUrl(url)}</span>
-                <ExternalLinkIcon className="size-3 shrink-0" aria-hidden />
-                <span className="sr-only">(opens in a new tab)</span>
-              </a>
-            ) : (
-              <span className="truncate font-mono text-xs text-muted-foreground">{shortUrl(url)}</span>
+                <Pill tone={CUSTOM_DOMAIN_STATUS_META[site.customDomainStatus].tone}>{CUSTOM_DOMAIN_STATUS_META[site.customDomainStatus].label}</Pill>
+              </button>
             )}
-            <CopyButton text={url} label={`Copy address of ${site.name}`} className="size-6" />
-          </span>
+            {usesCustomDomain && site.customDomainWwwRedirect && site.customDomainWwwStatus && site.customDomainWwwStatus !== "disabled" && (
+              <Pill
+                tone={CUSTOM_DOMAIN_WWW_STATUS_META[site.customDomainWwwStatus].tone}
+                title={`www.${site.customDomain}: ${CUSTOM_DOMAIN_WWW_STATUS_META[site.customDomainWwwStatus].label}`}
+              >
+                www · {CUSTOM_DOMAIN_WWW_STATUS_META[site.customDomainWwwStatus].label}
+              </Pill>
+            )}
+            {usesCustomDomain && defaultUrl && (
+              <Pill title="Your default address stays online for previews and webhooks, marked not to be indexed so search engines index only your custom domain.">
+                {shortUrl(defaultUrl)} (not indexed)
+              </Pill>
+            )}
+          </div>
+        )}
+        {!usesCustomDomain && site.customDomain && site.customDomainStatus && (
+          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
+            <button
+              type="button"
+              onClick={onDomain}
+              className="inline-flex items-center gap-1.5 rounded-md text-left outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <Link2Icon className="size-3 text-muted-foreground" aria-hidden />
+              <span className="font-mono text-foreground">{site.customDomain}</span>
+              <Pill tone={CUSTOM_DOMAIN_STATUS_META[site.customDomainStatus].tone}>{CUSTOM_DOMAIN_STATUS_META[site.customDomainStatus].label}</Pill>
+            </button>
+            {site.customDomainWwwRedirect && site.customDomainWwwStatus && site.customDomainWwwStatus !== "disabled" && (
+              <Pill
+                tone={CUSTOM_DOMAIN_WWW_STATUS_META[site.customDomainWwwStatus].tone}
+                title={`www.${site.customDomain}: ${CUSTOM_DOMAIN_WWW_STATUS_META[site.customDomainWwwStatus].label}`}
+              >
+                www · {CUSTOM_DOMAIN_WWW_STATUS_META[site.customDomainWwwStatus].label}
+              </Pill>
+            )}
+          </div>
         )}
         <p className="mt-0.5 line-clamp-2 text-xs break-all text-muted-foreground" title={site.command}>
           Port {site.port} · /workspace{site.cwd === "." ? "" : `/${site.cwd}`} · <span className="font-mono">{site.command}</span>
+          {isPublicL7 && ` · ${CACHE_MODE_META[site.cacheMode].short}`}
         </p>
         {credentials.length > 0 && <p className="mt-0.5 text-xs text-muted-foreground">Credentials: {credentials.join(", ")}</p>}
         {state === "crash_loop" && (
@@ -524,13 +860,19 @@ function SiteRow({ site, w, onEdit, onLogs }: { site: WebSite; w: Workspace; onE
         {!site.enabled && site.lastError && <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">{webErrorText(site.lastError)}</p>}
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
+        {((rEnabled && site.visibility === "public" && (hosting || !!site.customDomain) && (admin || !!site.customDomain)) ||
+          (!!site.customDomain && admin)) && (
+          <Button variant="outline" size="sm" onClick={onDomain}>
+            <Link2Icon /> {site.customDomain ? "Domain" : "Custom domain"}
+          </Button>
+        )}
         <Button variant="outline" size="sm" aria-label={`Logs of ${site.name}`} onClick={onLogs}>
           <ScrollTextIcon /> Logs
         </Button>
         <RowMenu label={`Actions for ${site.name}`}>
-          {url && state === "running" && (
+          {primaryUrl && state === "running" && (
             <DropdownMenuItem asChild>
-              <a href={url} target="_blank" rel="noopener noreferrer">
+              <a href={primaryUrl} target="_blank" rel="noopener noreferrer">
                 <ExternalLinkIcon /> Open
               </a>
             </DropdownMenuItem>
@@ -538,6 +880,20 @@ function SiteRow({ site, w, onEdit, onLogs }: { site: WebSite; w: Workspace; onE
           <DropdownMenuItem disabled={!canRestartSite(state)} onSelect={() => void run(() => restartApp(site))}>
             <RotateCwIcon /> Restart app
           </DropdownMenuItem>
+          {showPurge && (
+            <DropdownMenuItem
+              disabled={purgeDisabled}
+              title={purgeDisabled ? (rRestart ? "Restart hortus to apply Relay changes" : "Relay is disconnected") : undefined}
+              onSelect={onPurge}
+            >
+              <ZapIcon /> Purge edge cache
+            </DropdownMenuItem>
+          )}
+          {(rEnabled || !!site.customDomain) && (hosting || !!site.customDomain) && (admin || !!site.customDomain) && (
+            <DropdownMenuItem onSelect={onDomain}>
+              <Link2Icon /> Custom domain…
+            </DropdownMenuItem>
+          )}
           {admin && (
             <>
               <DropdownMenuSeparator />
@@ -581,12 +937,40 @@ export function WebSitesList({ w }: { w: Workspace }) {
   const me = useMe()
   const edit = useEdit<WebSite>()
   const [logsOf, setLogsOf] = React.useState<ID | null>(null)
+  const [domainOf, setDomainOf] = React.useState<ID | null>(null)
+  const [purgeOf, setPurgeOf] = React.useState<ID | null>(null)
+  const [swapFor, setSwapFor] = React.useState<WebSite | null>(null)
   const admin = isWorkspaceAdmin(db, me, w)
   const hosting = hostingOn(db)
   const sites = sitesOf(db, w.id)
   const changes = useStateChanges(sites.map((s) => [s.id, `${s.name}: ${SITE_STATE_LABEL[siteState(db, s)]}.`]))
   const max = db.config.web.max_sites_per_workspace
   const full = sites.length >= max
+  const rEnabled = relayEnabled(db)
+  const l7Active = relayL7EdgeActive(db)
+  const cdCapable = relayCustomDomainsCapable(db)
+  const rRestart = relayRestartRequired(db)
+  const siteQuota = siteQuotaInfo(db, me)
+  const cdQuota = customDomainQuotaInfo(db, me)
+  const pausedQuotaSites = sites.filter(
+    (s) =>
+      !s.enabled &&
+      s.lastError === "relay_quota_exceeded" &&
+      !isSubdomainBlocked(db, s.subdomain) &&
+      !(s.visibility === "public" && db.relay && !db.relay.allowPublicSites),
+  )
+  const pausedQuotaDomains = sites.filter(
+    (s) =>
+      s.enabled &&
+      s.visibility === "public" &&
+      !!s.customDomain &&
+      s.customDomainStatus === "paused_quota" &&
+      !isDomainBlocked(db, s.customDomain) &&
+      !(s.customDomainWwwRedirect && isDomainBlocked(db, `www.${s.customDomain}`)),
+  )
+  const canReenableSites = admin && hosting && rEnabled && !rRestart && pausedQuotaSites.length > 0 && siteQuota.activeCount < siteQuota.effectiveCap
+  const canReactivateDomains =
+    admin && hosting && rEnabled && !rRestart && pausedQuotaDomains.length > 0 && cdQuota.allowed && cdQuota.activeCount < cdQuota.effectiveCap
   const add = admin && hosting && (
     <Button onClick={() => edit.open()} disabled={full} aria-describedby={full ? `web-full-${w.id}` : undefined}>
       <PlusIcon /> New web app
@@ -594,6 +978,110 @@ export function WebSitesList({ w }: { w: Workspace }) {
   )
   return (
     <>
+      {rEnabled && db.relay && (
+        <div className="mb-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-muted/25 px-3.5 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <Pill tone={siteQuota.atLimit ? "amber" : "neutral"}>
+                Published apps: {siteQuota.maxSites > 0 ? `${siteQuota.activeCount} / ${siteQuota.effectiveCap}` : `${siteQuota.activeCount} · Unlimited`}
+              </Pill>
+              {cdCapable && (
+                <Pill tone={cdQuota.allowed ? (cdQuota.atLimit ? "amber" : "neutral") : "neutral"}>
+                  Custom domains:{" "}
+                  {!cdQuota.allowed
+                    ? db.relay.plan === "free"
+                      ? "0 / 0 (Free)"
+                      : "Unavailable"
+                    : cdQuota.maxCustomDomains > 0
+                      ? `${cdQuota.activeCount} / ${cdQuota.effectiveCap}`
+                      : `${cdQuota.activeCount} · Unlimited`}
+                </Pill>
+              )}
+              <span className="text-muted-foreground">{relayPlanLabel(db.relay.plan)}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {db.relay.upgradeUrl && (siteQuota.atLimit || !cdQuota.allowed || (cdCapable && cdQuota.atLimit)) && (
+                <a
+                  href={db.relay.upgradeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-sky-700 underline-offset-2 hover:underline dark:text-sky-400"
+                >
+                  Upgrade plan <ExternalLinkIcon className="size-3" />
+                </a>
+              )}
+              {isSysAdmin(me) && (
+                <Link to="/settings/admin/relay" className="text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
+                  Relay settings
+                </Link>
+              )}
+            </div>
+          </div>
+
+          {db.relay.graceUntil && db.relay.upgradeUrl && (
+            <Callout
+              tone="amber"
+              title={`Relay billing grace period ends ${relTime(db.relay.graceUntil)}`}
+              action={
+                <Button asChild size="sm" variant="outline">
+                  <a href={db.relay.upgradeUrl} target="_blank" rel="noopener noreferrer">
+                    Manage billing <ExternalLinkIcon />
+                  </a>
+                </Button>
+              }
+            >
+              Your published apps and custom domains remain online during the grace period. Update billing before {fullTime(db.relay.graceUntil)} to avoid
+              downgrading to the Free plan.
+            </Callout>
+          )}
+
+          {canReenableSites && (
+            <Callout
+              tone="sky"
+              title={`${plural(pausedQuotaSites.length, "paused app")} can be turned back on`}
+              action={
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    const r = reenablePausedSites(w.id, me.id)
+                    if (r.ok) toast.success(`Turned on ${plural(r.value, "app")}`)
+                    else toast.error(r.error)
+                  }}
+                >
+                  Re-enable paused {pausedQuotaSites.length === 1 ? "app" : "apps"}
+                </Button>
+              }
+            >
+              {db.relay.plan === "oss" ? "This Relay" : "Your Relay plan"} now has space for apps previously paused by{" "}
+              {db.relay.plan === "oss" ? "its limit" : "the plan limit"} ({pausedQuotaSites.map((s) => s.name).join(", ")}). hortus never turns paused apps back
+              on automatically.
+            </Callout>
+          )}
+
+          {canReactivateDomains && (
+            <Callout
+              tone="sky"
+              title={`${plural(pausedQuotaDomains.length, "paused custom domain")} can be re-activated`}
+              action={
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    const r = reactivatePausedCustomDomains(w.id, me.id)
+                    if (r.ok) toast.success(`Re-activated ${plural(r.value, "custom domain")}`)
+                    else toast.error(r.error)
+                  }}
+                >
+                  Re-activate custom {pausedQuotaDomains.length === 1 ? "domain" : "domains"}
+                </Button>
+              }
+            >
+              {db.relay.plan === "oss" ? "This Relay" : "Your Relay plan"} now has custom domain slots available (
+              {pausedQuotaDomains.map((s) => s.customDomain).join(", ")}). Re-activate them to resume DNS and HTTPS verification.
+            </Callout>
+          )}
+        </div>
+      )}
+
       {sites.length === 0 ? (
         <EmptyState
           icon={<GlobeIcon />}
@@ -624,12 +1112,22 @@ export function WebSitesList({ w }: { w: Workspace }) {
           </p>
           <ul className="divide-y rounded-xl border bg-card">
             {sites.map((site) => (
-              <SiteRow key={site.id} site={site} w={w} onEdit={() => edit.open(site)} onLogs={() => setLogsOf(site.id)} />
+              <SiteRow
+                key={site.id}
+                site={site}
+                w={w}
+                onEdit={() => edit.open(site)}
+                onLogs={() => setLogsOf(site.id)}
+                onDomain={() => setDomainOf(site.id)}
+                onPurge={() => setPurgeOf(site.id)}
+                onSwap={() => setSwapFor(site)}
+              />
             ))}
           </ul>
           {!admin && hosting && (
             <p className="mt-2 text-xs text-muted-foreground">
-              Only Workspace Admins can add, change or turn off apps. Anyone in the workspace can restart them and read their logs.
+              Only Workspace Admins can add, change, or turn off apps{cdCapable ? " and manage custom domains" : ""}. Anyone in the workspace can restart apps
+              {l7Active ? ", purge public edge cache," : ""} and read logs.
             </p>
           )}
         </>
@@ -638,6 +1136,9 @@ export function WebSitesList({ w }: { w: Workspace }) {
         <SiteForm w={w} site={edit.item} onDone={edit.close} />
       </FormDialog>
       <LogsDialog site={sites.find((s) => s.id === logsOf)} onClose={() => setLogsOf(null)} />
+      <CustomDomainDialog siteId={domainOf} onClose={() => setDomainOf(null)} />
+      <PurgeCacheDialog siteId={purgeOf} onClose={() => setPurgeOf(null)} />
+      <QuotaSwapDialog site={swapFor} onClose={() => setSwapFor(null)} />
     </>
   )
 }

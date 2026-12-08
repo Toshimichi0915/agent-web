@@ -124,18 +124,88 @@ export function sshAlias(w: Workspace): string {
   return slug ? `hortus-${slug}-${w.id.slice(-6).toLowerCase()}` : `hortus-${w.id}`
 }
 
-export function sshSnippets(server: SshServer, w: Workspace) {
-  const { host, port } = server
-  const portFlag = (flag: string) => (port === 22 ? "" : ` ${flag} ${port}`)
+export type SshSnippetSet = {
+  alias: string
+  ssh: string
+  sftp: string
+  rsync: string
+  config: string
+  vscode: string
+  opensslFallback?: string
+}
+
+export type SshSnippetsResult = {
+  alias: string
+  mode: "relay" | "direct" | "both"
+  primary: SshSnippetSet
+  relay?: SshSnippetSet
+  direct?: SshSnippetSet
+  consoleHost?: string
+}
+
+export function sshSnippets(db: Db, w: Workspace): SshSnippetsResult | null {
+  const ep = sshEndpoint(db)
+  if (!ep) return null
   const alias = sshAlias(w)
-  return {
+  const relayOn = db.config.relay.enabled && db.config.relay.ssh_enabled && !!db.relay
+  const directEp = ep
+  const bracketed = directEp.host.includes(":") ? `[${directEp.host}]` : directEp.host // sftp needs [ ] around IPv6; ssh doesn't accept them
+  const portFlag = (flag: string) => (directEp.port === 22 ? "" : ` ${flag} ${directEp.port}`)
+  const direct: SshSnippetSet = {
     alias,
-    ssh: `ssh${portFlag("-p")} ${w.id}@${host}`,
-    sftp: `sftp${portFlag("-P")} ${w.id}@${host.includes(":") ? `[${host}]` : host}`,
+    ssh: `ssh${portFlag("-p")} ${w.id}@${directEp.host}`,
+    sftp: `sftp${portFlag("-P")} ${w.id}@${bracketed}`,
     rsync: `rsync -av ./my-folder/ ${alias}:/workspace/my-folder/`,
-    config: [`Host ${alias}`, `  HostName ${host}`, ...(port === 22 ? [] : [`  Port ${port}`]), `  User ${w.id}`].join("\n"),
+    config: [`Host ${alias}`, `  HostName ${directEp.host}`, ...(directEp.port === 22 ? [] : [`  Port ${directEp.port}`]), `  User ${w.id}`].join("\n"),
     vscode: `vscode://vscode-remote/ssh-remote+${alias}/workspace`,
   }
+
+  if (!relayOn) {
+    return { alias, mode: "direct", primary: direct, direct }
+  }
+
+  const cHost = db.relay!.consoleHost
+  const opensslProxy = "ProxyCommand openssl s_client -quiet -connect %h:443 -servername %h -alpn hortus-ssh/1 -verify_return_error -verify_hostname %h"
+  const relay: SshSnippetSet = {
+    alias,
+    ssh: `ssh -o ProxyCommand="hortus relay ssh %h" ${w.id}@${cHost}`,
+    sftp: `sftp -o ProxyCommand="hortus relay ssh %h" ${w.id}@${cHost}`,
+    rsync: `rsync -av ./my-folder/ ${alias}:/workspace/my-folder/`,
+    config: [
+      `Host ${alias}`,
+      `  HostName ${cHost}`,
+      `  User ${w.id}`,
+      `  ProxyCommand hortus relay ssh %h`,
+      `  # Uncomment if you have more than 10 keys in ssh-agent:`,
+      `  # IdentityFile ~/.ssh/id_ed25519`,
+      `  # IdentitiesOnly yes`,
+    ].join("\n"),
+    vscode: `vscode://vscode-remote/ssh-remote+${alias}/workspace`,
+    opensslFallback: [`Host ${alias}`, `  HostName ${cHost}`, `  User ${w.id}`, `  ${opensslProxy}`].join("\n"),
+  }
+
+  const hasDirectPublic = !!db.config.ssh.public_host
+  if (hasDirectPublic) {
+    const directAlias = `${alias}-direct`
+    return {
+      alias,
+      mode: "both",
+      primary: relay,
+      relay,
+      direct: {
+        ...direct,
+        alias: directAlias,
+        rsync: `rsync -av ./my-folder/ ${directAlias}:/workspace/my-folder/`,
+        config: [`Host ${directAlias}`, `  HostName ${directEp.host}`, ...(directEp.port === 22 ? [] : [`  Port ${directEp.port}`]), `  User ${w.id}`].join(
+          "\n",
+        ),
+        vscode: `vscode://vscode-remote/ssh-remote+${directAlias}/workspace`,
+      },
+      consoleHost: cHost,
+    }
+  }
+
+  return { alias, mode: "relay", primary: relay, relay, consoleHost: cHost }
 }
 
 /** Milliseconds until an idle sandbox shuts down (0 once it has). */

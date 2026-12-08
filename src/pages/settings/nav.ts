@@ -15,6 +15,7 @@ import {
   NetworkIcon,
   PaletteIcon,
   PlugIcon,
+  RadioIcon,
   ServerCogIcon,
   SettingsIcon,
   ShieldCheckIcon,
@@ -78,5 +79,6 @@ export const ADMIN: NavItem[] = [
   { id: "mcp", label: "Connectors", icon: PlugIcon },
   { id: "spending", label: "Spending & pause", icon: CircleDollarSignIcon },
   { id: "network", label: "Network", icon: NetworkIcon },
+  { id: "relay", label: "Relay", icon: RadioIcon },
   { id: "system", label: "System", icon: ServerCogIcon },
 ]

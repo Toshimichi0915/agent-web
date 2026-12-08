@@ -7,6 +7,7 @@ import {
   KeyRoundIcon,
   PencilIcon,
   PlusIcon,
+  RadioIcon,
   RotateCwIcon,
   SettingsIcon,
   SlidersHorizontalIcon,
@@ -31,6 +32,7 @@ import {
   validateCidr,
   type Pending,
 } from "@/components/editors"
+import { AdminRelay } from "@/components/relay"
 import { CredentialsManager, McpManager } from "@/components/resources"
 import { CheckSandboxesList } from "@/components/schedule-checks"
 import { BlockedNotice } from "@/components/sessions"
@@ -91,6 +93,7 @@ import {
 import { fullTime, isPast, listAnd, mb, plural, relTime, resetTime, usd } from "@/lib/format"
 import { activeAdmins, dailyUsage, isOnlyAdmin, ownerLabel, uncoveredFor, userName } from "@/lib/perms"
 import { defaultPreset, presetNeedsSetup, workspacePreset } from "@/lib/presets"
+import { effectiveSiteCap, eligibleActiveSites, RELAY_STATUS_META, relayConnected, relayEnabled, relayPlanLabel, relaySshActive } from "@/lib/relay"
 import { startBlocked } from "@/lib/sessions"
 import { liveSshSandboxes, sshEndpoint } from "@/lib/ssh"
 import { confirm, getMe, useDb, useMe } from "@/lib/store"
@@ -1265,6 +1268,55 @@ function Overview() {
         </div>
       </Section>
 
+      {relayEnabled(db) &&
+        db.relay &&
+        (() => {
+          const r = db.relay
+          const st = RELAY_STATUS_META[r.connectionStatus]
+          const connected = relayConnected(db)
+          const severe = r.connectionStatus === "disconnected" || r.connectionStatus === "config_mismatch"
+          const published = eligibleActiveSites(db).length
+          const cap = effectiveSiteCap(db)
+          return (
+            <Section>
+              <div
+                className={cn(
+                  "flex flex-wrap items-center gap-4 rounded-xl border bg-card p-4",
+                  severe ? "border-rose-600/35" : !connected && "border-amber-600/35",
+                )}
+              >
+                <div
+                  className={cn(
+                    "flex size-10 shrink-0 items-center justify-center rounded-full",
+                    severe
+                      ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                      : connected
+                        ? "bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                        : "bg-amber-500/15 text-amber-800 dark:text-amber-300",
+                  )}
+                >
+                  <RadioIcon className="size-5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm font-semibold">Relay · {st.label}</p>
+                    <Pill tone={r.plan === "paid" ? "violet" : r.plan === "free" ? "amber" : "neutral"}>{relayPlanLabel(r.plan)}</Pill>
+                  </div>
+                  <p className="text-sm text-muted-foreground">
+                    {db.config.relay.endpoint}
+                    {r.rttMs !== null ? ` · ${r.rttMs} ms` : ""}
+                    {" · "}
+                    {r.maxWebSites > 0 ? `${published} of ${cap} published apps` : `${published} published ${published === 1 ? "app" : "apps"}`}
+                  </p>
+                </div>
+                <Button asChild variant="outline" size="sm">
+                  <Link to="/settings/admin/relay">Manage Relay</Link>
+                </Button>
+              </div>
+            </Section>
+          )
+        })()}
+
       <Section>
         <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {stats.map((s) => (
@@ -1852,6 +1904,7 @@ function WebHosting() {
     saved()
   }
   const nested = !!wcfg.base_domain && wcfg.base_domain.endsWith(`.${consoleHost}`)
+  const onRelay = relayEnabled(db)
   return (
     <Section
       id="web-hosting"
@@ -1859,6 +1912,22 @@ function WebHosting() {
       title="Web hosting"
       description="Lets workspaces host web apps, APIs and dashboards at their own addresses. Each workspace's apps run in one sandbox with only that workspace's files."
     >
+      {onRelay && (
+        <div className="mb-3">
+          <Callout
+            tone="sky"
+            icon={<RadioIcon />}
+            title="Managed through your connected Relay"
+            action={
+              <Button asChild size="sm" variant="outline">
+                <Link to="/settings/admin/relay">Relay settings</Link>
+              </Button>
+            }
+          >
+            Automatic HTTPS certificates, public edge caching, and custom domains are configured under Admin → Relay.
+          </Callout>
+        </div>
+      )}
       <Rows>
         <Row
           label={
@@ -1886,8 +1955,9 @@ function WebHosting() {
             htmlFor="web-domain-draft"
             description={
               <>
-                Each app gets an address under it, such as docs-a1b2.apps.example.com. You'll need a wildcard DNS record and TLS certificate for it pointing at
-                this server. Use localhost to try it out on this machine.
+                {onRelay
+                  ? "Each app gets a default address under it, such as docs-a1b2.acme.hortus.app. Wildcard DNS and HTTPS certificates are handled automatically by your Relay."
+                  : "Each app gets an address under it, such as docs-a1b2.apps.example.com. You'll need a wildcard DNS record and TLS certificate for it pointing at this server. Use localhost to try it out on this machine."}
                 {draftError && (
                   <span id="web-domain-error" role="alert" className="mt-1 block text-destructive">
                     {draftError}
@@ -1917,7 +1987,11 @@ function WebHosting() {
                 </span>
               }
               htmlFor="web-domain"
-              description={`Each app gets an address under it, such as docs-a1b2.${wcfg.base_domain}. Point a wildcard DNS record (*.${wcfg.base_domain}) and a wildcard TLS certificate at this server. Use localhost to try it out on this machine.`}
+              description={
+                onRelay
+                  ? `Each app gets a default address under it, such as docs-a1b2.${wcfg.base_domain}. Wildcard DNS and HTTPS certificates are handled automatically by your Relay.`
+                  : `Each app gets an address under it, such as docs-a1b2.${wcfg.base_domain}. Point a wildcard DNS record (*.${wcfg.base_domain}) and a wildcard TLS certificate at this server. Use localhost to try it out on this machine.`
+              }
             >
               <CommitInput
                 id="web-domain"
@@ -1930,11 +2004,13 @@ function WebHosting() {
                   if (next === wcfg.base_domain) return
                   void confirm({
                     title: "Change the domain for apps?",
-                    description: `Every web app gets a new address under ${next}, and links people already have stop working. Set up the wildcard DNS record and TLS certificate for *.${next} first.`,
+                    description: onRelay
+                      ? `Every web app gets a new default address under ${next}, and links people already have stop working. Make sure ${next} matches your Relay enrollment.`
+                      : `Every web app gets a new address under ${next}, and links people already have stop working. Set up the wildcard DNS record and TLS certificate for *.${next} first.`,
                     confirmText: "Change domain",
                   }).then((ok) => {
                     if (ok) {
-                      updateConfig((x) => void (x.web.base_domain = next))
+                      setWebHosting(next)
                       toast.success("Saved")
                     }
                   })
@@ -2087,7 +2163,11 @@ function SshServer() {
             <TextRow
               id="ssh-public"
               label="Address shown to users"
-              description="Leave empty to use the Console's host name with the port above. Set it when users reach SSH through another host or port."
+              description={
+                relaySshActive(db)
+                  ? "Optional. Leave empty to show Relay (port 443) commands only, or set a direct host and port to offer both Relay and direct SSH."
+                  : "Leave empty to use the Console's host name with the port above. Set it when users reach SSH through another host or port."
+              }
               value={s.public_host ?? ""}
               allowEmpty
               placeholder="ssh.example.net:22"
@@ -2133,7 +2213,26 @@ function SshServer() {
           </>
         )}
       </Rows>
-      {s.listen && isLoopback(s.listen) && !s.public_host && !s.proxy_protocol && (
+      {s.listen && relaySshActive(db) && (
+        <div className="mt-3">
+          <Callout
+            tone="sky"
+            icon={<RadioIcon />}
+            title="SSH over port 443 is active via Relay"
+            action={
+              <Button asChild size="sm" variant="outline">
+                <Link to="/settings/admin/relay">Relay settings</Link>
+              </Button>
+            }
+          >
+            {isLoopback(s.listen)
+              ? `Members can connect through your Relay even when SSH listens only on localhost (${s.listen}).`
+              : `Members can connect through your Relay on port 443 (forwarding to ${s.listen}).`}{" "}
+            Set “Address shown to users” above if you also expose direct SSH.
+          </Callout>
+        </div>
+      )}
+      {s.listen && isLoopback(s.listen) && !s.public_host && !s.proxy_protocol && !relaySshActive(db) && (
         <div className="mt-3">
           <Callout tone="amber">
             The SSH server only listens on this machine, so the commands shown to users won't work from their computers. Set “Address shown to users”, put a TCP
@@ -2204,6 +2303,8 @@ export function AdminSection({ section }: { section: string }) {
           />
         </>
       )
+    case "relay":
+      return <AdminRelay />
     default:
       return null
   }

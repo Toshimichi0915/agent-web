@@ -1,10 +1,12 @@
 import {
+  ArrowLeftRightIcon,
   BanIcon,
   CalendarClockIcon,
   CheckIcon,
   CircleCheckIcon,
   CircleXIcon,
   ClipboardCheckIcon,
+  ExternalLinkIcon,
   FolderOpenIcon,
   GlobeIcon,
   InfoIcon,
@@ -22,6 +24,7 @@ import { BlockedNotice, confirmAbort, envClashes, ModeBadge, ResourceChecklist, 
 import { Callout, ConfBadge, IntegrityBadge, KindBadge, PiBadge, Pill, RowButton, toastResult } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { confirmPublic, SiteFields } from "@/components/web"
@@ -29,11 +32,12 @@ import { useBusy } from "@/hooks/use-busy"
 import { CHECK_KIND_LABEL, checkSummary, triggerText, whenFound } from "@/lib/checks"
 import { ACCESS_NOUN, CREDENTIAL_NOUN, namesYouSee, plural, relTime } from "@/lib/format"
 import { canDecide, userName } from "@/lib/perms"
+import { relayEnabled, relayPlanLabel, relayRestartRequired, siteQuotaInfo } from "@/lib/relay"
 import { describeRule, nextRuns, NO_RUNS, ruleReadable, runTime, startText, type RuleSpec } from "@/lib/rrule"
 import { actionText, approvalTitle, SOURCE_LABEL, startBlocked, triedText, wasRead } from "@/lib/sessions"
 import { decideApproval, type Decision } from "@/lib/sim"
 import { setDraft, useDb, useDraft, useMe } from "@/lib/store"
-import type { Access, Approval, ApprovalKind, GateBFinding, ScheduleSpec, Session, WebSiteSpec } from "@/lib/types"
+import type { Access, Approval, ApprovalKind, GateBFinding, ID, ScheduleSpec, Session, WebSiteSpec } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { hasProblems, hostingOn, specOf, specProblems } from "@/lib/web"
 
@@ -168,6 +172,7 @@ export function ApprovalCard({
   const [mcpServerIds, setMcpServerIds] = React.useState(a.payload.mcpServerIds ?? [])
   const [prompt, setPrompt] = React.useState(a.payload.schedule?.prompt ?? "")
   const [site, setSite] = React.useState<WebSiteSpec | null>(() => (a.payload.site ? specOf(a.payload.site) : null))
+  const [swapSiteId, setSwapSiteId] = React.useState<ID>("")
   const [rejecting, setRejecting] = React.useState(false)
   const [reason, setReason] = React.useState("")
   const [busy, run] = useBusy()
@@ -245,7 +250,12 @@ export function ApprovalCard({
   const access = accessNames(a.payload.credentialIds ?? [], a.payload.mcpServerIds ?? [])
   const checkLine = (spec: ScheduleSpec) =>
     spec.checkKind === "none" ? CHECK_KIND_LABEL.none : `${CHECK_KIND_LABEL[spec.checkKind]}: ${checkSummary(db, spec)}`
-  const siteProblem = a.kind === "web_site_register" && (!site || !hostingOn(db) || hasProblems(specProblems(db, w, site)))
+  const siteQuota = a.kind === "web_site_register" ? siteQuotaInfo(db, me) : null
+  const swappableSites = siteQuota ? siteQuota.accessibleActiveSites.filter((x) => x.canSwap) : []
+  const chosenSwapId = swappableSites.some((x) => x.siteId === swapSiteId) ? swapSiteId : (swappableSites[0]?.siteId ?? "")
+  const relayRestart = a.kind === "web_site_register" && relayRestartRequired(db)
+  const relayPublicBlocked = a.kind === "web_site_register" && relayEnabled(db) && !!db.relay && !db.relay.allowPublicSites && site?.visibility === "public"
+  const siteProblem = a.kind === "web_site_register" && (!site || !hostingOn(db) || relayRestart || hasProblems(specProblems(db, w, site)))
   const note = perm.why ? (canReject ? perm.why : `You can view this request but not decide it. ${perm.why}`) : null
   const blocked = plan ? startBlocked(db, w) : null
 
@@ -255,16 +265,32 @@ export function ApprovalCard({
       setRejecting(false)
       root.current?.focus()
     })
-  const approve = async () => {
+  const approve = async (siteMode?: "normal" | "draft" | "swap") => {
     if (site?.visibility === "public" && !(await confirmPublic())) return
     await decide(
       override ? "allow_once" : "approve",
       {
         ...(plan ? { planMd, credentialIds, mcpServerIds } : {}),
         ...(schedule ? { schedule: { ...schedule, prompt: script ? "" : prompt } } : {}),
-        ...(site ? { site } : {}),
+        ...(site
+          ? {
+              site,
+              approveSiteMode: siteMode,
+              swapSiteId: siteMode === "swap" ? chosenSwapId || undefined : undefined,
+            }
+          : {}),
       },
-      override ? "Allowed once" : plan ? "Plan approved. The agent is starting." : site ? "Approved. The app is starting." : "Approved",
+      override
+        ? "Allowed once"
+        : plan
+          ? "Plan approved. The agent is starting."
+          : site
+            ? siteMode === "draft"
+              ? "Approved and saved as turned off."
+              : siteMode === "swap"
+                ? "Approved and swapped. The app is starting."
+                : "Approved. The app is starting."
+            : "Approved",
     )
   }
 
@@ -537,10 +563,65 @@ export function ApprovalCard({
             </p>
             <AgentReason text={a.payload.reason} />
             {!hostingOn(db) && <Callout tone="amber">Web hosting is turned off on this hortus server, so this request can't be approved.</Callout>}
+            {relayRestart && (
+              <Callout tone="amber" title="Server restart required">
+                Relay settings changed on this server. Restart hortus before approving new web apps.
+              </Callout>
+            )}
+            {!relayRestart && siteQuota?.atLimit && (
+              <Callout
+                tone="amber"
+                title={`Published app limit reached (${siteQuota.activeCount} of ${siteQuota.effectiveCap}${siteQuota.plan !== "oss" ? ` · ${relayPlanLabel(siteQuota.plan)}` : ""})`}
+                action={
+                  siteQuota.upgradeUrl ? (
+                    <Button asChild size="sm" variant="outline">
+                      <a href={siteQuota.upgradeUrl} target="_blank" rel="noopener noreferrer">
+                        Upgrade plan <ExternalLinkIcon />
+                      </a>
+                    </Button>
+                  ) : undefined
+                }
+              >
+                <p>You can swap out an active app to publish this one immediately, or save it as turned off (draft) and publish it later.</p>
+                {swappableSites.length > 0 && canApprove && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    <Label htmlFor={`${id}-swap`} className="text-xs font-medium">
+                      App to turn off on swap:
+                    </Label>
+                    <Select value={chosenSwapId} onValueChange={setSwapSiteId}>
+                      <SelectTrigger id={`${id}-swap`} className="h-8 w-full bg-background text-xs sm:w-72">
+                        <SelectValue placeholder="Choose an active app" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {swappableSites.map((item) => (
+                          <SelectItem key={item.siteId} value={item.siteId}>
+                            {item.name} ({item.workspaceName}
+                            {item.customDomain ? ` · pauses ${item.customDomain}` : ""})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+                {swappableSites.length === 0 && (
+                  <p className="mt-1.5 text-xs">
+                    {siteQuota.inaccessibleActiveCount > 0
+                      ? `${siteQuota.inaccessibleActiveCount} active ${siteQuota.inaccessibleActiveCount === 1 ? "app is" : "apps are"} running in other workspaces you don't manage. Save this app as turned off, or ask a System Admin to free a slot.`
+                      : "You don't manage any currently active apps to swap out. Save this app as turned off, or ask a System Admin to free a slot."}
+                  </p>
+                )}
+                {swappableSites.length > 0 && siteQuota.inaccessibleActiveCount > 0 && (
+                  <p className="mt-1.5 text-xs">
+                    {siteQuota.inaccessibleActiveCount} more active {siteQuota.inaccessibleActiveCount === 1 ? "app is" : "apps are"} in workspaces you don't
+                    have access to.
+                  </p>
+                )}
+              </Callout>
+            )}
             <p className="text-xs text-muted-foreground">
               Check what the app will run and who can open it.
-              {canApprove ? " You can change the settings before approving, and remove credentials the agent asked for." : ""} Approving starts the app right
-              away.
+              {canApprove ? " You can change the settings before approving, and remove credentials the agent asked for." : ""}
+              {!siteQuota?.atLimit && " Approving starts the app right away."}
             </p>
             <SiteFields w={w} value={site} onChange={setSite} idPrefix={`${id}-site`} disabled={!canApprove} offered={a.payload.site?.credentialIds ?? []} />
           </div>
@@ -615,25 +696,42 @@ export function ApprovalCard({
           </form>
         ) : (
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant={override ? "outline" : "default"}
-              onClick={() => void approve()}
-              disabled={busy || !canApprove || planProblem || promptProblem || siteProblem || changed === null || !!blocked}
-              aria-describedby={blocked ? `${id}-blocked` : changed === null ? `${id}-gone` : undefined}
-            >
-              <CheckIcon />{" "}
-              {override
-                ? "Allow this once"
-                : plan
-                  ? "Approve and start"
-                  : schedule
-                    ? schedule.scheduleId
-                      ? "Approve change"
-                      : "Approve schedule"
-                    : site
-                      ? "Approve and start app"
-                      : "Approve"}
-            </Button>
+            {a.kind === "web_site_register" && siteQuota?.atLimit ? (
+              <>
+                {swappableSites.length > 0 && (
+                  <Button onClick={() => void approve("swap")} disabled={busy || !canApprove || siteProblem || relayPublicBlocked || !chosenSwapId}>
+                    <ArrowLeftRightIcon /> Approve &amp; swap
+                  </Button>
+                )}
+                <Button
+                  variant={swappableSites.length > 0 ? "outline" : "default"}
+                  onClick={() => void approve("draft")}
+                  disabled={busy || !canApprove || siteProblem}
+                >
+                  <CheckIcon /> Approve as turned off
+                </Button>
+              </>
+            ) : (
+              <Button
+                variant={override ? "outline" : "default"}
+                onClick={() => void approve()}
+                disabled={busy || !canApprove || planProblem || promptProblem || siteProblem || relayPublicBlocked || changed === null || !!blocked}
+                aria-describedby={blocked ? `${id}-blocked` : changed === null ? `${id}-gone` : undefined}
+              >
+                <CheckIcon />{" "}
+                {override
+                  ? "Allow this once"
+                  : plan
+                    ? "Approve and start"
+                    : schedule
+                      ? schedule.scheduleId
+                        ? "Approve change"
+                        : "Approve schedule"
+                      : site
+                        ? "Approve and start app"
+                        : "Approve"}
+              </Button>
+            )}
             {override ? (
               <Button onClick={() => void decide("deny_continue", {}, "Kept blocked. The agent continues.")} disabled={busy || !canReject}>
                 <XIcon /> Keep it blocked and continue

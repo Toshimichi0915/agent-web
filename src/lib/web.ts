@@ -13,10 +13,14 @@ export function siteNameProblem(name: string): string | null {
   return SITE_NAME_RE.test(name) ? null : "Use only letters, digits, - and _ (no spaces), at most 64 characters."
 }
 
-export function subdomainProblem(subdomain: string): string | null {
+export function subdomainProblem(subdomain: string, baseDomain?: string | null): string | null {
   if (!subdomain) return null
   if (subdomain.length > 63) return "Use at most 63 characters."
-  return SUBDOMAIN_RE.test(subdomain) ? null : "Use lowercase letters, digits and -, and don't start or end with -."
+  if (!SUBDOMAIN_RE.test(subdomain)) return "Use lowercase letters, digits and -, and don't start or end with -."
+  if (baseDomain && subdomain.length + 1 + baseDomain.length > 253) {
+    return `The full address (${subdomain}.${baseDomain}) must be 253 characters or shorter.`
+  }
+  return null
 }
 
 export function cwdProblem(cwd: string): string | null {
@@ -107,15 +111,25 @@ export function webOwnerProblem(db: Db, w: Workspace): "user_disabled" | "no_act
   return active.length ? null : "no_active_admin"
 }
 
-export const emptySpec = (port = 3000): WebSiteSpec => ({ name: "", subdomain: "", command: "", port, cwd: ".", visibility: "private", credentialIds: [] })
+export const emptySpec = (port = 3000): WebSiteSpec => ({
+  name: "",
+  subdomain: "",
+  command: "",
+  port,
+  cwd: ".",
+  visibility: "private",
+  cacheMode: "static_assets",
+  credentialIds: [],
+})
 
-export const specOf = ({ name, subdomain, command, port, cwd, visibility, credentialIds }: WebSiteSpec): WebSiteSpec => ({
+export const specOf = ({ name, subdomain, command, port, cwd, visibility, cacheMode, credentialIds }: WebSiteSpec): WebSiteSpec => ({
   name,
   subdomain,
   command,
   port,
   cwd,
   visibility,
+  cacheMode: cacheMode ?? "static_assets",
   credentialIds: [...credentialIds],
 })
 
@@ -142,8 +156,12 @@ export function specProblems(db: Db, w: Workspace, spec: WebSiteSpec, siteId?: I
     cwd: cwdProblem(spec.cwd) ?? undefined,
     port: portProblem(spec.port) ?? (portOwner ? `${portOwner.name} already uses this port.` : undefined),
     subdomain:
-      subdomainProblem(subdomain) ??
-      (subdomain && db.webSites.some((s) => s.id !== siteId && s.subdomain === subdomain) ? "Another app already uses this address." : undefined),
+      subdomainProblem(subdomain, db.config.web.base_domain) ??
+      (subdomain && db.webSites.some((s) => s.id !== siteId && s.subdomain === subdomain)
+        ? "Another app already uses this address."
+        : subdomain && db.config.relay.enabled && db.relay?.blockedSni.some((b) => b.subdomain.toLowerCase() === subdomain)
+          ? "This address is blocked by the Relay."
+          : undefined),
     credentials: spec.credentialIds.some((id) => !usable.some((c) => c.id === id))
       ? "A credential is no longer available in this workspace. Untick it."
       : envClashes(usable.filter((c) => spec.credentialIds.includes(c.id))).length

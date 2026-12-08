@@ -22,6 +22,12 @@ export const EVENT_LABELS: Record<EventType | "test", string> = {
   schedule_check_failed: "Schedule check needs attention",
   schedule_check_error: "Schedule check keeps failing to run",
   schedule_skill_changed: "Scheduled skill changed",
+  relay_quota_exceeded: "Relay limit reached",
+  relay_site_blocked: "Web app or domain blocked by Relay",
+  relay_cert_error: "HTTPS certificate problem",
+  relay_plan_warning: "Relay billing grace period",
+  relay_disconnected: "Relay disconnected",
+  relay_auth_failed: "Relay authentication failed",
   test: "Test notification",
 }
 
@@ -138,6 +144,10 @@ const WEB_ERROR_TEXT: Record<string, string> = {
   hosting_off: "Web hosting is turned off on this hortus server. A System Admin can turn it on by setting web.base_domain in hortusd.json.",
   pool_full: "All web sandboxes on this server are in use, so these apps can't start. Try again later, or ask a System Admin to raise vm.max_web.",
   boot_failed: "The web sandbox could not start. Try again; if it keeps failing, ask a System Admin to check the hortusd log.",
+  relay_quota_exceeded: "Paused because the Relay published app limit was reached. Turn off or swap another app to free a slot.",
+  relay_site_blocked: "Blocked by the Relay operator due to policy or abuse restrictions. Contact your Relay administrator.",
+  relay_public_unverified:
+    "Public apps require account verification on your Relay before they can be published. Switch this app to Private or verify your Relay account.",
 }
 
 export const webErrorText = (error: string) => WEB_ERROR_TEXT[error] ?? `It stopped because ${errorText(error)}.`

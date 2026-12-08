@@ -8,6 +8,7 @@ import { EmptyState, PageHeader } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { NativeSelect, NativeSelectOptGroup, NativeSelectOption } from "@/components/ui/native-select"
 import { isMember, isSysAdmin, myWorkspaces } from "@/lib/perms"
+import { activeLocalRelayCerts, relayConnected, relayEnabled } from "@/lib/relay"
 import { useDb, useMe } from "@/lib/store"
 import { lastWorkspaceId } from "@/lib/ui"
 import { AccountSection } from "./account"
@@ -36,6 +37,15 @@ export function SettingsPage({ group }: { group: "account" | "workspace" | "admi
   ]
   const activeGroup = group === "account" ? (MINE.some((i) => i.id === section) ? "mine" : "account") : group
   const current = groups.find((g) => g.key === activeGroup)?.items.find((i) => i.id === section)
+  const relayNeedsAttention =
+    relayEnabled(db) &&
+    !!db.relay &&
+    (!relayConnected(db) ||
+      (!!db.relay.graceUntil && !!db.relay.upgradeUrl) ||
+      !db.relay.allowPublicSites ||
+      db.relay.blockedSni.length > 0 ||
+      db.relay.blockedDomains.length > 0 ||
+      activeLocalRelayCerts(db).some((c) => !!c.lastError))
   const mainRef = React.useRef<HTMLDivElement>(null)
 
   React.useEffect(() => {
@@ -112,6 +122,9 @@ export function SettingsPage({ group }: { group: "account" | "workspace" | "admi
                         {g.key === "workspace" && i.id === "resources" && navWs?.configInvalid && (
                           <TriangleAlertIcon className="ml-auto size-3.5 text-amber-600" aria-label="Needs setup" />
                         )}
+                        {g.key === "admin" && i.id === "relay" && relayNeedsAttention && (
+                          <TriangleAlertIcon className="ml-auto size-3.5 text-amber-600" aria-label="Needs attention" />
+                        )}
                       </Link>
                     </li>
                   )
@@ -138,6 +151,7 @@ export function SettingsPage({ group }: { group: "account" | "workspace" | "admi
                     {g.items.map((i) => (
                       <NativeSelectOption key={i.id} value={`${g.key}:${i.id}`}>
                         {i.label}
+                        {g.key === "admin" && i.id === "relay" && relayNeedsAttention ? " ⚠" : ""}
                       </NativeSelectOption>
                     ))}
                   </NativeSelectOptGroup>
