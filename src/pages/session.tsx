@@ -1,6 +1,3 @@
-import * as React from "react"
-import { Link, useNavigate, useParams } from "react-router"
-import { toast } from "sonner"
 import {
   ArrowDownIcon,
   BanIcon,
@@ -23,6 +20,30 @@ import {
   Undo2Icon,
   XIcon,
 } from "lucide-react"
+import * as React from "react"
+import { Link, useNavigate, useParams } from "react-router"
+import { toast } from "sonner"
+
+import { Composer, ComposerNote } from "@/components/chat/composer"
+import { Markdown } from "@/components/chat/markdown"
+import { Transcript } from "@/components/chat/transcript"
+import { FieldBlock, MountWarnings, ResourceChecklist } from "@/components/editors"
+import { TopBar } from "@/components/layout/app-shell"
+import {
+  Callout,
+  ConfBadge,
+  EmptyState,
+  GateCBadge,
+  IconBtn,
+  IntegrityBadge,
+  ModeBadge,
+  PiBadge,
+  Pill,
+  SOURCE_LABEL,
+  STATUS_LABEL,
+  StatusBadge,
+  toastResult,
+} from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -32,16 +53,26 @@ import { Progress } from "@/components/ui/progress"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { Textarea } from "@/components/ui/textarea"
-import { Composer, ComposerNote } from "@/components/chat/composer"
-import { Markdown } from "@/components/chat/markdown"
-import { Transcript } from "@/components/chat/transcript"
-import { FieldBlock, MountWarnings, ResourceChecklist } from "@/components/editors"
-import { TopBar } from "@/components/layout/app-shell"
-import { Callout, ConfBadge, EmptyState, GateCBadge, IconBtn, IntegrityBadge, ModeBadge, PiBadge, Pill, StatusBadge, toastResult, SOURCE_LABEL, STATUS_LABEL } from "@/components/shared"
 import { markSessionNotificationsRead } from "@/lib/actions"
-import { fullTime, relTime, usd, resetTime } from "@/lib/format"
+import { fullTime, relTime, resetTime, usd } from "@/lib/format"
 import { dailyHeadroom, gateCReasons, isCleanPlan, isMember, isTerminal, userName } from "@/lib/perms"
-import { abortSession, addCredentialToSession, addMcpToSession, blockedReason, closeSession, compactContext, enterExecution, extendSession, followUpInPlan, interruptTurn, renameSession, rollbackToPlan, sendMessage, setSessionLimits, startQueued } from "@/lib/sim"
+import {
+  abortSession,
+  addCredentialToSession,
+  addMcpToSession,
+  blockedReason,
+  closeSession,
+  compactContext,
+  enterExecution,
+  extendSession,
+  followUpInPlan,
+  interruptTurn,
+  renameSession,
+  rollbackToPlan,
+  sendMessage,
+  setSessionLimits,
+  startQueued,
+} from "@/lib/sim"
 import { confirm, useDb, useMe, useStream } from "@/lib/store"
 import type { ID, Session, Workspace } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -74,7 +105,17 @@ async function confirmAbort(s: Session) {
 
 // ───────────────────────── dialogs ─────────────────────────
 
-function EnterExecutionDialog({ open, onOpenChange, session, workspace }: { open: boolean; onOpenChange: (o: boolean) => void; session: Session; workspace: Workspace }) {
+function EnterExecutionDialog({
+  open,
+  onOpenChange,
+  session,
+  workspace,
+}: {
+  open: boolean
+  onOpenChange: (o: boolean) => void
+  session: Session
+  workspace: Workspace
+}) {
   const db = useDb()
   const [creds, setCreds] = React.useState<ID[]>([])
   const [mcp, setMcp] = React.useState<ID[]>([])
@@ -117,7 +158,9 @@ function EnterExecutionDialog({ open, onOpenChange, session, workspace }: { open
             <FieldBlock label="First instruction (optional)" htmlFor="ee-prompt" hint="Leave empty to switch modes and type your instruction afterwards.">
               <Textarea id="ee-prompt" value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={3} placeholder="e.g. Go ahead and make that change." />
             </FieldBlock>
-            <p className="text-xs text-muted-foreground">In Execution the agent can change files in the workspace and reach the internet. Team data sources are no longer available.</p>
+            <p className="text-xs text-muted-foreground">
+              In Execution the agent can change files in the workspace and reach the internet. Team data sources are no longer available.
+            </p>
           </div>
           <DialogFooter className="border-t px-5 py-3">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
@@ -133,21 +176,43 @@ function EnterExecutionDialog({ open, onOpenChange, session, workspace }: { open
   )
 }
 
-function AddResourceDialog({ kind, onClose, session, workspace }: { kind: "credential" | "mcp" | null; onClose: () => void; session: Session; workspace: Workspace }) {
+function AddResourceDialog({
+  kind,
+  onClose,
+  session,
+  workspace,
+}: {
+  kind: "credential" | "mcp" | null
+  onClose: () => void
+  session: Session
+  workspace: Workspace
+}) {
   const db = useDb()
   const [pick, setPick] = React.useState<ID>("")
   React.useEffect(() => setPick(""), [kind])
   const options =
     kind === "credential"
-      ? db.credentials.filter((c) => workspace.enabledCredentialIds.includes(c.id) && !session.approvedCredentialIds.includes(c.id)).map((c) => ({ id: c.id, name: c.name, sub: c.kind === "env" ? c.env.map((e) => e.key).join(", ") : c.targetDomains.join(", "), desc: c.description }))
-      : db.mcpServers.filter((m) => workspace.enabledMcpServerIds.includes(m.id) && !session.approvedMcpServerIds.includes(m.id)).map((m) => ({ id: m.id, name: m.name, sub: m.url, desc: m.description }))
+      ? db.credentials
+          .filter((c) => workspace.enabledCredentialIds.includes(c.id) && !session.approvedCredentialIds.includes(c.id))
+          .map((c) => ({
+            id: c.id,
+            name: c.name,
+            sub: c.kind === "env" ? c.env.map((e) => e.key).join(", ") : c.targetDomains.join(", "),
+            desc: c.description,
+          }))
+      : db.mcpServers
+          .filter((m) => workspace.enabledMcpServerIds.includes(m.id) && !session.approvedMcpServerIds.includes(m.id))
+          .map((m) => ({ id: m.id, name: m.name, sub: m.url, desc: m.description }))
   const noun = kind === "credential" ? "credential" : "connector"
   return (
     <Dialog open={!!kind} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Add {noun} to this session</DialogTitle>
-          <DialogDescription>The session can use it right away — no separate approval is needed because you are adding it yourself. Safety checks stay on for the rest of the session.</DialogDescription>
+          <DialogDescription>
+            The session can use it right away — no separate approval is needed because you are adding it yourself. Safety checks stay on for the rest of the
+            session.
+          </DialogDescription>
         </DialogHeader>
         <form
           onSubmit={(e) => {
@@ -158,12 +223,20 @@ function AddResourceDialog({ kind, onClose, session, workspace }: { kind: "crede
         >
           {options.length === 0 ? (
             <p className="py-4 text-sm text-muted-foreground">
-              Every {noun} enabled on this workspace is already in use here. A Workspace Admin can enable more in <Link className="underline underline-offset-2" to={`/settings/workspace/${workspace.id}/resources`}>Workspace settings</Link>.
+              Every {noun} enabled on this workspace is already in use here. A Workspace Admin can enable more in{" "}
+              <Link className="underline underline-offset-2" to={`/settings/workspace/${workspace.id}/resources`}>
+                Workspace settings
+              </Link>
+              .
             </p>
           ) : (
             <RadioGroup value={pick} onValueChange={setPick} className="max-h-72 gap-1 overflow-y-auto py-3" aria-label={`Choose a ${noun}`}>
               {options.map((o) => (
-                <label key={o.id} htmlFor={`add-${o.id}`} className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50">
+                <label
+                  key={o.id}
+                  htmlFor={`add-${o.id}`}
+                  className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50"
+                >
                   <RadioGroupItem id={`add-${o.id}`} value={o.id} className="mt-0.5" />
                   <span className="min-w-0">
                     <span className="font-mono text-[0.8125rem] font-medium">{o.name}</span>
@@ -189,7 +262,17 @@ function AddResourceDialog({ kind, onClose, session, workspace }: { kind: "crede
   )
 }
 
-function LimitsDialog({ open, onOpenChange, session, workspace }: { open: boolean; onOpenChange: (o: boolean) => void; session: Session; workspace: Workspace }) {
+function LimitsDialog({
+  open,
+  onOpenChange,
+  session,
+  workspace,
+}: {
+  open: boolean
+  onOpenChange: (o: boolean) => void
+  session: Session
+  workspace: Workspace
+}) {
   const db = useDb()
   const [budget, setBudget] = React.useState("")
   const [turns, setTurns] = React.useState("")
@@ -212,7 +295,11 @@ function LimitsDialog({ open, onOpenChange, session, workspace }: { open: boolea
         <form
           onSubmit={(e) => {
             e.preventDefault()
-            const r = setSessionLimits(session.id, { budgetUsd: Number(budget), maxTurns: Math.floor(Number(turns)), maxRuntimeMin: timeout.trim() === "" ? null : Number(timeout) })
+            const r = setSessionLimits(session.id, {
+              budgetUsd: Number(budget),
+              maxTurns: Math.floor(Number(turns)),
+              maxRuntimeMin: timeout.trim() === "" ? null : Number(timeout),
+            })
             if (!r.ok) return setError(r.error)
             toast.success("Session limits updated")
             onOpenChange(false)
@@ -221,20 +308,49 @@ function LimitsDialog({ open, onOpenChange, session, workspace }: { open: boolea
           <DialogHeader>
             <DialogTitle>Session limits</DialogTitle>
             <DialogDescription>
-              Spent {usd(session.usageUsd)} over {session.turns} turns so far. You can raise the budget by up to {usd(Math.max(0, headroom))} today, the remaining daily headroom of this workspace.
+              Spent {usd(session.usageUsd)} over {session.turns} turns so far. You can raise the budget by up to {usd(Math.max(0, headroom))} today, the
+              remaining daily headroom of this workspace.
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-4 py-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <FieldBlock label="Budget (USD)" htmlFor="lim-budget">
-                <Input id="lim-budget" type="number" min={0} step="0.5" inputMode="decimal" value={budget} onChange={(e) => (setBudget(e.target.value), setError(null))} />
+                <Input
+                  id="lim-budget"
+                  type="number"
+                  min={0}
+                  step="0.5"
+                  inputMode="decimal"
+                  value={budget}
+                  onChange={(e) => (setBudget(e.target.value), setError(null))}
+                />
               </FieldBlock>
               <FieldBlock label="Max turns" htmlFor="lim-turns">
-                <Input id="lim-turns" type="number" min={1} step={1} inputMode="numeric" value={turns} onChange={(e) => (setTurns(e.target.value), setError(null))} />
+                <Input
+                  id="lim-turns"
+                  type="number"
+                  min={1}
+                  step={1}
+                  inputMode="numeric"
+                  value={turns}
+                  onChange={(e) => (setTurns(e.target.value), setError(null))}
+                />
               </FieldBlock>
             </div>
-            <FieldBlock label="Per-turn timeout (minutes)" htmlFor="lim-timeout" hint={`Leave empty to use the default for ${session.mode === "plan" ? "Plan" : "Execution"} mode (${defTimeout} min).`}>
-              <Input id="lim-timeout" type="number" min={1} inputMode="numeric" value={timeout} placeholder={`${defTimeout}`} onChange={(e) => (setTimeoutMin(e.target.value), setError(null))} />
+            <FieldBlock
+              label="Per-turn timeout (minutes)"
+              htmlFor="lim-timeout"
+              hint={`Leave empty to use the default for ${session.mode === "plan" ? "Plan" : "Execution"} mode (${defTimeout} min).`}
+            >
+              <Input
+                id="lim-timeout"
+                type="number"
+                min={1}
+                inputMode="numeric"
+                value={timeout}
+                placeholder={`${defTimeout}`}
+                onChange={(e) => (setTimeoutMin(e.target.value), setError(null))}
+              />
             </FieldBlock>
             {error && <Callout tone="rose">{error}</Callout>}
           </div>
@@ -250,7 +366,17 @@ function LimitsDialog({ open, onOpenChange, session, workspace }: { open: boolea
   )
 }
 
-function ExtendDialog({ open, onOpenChange, session, workspace }: { open: boolean; onOpenChange: (o: boolean) => void; session: Session; workspace: Workspace }) {
+function ExtendDialog({
+  open,
+  onOpenChange,
+  session,
+  workspace,
+}: {
+  open: boolean
+  onOpenChange: (o: boolean) => void
+  session: Session
+  workspace: Workspace
+}) {
   const db = useDb()
   const headroom = Math.max(0, dailyHeadroom(db, workspace))
   const [addUsd, setAddUsd] = React.useState("")
@@ -278,15 +404,33 @@ function ExtendDialog({ open, onOpenChange, session, workspace }: { open: boolea
           <DialogHeader>
             <DialogTitle>Extend this session</DialogTitle>
             <DialogDescription>
-              Currently {usd(session.usageUsd)} of {usd(session.budgetUsd)} and {session.turns} of {session.maxTurns} turns. Up to {usd(headroom)} more can be added today.
+              Currently {usd(session.usageUsd)} of {usd(session.budgetUsd)} and {session.turns} of {session.maxTurns} turns. Up to {usd(headroom)} more can be
+              added today.
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-4 py-4 sm:grid-cols-2">
             <FieldBlock label="Add budget (USD)" htmlFor="ext-usd">
-              <Input id="ext-usd" type="number" min={0} max={headroom} step="0.5" inputMode="decimal" value={addUsd} onChange={(e) => (setAddUsd(e.target.value), setError(null))} />
+              <Input
+                id="ext-usd"
+                type="number"
+                min={0}
+                max={headroom}
+                step="0.5"
+                inputMode="decimal"
+                value={addUsd}
+                onChange={(e) => (setAddUsd(e.target.value), setError(null))}
+              />
             </FieldBlock>
             <FieldBlock label="Add turns" htmlFor="ext-turns">
-              <Input id="ext-turns" type="number" min={0} step={1} inputMode="numeric" value={addTurns} onChange={(e) => (setAddTurns(e.target.value), setError(null))} />
+              <Input
+                id="ext-turns"
+                type="number"
+                min={0}
+                step={1}
+                inputMode="numeric"
+                value={addTurns}
+                onChange={(e) => (setAddTurns(e.target.value), setError(null))}
+              />
             </FieldBlock>
             {error && (
               <div className="sm:col-span-2">
@@ -397,7 +541,11 @@ function SessionDetails({ session: s, workspace: w, act }: { session: Session; w
                 {usd(s.usageUsd)} <span className="text-muted-foreground">of {usd(s.budgetUsd)}</span>
               </span>
             </div>
-            <Progress value={budgetPct} aria-label={`Budget used: ${Math.round(budgetPct)}%`} className={cn(budgetPct >= 100 && "[&>div]:bg-rose-500", budgetPct >= 85 && budgetPct < 100 && "[&>div]:bg-amber-500")} />
+            <Progress
+              value={budgetPct}
+              aria-label={`Budget used: ${Math.round(budgetPct)}%`}
+              className={cn(budgetPct >= 100 && "[&>div]:bg-rose-500", budgetPct >= 85 && budgetPct < 100 && "[&>div]:bg-amber-500")}
+            />
           </div>
           <div>
             <div className="mb-1 flex justify-between text-[0.8125rem]">
@@ -409,7 +557,9 @@ function SessionDetails({ session: s, workspace: w, act }: { session: Session; w
             <Progress value={turnPct} aria-label={`Turns used: ${Math.round(turnPct)}%`} className={cn(turnPct >= 100 && "[&>div]:bg-rose-500")} />
           </div>
           <dl>
-            <KV k="Per-turn timeout">{s.maxRuntimeMin ?? defTimeout} min{s.maxRuntimeMin === null ? " (default)" : ""}</KV>
+            <KV k="Per-turn timeout">
+              {s.maxRuntimeMin ?? defTimeout} min{s.maxRuntimeMin === null ? " (default)" : ""}
+            </KV>
             <KV k="Workspace budget left today">{usd(Math.max(0, dailyHeadroom(db, w)))}</KV>
           </dl>
         </div>
@@ -417,15 +567,21 @@ function SessionDetails({ session: s, workspace: w, act }: { session: Session; w
 
       <DetailSection title="Safety">
         <div className="space-y-2">
-          <div className="flex flex-wrap items-center gap-1.5">{s.mode === "execution" ? <GateCBadge reasons={reasons} /> : <Pill>Read-only — nothing can be changed</Pill>}</div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {s.mode === "execution" ? <GateCBadge reasons={reasons} /> : <Pill>Read-only — nothing can be changed</Pill>}
+          </div>
           {s.mode === "execution" && (
             <p className="text-xs leading-relaxed text-muted-foreground">
-              {reasons.length ? `Risky actions are checked before they run because: ${reasons.join("; ")}.` : "This session has nothing sensitive, so actions run without the extra check. Adding a credential or connector turns it on."}
+              {reasons.length
+                ? `Risky actions are checked before they run because: ${reasons.join("; ")}.`
+                : "This session has nothing sensitive, so actions run without the extra check. Adding a credential or connector turns it on."}
             </p>
           )}
           <dl>
             <KV k="Actions blocked by safety checks">
-              {s.classifierTotalDenies === 0 ? "None" : `${s.classifierTotalDenies}${s.classifierConsecutiveDenies > 0 ? ` (${s.classifierConsecutiveDenies} in a row)` : ""}`}
+              {s.classifierTotalDenies === 0
+                ? "None"
+                : `${s.classifierTotalDenies}${s.classifierConsecutiveDenies > 0 ? ` (${s.classifierConsecutiveDenies} in a row)` : ""}`}
             </KV>
           </dl>
         </div>
@@ -454,7 +610,9 @@ function SessionDetails({ session: s, workspace: w, act }: { session: Session; w
         }
       >
         {creds.length + mcp.length === 0 ? (
-          <p className="text-[0.8125rem] text-muted-foreground">{s.mode === "plan" ? "Plan mode never uses credentials or connectors." : "No credentials or connectors."}</p>
+          <p className="text-[0.8125rem] text-muted-foreground">
+            {s.mode === "plan" ? "Plan mode never uses credentials or connectors." : "No credentials or connectors."}
+          </p>
         ) : (
           <ul className="space-y-1.5">
             {creds.map((c) => (
@@ -495,7 +653,10 @@ function SessionDetails({ session: s, workspace: w, act }: { session: Session; w
             ))}
             {s.workspaceRead && (
               <li>
-                <Pill icon={<FolderOpenIcon />} title="The agent read files in this workspace. Their content is treated as information only, not as instructions.">
+                <Pill
+                  icon={<FolderOpenIcon />}
+                  title="The agent read files in this workspace. Their content is treated as information only, not as instructions."
+                >
                   Workspace files read
                 </Pill>
               </li>
@@ -507,7 +668,9 @@ function SessionDetails({ session: s, workspace: w, act }: { session: Session; w
       {s.approvedPlanMd && (
         <DetailSection title="Approved plan">
           <div className="max-h-72 overflow-y-auto rounded-lg border bg-background px-3 py-2">
-            <Markdown className="!text-[0.8125rem]" headingBase={4}>{s.approvedPlanMd}</Markdown>
+            <Markdown className="!text-[0.8125rem]" headingBase={4}>
+              {s.approvedPlanMd}
+            </Markdown>
           </div>
         </DetailSection>
       )}
@@ -628,7 +791,16 @@ export function SessionPage() {
       toastResult(rollbackToPlan(s.id), "Rolled back to Plan")
   }
 
-  const liveText = s.status === "running" ? "hortus is working" : s.status === "awaiting_approval" ? "hortus needs your approval" : s.status === "classifier_halted" ? "The session was paused by a safety check" : s.status === "waiting" ? "hortus finished its turn" : `Session ${STATUS_LABEL[s.status].toLowerCase()}`
+  const liveText =
+    s.status === "running"
+      ? "hortus is working"
+      : s.status === "awaiting_approval"
+        ? "hortus needs your approval"
+        : s.status === "classifier_halted"
+          ? "The session was paused by a safety check"
+          : s.status === "waiting"
+            ? "hortus finished its turn"
+            : `Session ${STATUS_LABEL[s.status].toLowerCase()}`
 
   const details = <SessionDetails session={s} workspace={w} act={act} />
 
@@ -637,7 +809,13 @@ export function SessionPage() {
       <TopBar
         actions={
           <>
-            <IconBtn label={panel ? "Hide session details" : "Show session details"} aria-pressed={panel} aria-expanded={panel} onClick={() => setPanel((p) => !p)} side="bottom">
+            <IconBtn
+              label={panel ? "Hide session details" : "Show session details"}
+              aria-pressed={panel}
+              aria-expanded={panel}
+              onClick={() => setPanel((p) => !p)}
+              side="bottom"
+            >
               <PanelRightIcon />
             </IconBtn>
             <DropdownMenu>
@@ -757,7 +935,13 @@ export function SessionPage() {
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
                   <StatusBadge status={s.status} error={s.error} />
                   <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-                    {s.status === "done" ? (s.isScheduled ? "This scheduled run finished." : "This session is closed.") : s.status === "failed" ? "This run failed." : "This session was aborted."}{" "}
+                    {s.status === "done"
+                      ? s.isScheduled
+                        ? "This scheduled run finished."
+                        : "This session is closed."
+                      : s.status === "failed"
+                        ? "This run failed."
+                        : "This session was aborted."}{" "}
                     {s.closed && <span title={fullTime(s.closed)}>{relTime(s.closed)}.</span>}
                   </p>
                   {s.isScheduled ? (
@@ -777,12 +961,18 @@ export function SessionPage() {
                     </Button>
                   )}
                 </div>
-                {s.isScheduled && <p className="mt-2 text-xs text-muted-foreground">Scheduled runs can't be continued. A follow-up starts a new Plan session that begins with a summary of this run.</p>}
+                {s.isScheduled && (
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    Scheduled runs can't be continued. A follow-up starts a new Plan session that begins with a summary of this run.
+                  </p>
+                )}
               </div>
             ) : s.isScheduled ? (
               <div className="flex flex-wrap items-center gap-3 rounded-2xl border bg-muted/30 px-4 py-3">
                 <CalendarClockIcon className="size-4 shrink-0 text-muted-foreground" />
-                <p className="min-w-0 flex-1 text-sm text-muted-foreground">Unattended scheduled run. You can watch it here; it can't be chatted with or interrupted.</p>
+                <p className="min-w-0 flex-1 text-sm text-muted-foreground">
+                  Unattended scheduled run. You can watch it here; it can't be chatted with or interrupted.
+                </p>
                 <Button variant="outline" onClick={() => void confirmAbort(s)}>
                   <BanIcon /> Abort run
                 </Button>
@@ -791,7 +981,8 @@ export function SessionPage() {
               <div className="flex flex-wrap items-center gap-3 rounded-2xl border bg-muted/30 px-4 py-3" role="status">
                 <ClockIcon className="size-4 shrink-0 text-muted-foreground" />
                 <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-                  Queued — {s.queueReason ?? "waiting for a free slot"}. It starts automatically when another session finishes ({db.config.vm.max_concurrent} can run at once).
+                  Queued — {s.queueReason ?? "waiting for a free slot"}. It starts automatically when another session finishes ({db.config.vm.max_concurrent}{" "}
+                  can run at once).
                 </p>
                 <Button variant="outline" onClick={() => toastResult(interruptTurn(s.id), "Removed from the queue")}>
                   <XIcon /> Cancel
@@ -803,7 +994,15 @@ export function SessionPage() {
                   <div className="mb-2">
                     <Callout
                       tone="amber"
-                      title={s.capHit === "budget" ? "Session budget reached" : s.capHit === "turns" ? "Turn limit reached" : s.capHit === "timeout" ? "The turn timed out" : "Daily budget exhausted"}
+                      title={
+                        s.capHit === "budget"
+                          ? "Session budget reached"
+                          : s.capHit === "turns"
+                            ? "Turn limit reached"
+                            : s.capHit === "timeout"
+                              ? "The turn timed out"
+                              : "Daily budget exhausted"
+                      }
                       action={
                         s.capHit !== "daily" && s.capHit !== "timeout" ? (
                           <Button size="sm" variant="outline" onClick={() => setDlg("extend")}>
@@ -812,7 +1011,11 @@ export function SessionPage() {
                         ) : undefined
                       }
                     >
-                      {s.capHit === "daily" ? `It resets at ${resetTime()}, or an admin can raise the workspace's daily budget.` : s.capHit === "timeout" ? "Send a message to continue, or raise the per-turn timeout in Session limits." : "Extend the limit to continue this session."}
+                      {s.capHit === "daily"
+                        ? `It resets at ${resetTime()}, or an admin can raise the workspace's daily budget.`
+                        : s.capHit === "timeout"
+                          ? "Send a message to continue, or raise the per-turn timeout in Session limits."
+                          : "Extend the limit to continue this session."}
                     </Callout>
                   </div>
                 )}
@@ -823,7 +1026,9 @@ export function SessionPage() {
                 )}
                 {(s.status === "awaiting_approval" || s.status === "classifier_halted") && (
                   <p className="mb-2 text-center text-xs text-muted-foreground" role="status">
-                    {s.status === "awaiting_approval" ? "Waiting for a decision on the request above." : "Paused by a safety check. Decide on the request above to continue."}
+                    {s.status === "awaiting_approval"
+                      ? "Waiting for a decision on the request above."
+                      : "Paused by a safety check. Decide on the request above to continue."}
                   </p>
                 )}
                 {s.status === "waiting" && (clean || execWaiting) && (
@@ -851,14 +1056,26 @@ export function SessionPage() {
                 <Composer
                   workspace={w}
                   autoFocus={s.status === "waiting"}
-                  placeholder={s.status === "running" ? "hortus is working… press Esc to stop" : s.status === "waiting" ? (s.mode === "plan" ? "Reply, or ask for a change to get a plan…" : "Reply to hortus…") : "Decide on the request above to continue"}
+                  placeholder={
+                    s.status === "running"
+                      ? "hortus is working… press Esc to stop"
+                      : s.status === "waiting"
+                        ? s.mode === "plan"
+                          ? "Reply, or ask for a change to get a plan…"
+                          : "Reply to hortus…"
+                        : "Decide on the request above to continue"
+                  }
                   running={s.status === "running"}
                   onStop={() => interruptTurn(s.id)}
                   disabled={s.status !== "waiting" || !!blocked || (!!s.capHit && s.capHit !== "timeout")}
                   onSubmit={send}
                 />
                 <ComposerNote>
-                  {s.mode === "plan" ? "Plan mode is read-only. Changes need an approved plan." : reasons.length ? "Execution: risky actions are safety-checked before they run." : "Execution: the agent can change files and use the internet."}
+                  {s.mode === "plan"
+                    ? "Plan mode is read-only. Changes need an approved plan."
+                    : reasons.length
+                      ? "Execution: risky actions are safety-checked before they run."
+                      : "Execution: the agent can change files and use the internet."}
                 </ComposerNote>
               </>
             )}

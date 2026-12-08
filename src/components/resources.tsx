@@ -1,6 +1,23 @@
+import {
+  ChevronDownIcon,
+  CookieIcon,
+  KeyRoundIcon,
+  LockIcon,
+  MonitorIcon,
+  MoreHorizontalIcon,
+  PencilIcon,
+  PlugIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  RotateCwIcon,
+  Trash2Icon,
+  WifiIcon,
+} from "lucide-react"
 import * as React from "react"
 import { toast } from "sonner"
-import { ChevronDownIcon, CookieIcon, KeyRoundIcon, LockIcon, MonitorIcon, MoreHorizontalIcon, PencilIcon, PlugIcon, PlusIcon, RefreshCwIcon, RotateCwIcon, Trash2Icon, WifiIcon } from "lucide-react"
+
+import { AclEditor, ConfidentialityField, FieldBlock, KeyValueEditor, StringListEditor, type KV } from "@/components/editors"
+import { Callout, ConfBadge, EmptyState, IntegrityBadge, Pill, ScopeBadge } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -10,8 +27,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Spinner } from "@/components/ui/spinner"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
-import { AclEditor, ConfidentialityField, FieldBlock, KeyValueEditor, StringListEditor, type KV } from "@/components/editors"
-import { Callout, ConfBadge, EmptyState, IntegrityBadge, Pill, ScopeBadge } from "@/components/shared"
 import { deleteCredential, deleteMcpServer, saveCredential, saveMcpServer } from "@/lib/actions"
 import { relTime } from "@/lib/format"
 import { canEditScoped, creatableScopes, isMember, isSysAdmin, scopeLabel, scopeOk } from "@/lib/perms"
@@ -22,7 +37,19 @@ import { cn } from "@/lib/utils"
 const DIALOG = "flex max-h-[92svh] flex-col gap-0 p-0 sm:max-w-xl"
 const BODY = "min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4"
 
-function ScopeSelect({ value, onChange, scopes, disabled, id }: { value: Scope; onChange: (s: Scope) => void; scopes: Scope[]; disabled?: boolean; id: string }) {
+function ScopeSelect({
+  value,
+  onChange,
+  scopes,
+  disabled,
+  id,
+}: {
+  value: Scope
+  onChange: (s: Scope) => void
+  scopes: Scope[]
+  disabled?: boolean
+  id: string
+}) {
   const db = useDb()
   return (
     <Select value={value} onValueChange={(v) => onChange(v as Scope)} disabled={disabled || scopes.length <= 1}>
@@ -46,7 +73,21 @@ function scopeHint(scope: Scope) {
   return "Can only be turned on for your personal workspaces."
 }
 
-function AccessFields({ scope, confidentiality, setConfidentiality, acl, setAcl, idPrefix }: { scope: Scope; confidentiality: Confidentiality; setConfidentiality: (c: Confidentiality) => void; acl: Principal[]; setAcl: (a: Principal[]) => void; idPrefix: string }) {
+function AccessFields({
+  scope,
+  confidentiality,
+  setConfidentiality,
+  acl,
+  setAcl,
+  idPrefix,
+}: {
+  scope: Scope
+  confidentiality: Confidentiality
+  setConfidentiality: (c: Confidentiality) => void
+  acl: Principal[]
+  setAcl: (a: Principal[]) => void
+  idPrefix: string
+}) {
   const me = useMe()
   const sys = isSysAdmin(me)
   // Personal and group entries always belong to their owner; only global ones need an audience.
@@ -54,7 +95,12 @@ function AccessFields({ scope, confidentiality, setConfidentiality, acl, setAcl,
   return (
     <>
       <FieldBlock label="Who can use it">
-        <ConfidentialityField idPrefix={idPrefix} value={confidentiality} onChange={setConfidentiality} publicDisabled={!sys && "Only System Admins can make entries public"} />
+        <ConfidentialityField
+          idPrefix={idPrefix}
+          value={confidentiality}
+          onChange={setConfidentiality}
+          publicDisabled={!sys && "Only System Admins can make entries public"}
+        />
       </FieldBlock>
       {confidentiality === "PRIVATE" && scope === "global" && (
         <FieldBlock label="Access list" hint="Who may use this. It can be enabled on a workspace only if every member of that workspace is listed.">
@@ -67,7 +113,19 @@ function AccessFields({ scope, confidentiality, setConfidentiality, acl, setAcl,
 
 // ───────────────────────── credential dialog ─────────────────────────
 
-export function CredentialDialog({ open, onOpenChange, credential, defaultScope, scopes }: { open: boolean; onOpenChange: (o: boolean) => void; credential?: Credential | null; defaultScope: Scope; scopes: Scope[] }) {
+export function CredentialDialog({
+  open,
+  onOpenChange,
+  credential,
+  defaultScope,
+  scopes,
+}: {
+  open: boolean
+  onOpenChange: (o: boolean) => void
+  credential?: Credential | null
+  defaultScope: Scope
+  scopes: Scope[]
+}) {
   const me = useMe()
   const [name, setName] = React.useState("")
   const [description, setDescription] = React.useState("")
@@ -94,7 +152,21 @@ export function CredentialDialog({ open, onOpenChange, credential, defaultScope,
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
     const r = saveCredential(
-      { id: credential?.id ?? null, scope, name, kind, description, confidentiality, targetDomains: kind === "storage_state" ? domains : [], env: kind === "env" ? env.filter((x) => x.key || x.value).map((x) => (x.value === "" ? { ...x, value: credential?.env.find((o) => o.key === x.key)?.value ?? "" } : x)) : [], storage: credential?.storage ?? [], acl },
+      {
+        id: credential?.id ?? null,
+        scope,
+        name,
+        kind,
+        description,
+        confidentiality,
+        targetDomains: kind === "storage_state" ? domains : [],
+        env:
+          kind === "env"
+            ? env.filter((x) => x.key || x.value).map((x) => (x.value === "" ? { ...x, value: credential?.env.find((o) => o.key === x.key)?.value ?? "" } : x))
+            : [],
+        storage: credential?.storage ?? [],
+        acl,
+      },
       me.id,
     )
     if (!r.ok) return setError(r.error)
@@ -108,14 +180,24 @@ export function CredentialDialog({ open, onOpenChange, credential, defaultScope,
         <DialogHeader className="border-b px-5 py-4">
           <DialogTitle>{credential ? `Edit ${credential.name}` : "New API key or token"}</DialogTitle>
           <DialogDescription>
-            {kind === "env" ? "The agent gets these as environment variables while it works. Values marked secret are hidden from everything it prints." : "A saved browser login (cookies) that the agent's browser uses to stay signed in."}
+            {kind === "env"
+              ? "The agent gets these as environment variables while it works. Values marked secret are hidden from everything it prints."
+              : "A saved browser login (cookies) that the agent's browser uses to stay signed in."}
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
           <div className={BODY}>
             <div className="grid gap-4 sm:grid-cols-2">
               <FieldBlock label="Name" htmlFor="cred-name" hint="Letters, digits, - and _. Shown to the agent.">
-                <Input id="cred-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="github-push" className="font-mono text-[0.8125rem]" autoComplete="off" required />
+                <Input
+                  id="cred-name"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="github-push"
+                  className="font-mono text-[0.8125rem]"
+                  autoComplete="off"
+                  required
+                />
               </FieldBlock>
               <FieldBlock label="Owner" htmlFor="cred-scope" hint={credential ? "The owner can't be changed later." : undefined}>
                 <ScopeSelect id="cred-scope" value={scope} onChange={setScope} scopes={credential ? [credential.scope] : scopes} disabled={!!credential} />
@@ -126,13 +208,29 @@ export function CredentialDialog({ open, onOpenChange, credential, defaultScope,
               <Input id="cred-desc" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Push + PR on acme/api" />
             </FieldBlock>
             {kind === "env" ? (
-              <FieldBlock label="Keys and values" hint={`The agent receives these as environment variables. Turn “Secret” off for plain settings such as AWS_REGION so they are not hidden in its output.${credential ? " Stored secret values are never shown; leave a value empty to keep it." : ""}`}>
-                <KeyValueEditor value={env} onChange={setEnv} keyLabel="Name" keyPlaceholder="GH_TOKEN" valuePlaceholder={credential ? "•••• (unchanged)" : "value"} addLabel="Add variable" />
+              <FieldBlock
+                label="Keys and values"
+                hint={`The agent receives these as environment variables. Turn “Secret” off for plain settings such as AWS_REGION so they are not hidden in its output.${credential ? " Stored secret values are never shown; leave a value empty to keep it." : ""}`}
+              >
+                <KeyValueEditor
+                  value={env}
+                  onChange={setEnv}
+                  keyLabel="Name"
+                  keyPlaceholder="GH_TOKEN"
+                  valuePlaceholder={credential ? "•••• (unchanged)" : "value"}
+                  addLabel="Add variable"
+                />
               </FieldBlock>
             ) : (
               <>
                 <FieldBlock label="Sites" hint="Only the sign-in data for these sites (and their subdomains) is kept.">
-                  <StringListEditor label="Target domain" value={domains} onChange={setDomains} placeholder="grafana.acme.dev" validate={(v) => (/^\.?[a-z0-9.-]+\.[a-z]{2,}$/i.test(v) ? null : "Enter a domain such as acme.dev.")} />
+                  <StringListEditor
+                    label="Target domain"
+                    value={domains}
+                    onChange={setDomains}
+                    placeholder="grafana.acme.dev"
+                    validate={(v) => (/^\.?[a-z0-9.-]+\.[a-z]{2,}$/i.test(v) ? null : "Enter a domain such as acme.dev.")}
+                  />
                 </FieldBlock>
                 <div className="rounded-lg border">
                   <p className="border-b px-3 py-2 text-xs font-medium text-muted-foreground">Stored session</p>
@@ -141,16 +239,21 @@ export function CredentialDialog({ open, onOpenChange, credential, defaultScope,
                       <li key={s.domain} className="flex items-center gap-3 px-3 py-1.5">
                         <CookieIcon className="size-3.5 text-muted-foreground" />
                         <span className="font-mono text-[0.8125rem]">{s.domain}</span>
-                        <span className="ml-auto text-xs text-muted-foreground">
-                          saved sign-in data ({s.cookies} cookies)
-                        </span>
+                        <span className="ml-auto text-xs text-muted-foreground">saved sign-in data ({s.cookies} cookies)</span>
                       </li>
                     ))}
                   </ul>
                 </div>
               </>
             )}
-            <AccessFields idPrefix="cred-conf" scope={scope} confidentiality={confidentiality} setConfidentiality={setConfidentiality} acl={acl} setAcl={setAcl} />
+            <AccessFields
+              idPrefix="cred-conf"
+              scope={scope}
+              confidentiality={confidentiality}
+              setConfidentiality={setConfidentiality}
+              acl={acl}
+              setAcl={setAcl}
+            />
             {error && (
               <Callout tone="rose" title="Could not save">
                 {error}
@@ -180,7 +283,19 @@ function mockStorage(domains: string[]): StorageDomain[] {
 
 type LoginStep = "setup" | "booting" | "browser" | "preview"
 
-export function LoginVmDialog({ open, onOpenChange, credential, defaultScope, scopes }: { open: boolean; onOpenChange: (o: boolean) => void; credential?: Credential | null; defaultScope: Scope; scopes: Scope[] }) {
+export function LoginVmDialog({
+  open,
+  onOpenChange,
+  credential,
+  defaultScope,
+  scopes,
+}: {
+  open: boolean
+  onOpenChange: (o: boolean) => void
+  credential?: Credential | null
+  defaultScope: Scope
+  scopes: Scope[]
+}) {
   const db = useDb()
   const me = useMe()
   const [step, setStep] = React.useState<LoginStep>("setup")
@@ -261,7 +376,21 @@ export function LoginVmDialog({ open, onOpenChange, credential, defaultScope, sc
   }
 
   const save = () => {
-    const r = saveCredential({ id: credential?.id ?? null, scope, name, kind: "storage_state", description, confidentiality, targetDomains: domains, env: [], storage: mockStorage(domains), acl }, me.id)
+    const r = saveCredential(
+      {
+        id: credential?.id ?? null,
+        scope,
+        name,
+        kind: "storage_state",
+        description,
+        confidentiality,
+        targetDomains: domains,
+        env: [],
+        storage: mockStorage(domains),
+        acl,
+      },
+      me.id,
+    )
     if (!r.ok) return setError(r.error)
     toast.success(credential ? "Browser login refreshed." : "Browser login saved.")
     onOpenChange(false)
@@ -281,7 +410,8 @@ export function LoginVmDialog({ open, onOpenChange, credential, defaultScope, sc
         <DialogHeader className="border-b px-5 py-4">
           <DialogTitle>{credential ? `Refresh ${credential.name}` : "New browser login"}</DialogTitle>
           <DialogDescription>
-            {step === "setup" && "Sign in once in a temporary, isolated browser. hortus saves the login for the sites you choose, then throws the browser away."}
+            {step === "setup" &&
+              "Sign in once in a temporary, isolated browser. hortus saves the login for the sites you choose, then throws the browser away."}
             {step === "booting" && "Starting a secure browser…"}
             {step === "browser" && "Sign in below, including any 2FA or SSO. Nothing is saved until you confirm."}
             {step === "preview" && "Review what will be stored before saving."}
@@ -310,7 +440,11 @@ export function LoginVmDialog({ open, onOpenChange, credential, defaultScope, sc
                 <FieldBlock label="Sign-in page" htmlFor="lvm-url">
                   <Input id="lvm-url" type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://grafana.acme.dev/login" />
                 </FieldBlock>
-                <FieldBlock label="Network access" htmlFor="lvm-ws" hint="Pick a workspace only if the site is on an internal network that workspace is allowed to reach.">
+                <FieldBlock
+                  label="Network access"
+                  htmlFor="lvm-ws"
+                  hint="Pick a workspace only if the site is on an internal network that workspace is allowed to reach."
+                >
                   <Select value={workspaceId} onValueChange={setWorkspaceId}>
                     <SelectTrigger id="lvm-ws" className="w-full">
                       <SelectValue />
@@ -328,7 +462,14 @@ export function LoginVmDialog({ open, onOpenChange, credential, defaultScope, sc
               </>
             ) : (
               <FieldBlock label="Playwright storage state (JSON)" htmlFor="lvm-json" hint="Paste the output of Playwright's context.storageState().">
-                <Textarea id="lvm-json" value={json} onChange={(e) => setJson(e.target.value)} rows={7} placeholder={'{ "cookies": [ { "name": "session", "domain": ".acme.dev", … } ], "origins": [] }'} className="font-mono text-xs" />
+                <Textarea
+                  id="lvm-json"
+                  value={json}
+                  onChange={(e) => setJson(e.target.value)}
+                  rows={7}
+                  placeholder={'{ "cookies": [ { "name": "session", "domain": ".acme.dev", … } ], "origins": [] }'}
+                  className="font-mono text-xs"
+                />
               </FieldBlock>
             )}
             {error && <Callout tone="rose">{error}</Callout>}
@@ -396,7 +537,9 @@ export function LoginVmDialog({ open, onOpenChange, credential, defaultScope, sc
                 )}
               </div>
             </div>
-            <p className="mt-2 text-xs text-muted-foreground">This is a simulated browser for the demo. In a real installation you see and control a live remote browser here.</p>
+            <p className="mt-2 text-xs text-muted-foreground">
+              This is a simulated browser for the demo. In a real installation you see and control a live remote browser here.
+            </p>
           </div>
         )}
 
@@ -412,26 +555,50 @@ export function LoginVmDialog({ open, onOpenChange, credential, defaultScope, sc
                     <li key={s.domain} className="flex items-center gap-3 px-3 py-1.5">
                       <CookieIcon className="size-3.5 text-muted-foreground" />
                       <span className="font-mono text-[0.8125rem]">{s.domain}</span>
-                      <span className="ml-auto text-xs text-muted-foreground">
-                        saved sign-in data ({s.cookies} cookies)
-                      </span>
+                      <span className="ml-auto text-xs text-muted-foreground">saved sign-in data ({s.cookies} cookies)</span>
                     </li>
                   ))}
                 </ul>
               )}
             </div>
             <FieldBlock label="Target domains" hint="Matches the exact host and its subdomains. Everything else is discarded.">
-              <StringListEditor label="Target domain" value={domains} onChange={setDomains} placeholder="acme.dev" validate={(v) => (/^\.?[a-z0-9.-]+\.[a-z]{2,}$/i.test(v) ? null : "Enter a domain such as acme.dev.")} />
+              <StringListEditor
+                label="Target domain"
+                value={domains}
+                onChange={setDomains}
+                placeholder="acme.dev"
+                validate={(v) => (/^\.?[a-z0-9.-]+\.[a-z]{2,}$/i.test(v) ? null : "Enter a domain such as acme.dev.")}
+              />
             </FieldBlock>
             <div className="grid gap-4 sm:grid-cols-2">
-              <FieldBlock label="Name" htmlFor="lvm-name" hint={credential ? "The name, owner and the workspaces it's turned on for stay the same." : "Letters, digits, - and _."}>
-                <Input id="lvm-name" value={name} disabled={!!credential} onChange={(e) => setName(e.target.value)} placeholder="grafana-session" className="font-mono text-[0.8125rem]" />
+              <FieldBlock
+                label="Name"
+                htmlFor="lvm-name"
+                hint={credential ? "The name, owner and the workspaces it's turned on for stay the same." : "Letters, digits, - and _."}
+              >
+                <Input
+                  id="lvm-name"
+                  value={name}
+                  disabled={!!credential}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="grafana-session"
+                  className="font-mono text-[0.8125rem]"
+                />
               </FieldBlock>
               <FieldBlock label="Description" htmlFor="lvm-desc">
                 <Input id="lvm-desc" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Read-only Grafana viewer" />
               </FieldBlock>
             </div>
-            {!credential && <AccessFields idPrefix="lvm-conf" scope={scope} confidentiality={confidentiality} setConfidentiality={setConfidentiality} acl={acl} setAcl={setAcl} />}
+            {!credential && (
+              <AccessFields
+                idPrefix="lvm-conf"
+                scope={scope}
+                confidentiality={confidentiality}
+                setConfidentiality={setConfidentiality}
+                acl={acl}
+                setAcl={setAcl}
+              />
+            )}
             {error && (
               <Callout tone="rose" title="Could not save">
                 {error}
@@ -468,7 +635,19 @@ export function LoginVmDialog({ open, onOpenChange, credential, defaultScope, sc
 
 // ───────────────────────── connector dialog ─────────────────────────
 
-export function McpServerDialog({ open, onOpenChange, server, defaultScope, scopes }: { open: boolean; onOpenChange: (o: boolean) => void; server?: McpServer | null; defaultScope: Scope; scopes: Scope[] }) {
+export function McpServerDialog({
+  open,
+  onOpenChange,
+  server,
+  defaultScope,
+  scopes,
+}: {
+  open: boolean
+  onOpenChange: (o: boolean) => void
+  server?: McpServer | null
+  defaultScope: Scope
+  scopes: Scope[]
+}) {
   const me = useMe()
   const [name, setName] = React.useState("")
   const [url, setUrl] = React.useState("")
@@ -487,7 +666,9 @@ export function McpServerDialog({ open, onOpenChange, server, defaultScope, scop
     setUrl(server?.url ?? "https://")
     setDescription(server?.description ?? "")
     setScope(server?.scope ?? defaultScope)
-    setHeaders(server?.headers.map((h) => ({ key: h.name, value: h.secret ? "" : h.value, secret: h.secret })) ?? [{ key: "Authorization", value: "", secret: true }])
+    setHeaders(
+      server?.headers.map((h) => ({ key: h.name, value: h.secret ? "" : h.value, secret: h.secret })) ?? [{ key: "Authorization", value: "", secret: true }],
+    )
     setIntegrity(server?.integrity ?? "TAINTED")
     setConfidentiality(server?.confidentiality ?? "PRIVATE")
     setAcl(server?.acl ?? [])
@@ -497,7 +678,22 @@ export function McpServerDialog({ open, onOpenChange, server, defaultScope, scop
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
-    const r = saveMcpServer({ id: server?.id ?? null, scope, name, url, description, headers: headers.filter((h) => h.key || h.value).map((h) => ({ name: h.key, value: h.value === "" ? (server?.headers.find((o) => o.name === h.key)?.value ?? "") : h.value, secret: h.secret })), integrity, confidentiality, acl }, me.id)
+    const r = saveMcpServer(
+      {
+        id: server?.id ?? null,
+        scope,
+        name,
+        url,
+        description,
+        headers: headers
+          .filter((h) => h.key || h.value)
+          .map((h) => ({ name: h.key, value: h.value === "" ? (server?.headers.find((o) => o.name === h.key)?.value ?? "") : h.value, secret: h.secret })),
+        integrity,
+        confidentiality,
+        acl,
+      },
+      me.id,
+    )
     if (!r.ok) return setError(r.error)
     toast.success(server ? "Connector updated. Open connections reconnect on the next call." : "Connector added")
     onOpenChange(false)
@@ -508,13 +704,23 @@ export function McpServerDialog({ open, onOpenChange, server, defaultScope, scop
       <DialogContent className={DIALOG}>
         <DialogHeader className="border-b px-5 py-4">
           <DialogTitle>{server ? `Edit ${server.name}` : "Add connector"}</DialogTitle>
-          <DialogDescription>Connectors add tools from other services. Paste the address of the connector (a remote MCP server). Its secrets never reach the agent.</DialogDescription>
+          <DialogDescription>
+            Connectors add tools from other services. Paste the address of the connector (a remote MCP server). Its secrets never reach the agent.
+          </DialogDescription>
         </DialogHeader>
         <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
           <div className={BODY}>
             <div className="grid gap-4 sm:grid-cols-2">
               <FieldBlock label="Name" htmlFor="mcp-name" hint="A short name the agent sees, e.g. linear. Letters, digits, - and _.">
-                <Input id="mcp-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="linear" className="font-mono text-[0.8125rem]" autoComplete="off" required />
+                <Input
+                  id="mcp-name"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="linear"
+                  className="font-mono text-[0.8125rem]"
+                  autoComplete="off"
+                  required
+                />
               </FieldBlock>
               <FieldBlock label="Owner" htmlFor="mcp-scope" hint={server ? "The owner can't be changed later." : undefined}>
                 <ScopeSelect id="mcp-scope" value={scope} onChange={setScope} scopes={server ? [server.scope] : scopes} disabled={!!server} />
@@ -523,7 +729,15 @@ export function McpServerDialog({ open, onOpenChange, server, defaultScope, scop
             <p className="-mt-2 text-xs text-muted-foreground">{scopeHint(scope)}</p>
             <FieldBlock label="Server URL" htmlFor="mcp-url">
               <div className="flex gap-2">
-                <Input id="mcp-url" type="url" value={url} onChange={(e) => (setUrl(e.target.value), setTesting("idle"))} placeholder="https://mcp.example.com/mcp" className="font-mono text-[0.8125rem]" required />
+                <Input
+                  id="mcp-url"
+                  type="url"
+                  value={url}
+                  onChange={(e) => (setUrl(e.target.value), setTesting("idle"))}
+                  placeholder="https://mcp.example.com/mcp"
+                  className="font-mono text-[0.8125rem]"
+                  required
+                />
                 <Button
                   type="button"
                   variant="outline"
@@ -543,10 +757,25 @@ export function McpServerDialog({ open, onOpenChange, server, defaultScope, scop
               )}
             </FieldBlock>
             <FieldBlock label="Description" htmlFor="mcp-desc" hint="Shown to the agent so it knows when to ask for this connector.">
-              <Input id="mcp-desc" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Issues and projects for the Platform team" />
+              <Input
+                id="mcp-desc"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Issues and projects for the Platform team"
+              />
             </FieldBlock>
-            <FieldBlock label="Request headers" hint={`Secret values are hidden from everything the agent sees.${server ? " Stored secret values are never shown; leave a value empty to keep it." : ""}`}>
-              <KeyValueEditor value={headers} onChange={setHeaders} keyLabel="Header" keyPlaceholder="Authorization" valuePlaceholder={server ? "•••• (unchanged)" : "Bearer …"} addLabel="Add header" />
+            <FieldBlock
+              label="Request headers"
+              hint={`Secret values are hidden from everything the agent sees.${server ? " Stored secret values are never shown; leave a value empty to keep it." : ""}`}
+            >
+              <KeyValueEditor
+                value={headers}
+                onChange={setHeaders}
+                keyLabel="Header"
+                keyPlaceholder="Authorization"
+                valuePlaceholder={server ? "•••• (unchanged)" : "Bearer …"}
+                addLabel="Add header"
+              />
             </FieldBlock>
             <FieldBlock label="Output trust">
               <RadioGroup value={integrity} onValueChange={(v) => setIntegrity(v as Integrity)} className="grid gap-2 sm:grid-cols-2">
@@ -556,7 +785,11 @@ export function McpServerDialog({ open, onOpenChange, server, defaultScope, scop
                     ["CLEAN", "Trusted", "Results aren't checked for hidden instructions. Only for servers you fully control"],
                   ] as const
                 ).map(([v, label, desc]) => (
-                  <label key={v} htmlFor={`mcp-int-${v}`} className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50">
+                  <label
+                    key={v}
+                    htmlFor={`mcp-int-${v}`}
+                    className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50"
+                  >
                     <RadioGroupItem id={`mcp-int-${v}`} value={v} className="mt-0.5" />
                     <span>
                       <span className="font-medium">{label}</span>
@@ -566,7 +799,14 @@ export function McpServerDialog({ open, onOpenChange, server, defaultScope, scop
                 ))}
               </RadioGroup>
             </FieldBlock>
-            <AccessFields idPrefix="mcp-conf" scope={scope} confidentiality={confidentiality} setConfidentiality={setConfidentiality} acl={acl} setAcl={setAcl} />
+            <AccessFields
+              idPrefix="mcp-conf"
+              scope={scope}
+              confidentiality={confidentiality}
+              setConfidentiality={setConfidentiality}
+              acl={acl}
+              setAcl={setAcl}
+            />
             {error && (
               <Callout tone="rose" title="Could not save">
                 {error}
@@ -592,7 +832,21 @@ function usedBy(names: string[]) {
   return `Enabled on ${names.join(", ")}`
 }
 
-export function CredentialsManager({ filter, defaultScope, title = "Credentials", description, emptyText, hideCreate }: { filter: (c: Credential) => boolean; defaultScope: Scope; title?: string; description?: React.ReactNode; emptyText?: string; hideCreate?: boolean }) {
+export function CredentialsManager({
+  filter,
+  defaultScope,
+  title = "Credentials",
+  description,
+  emptyText,
+  hideCreate,
+}: {
+  filter: (c: Credential) => boolean
+  defaultScope: Scope
+  title?: string
+  description?: React.ReactNode
+  emptyText?: string
+  hideCreate?: boolean
+}) {
   const db = useDb()
   const me = useMe()
   const scopes = creatableScopes(db, me).filter((s) => s === defaultScope || isSysAdmin(me))
@@ -608,7 +862,9 @@ export function CredentialsManager({ filter, defaultScope, title = "Credentials"
       description: (
         <>
           <p>The encrypted secret is destroyed and cannot be recovered.</p>
-          {ws.length > 0 && <p>It is enabled on {ws.join(", ")}. Running sessions that use it will be aborted, and schedules that use it will stop until fixed.</p>}
+          {ws.length > 0 && (
+            <p>It is enabled on {ws.join(", ")}. Running sessions that use it will be aborted, and schedules that use it will stop until fixed.</p>
+          )}
         </>
       ),
       confirmText: "Delete credential",
@@ -654,7 +910,11 @@ export function CredentialsManager({ filter, defaultScope, title = "Credentials"
         )}
       </div>
       {items.length === 0 ? (
-        <EmptyState icon={<KeyRoundIcon />} title="No credentials yet" description={emptyText ?? "Credentials let the agent sign in to other services. A session can use one only after a person approves it."} />
+        <EmptyState
+          icon={<KeyRoundIcon />}
+          title="No credentials yet"
+          description={emptyText ?? "Credentials let the agent sign in to other services. A session can use one only after a person approves it."}
+        />
       ) : (
         <ul className="divide-y rounded-xl border bg-card">
           {items.map((c) => {
@@ -662,7 +922,9 @@ export function CredentialsManager({ filter, defaultScope, title = "Credentials"
             const ws = db.workspaces.filter((w) => w.enabledCredentialIds.includes(c.id)).map((w) => w.name)
             return (
               <li key={c.id} className="flex items-start gap-3 px-4 py-3">
-                <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">{c.kind === "env" ? <KeyRoundIcon className="size-4" /> : <CookieIcon className="size-4" />}</div>
+                <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+                  {c.kind === "env" ? <KeyRoundIcon className="size-4" /> : <CookieIcon className="size-4" />}
+                </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-mono text-sm font-medium">{c.name}</span>
@@ -672,7 +934,8 @@ export function CredentialsManager({ filter, defaultScope, title = "Credentials"
                   </div>
                   {c.description && <p className="mt-0.5 text-sm text-muted-foreground">{c.description}</p>}
                   <p className="mt-1 text-xs text-muted-foreground">
-                    {c.kind === "env" ? c.env.map((e) => `${e.key}${e.secret ? "" : " (not secret)"}`).join(", ") : c.targetDomains.join(", ")} · updated {relTime(c.updated)} · {usedBy(ws)}
+                    {c.kind === "env" ? c.env.map((e) => `${e.key}${e.secret ? "" : " (not secret)"}`).join(", ") : c.targetDomains.join(", ")} · updated{" "}
+                    {relTime(c.updated)} · {usedBy(ws)}
                   </p>
                 </div>
                 {editable ? (
@@ -698,20 +961,46 @@ export function CredentialsManager({ filter, defaultScope, title = "Credentials"
                     </DropdownMenuContent>
                   </DropdownMenu>
                 ) : (
-                  <Pill title={c.scope === "global" ? "Global entries are managed by System Admins" : "Managed by this group's Workspace Admins"}>Read-only</Pill>
+                  <Pill title={c.scope === "global" ? "Global entries are managed by System Admins" : "Managed by this group's Workspace Admins"}>
+                    Read-only
+                  </Pill>
                 )}
               </li>
             )
           })}
         </ul>
       )}
-      <CredentialDialog open={edit.open} onOpenChange={(o) => setEdit((s) => ({ ...s, open: o }))} credential={edit.cred} defaultScope={defaultScope} scopes={scopes} />
-      <LoginVmDialog open={login.open} onOpenChange={(o) => setLogin((s) => ({ ...s, open: o }))} credential={login.cred} defaultScope={defaultScope} scopes={scopes} />
+      <CredentialDialog
+        open={edit.open}
+        onOpenChange={(o) => setEdit((s) => ({ ...s, open: o }))}
+        credential={edit.cred}
+        defaultScope={defaultScope}
+        scopes={scopes}
+      />
+      <LoginVmDialog
+        open={login.open}
+        onOpenChange={(o) => setLogin((s) => ({ ...s, open: o }))}
+        credential={login.cred}
+        defaultScope={defaultScope}
+        scopes={scopes}
+      />
     </section>
   )
 }
 
-export function McpManager({ filter, defaultScope, title = "Connectors", description, hideCreate }: { filter: (m: McpServer) => boolean; defaultScope: Scope; title?: string; description?: React.ReactNode; hideCreate?: boolean }) {
+export function McpManager({
+  filter,
+  defaultScope,
+  title = "Connectors",
+  description,
+  hideCreate,
+}: {
+  filter: (m: McpServer) => boolean
+  defaultScope: Scope
+  title?: string
+  description?: React.ReactNode
+  hideCreate?: boolean
+}) {
   const db = useDb()
   const me = useMe()
   const scopes = creatableScopes(db, me).filter((s) => s === defaultScope || isSysAdmin(me))
@@ -752,7 +1041,13 @@ export function McpManager({ filter, defaultScope, title = "Connectors", descrip
         )}
       </div>
       {items.length === 0 ? (
-        <EmptyState icon={<PlugIcon />} title="No connectors yet" description={hideCreate ? undefined : "Connectors give the agent extra tools, such as an issue tracker or internal docs, through a remote MCP server."} />
+        <EmptyState
+          icon={<PlugIcon />}
+          title="No connectors yet"
+          description={
+            hideCreate ? undefined : "Connectors give the agent extra tools, such as an issue tracker or internal docs, through a remote MCP server."
+          }
+        />
       ) : (
         <ul className="divide-y rounded-xl border bg-card">
           {items.map((m) => {
@@ -793,15 +1088,22 @@ export function McpManager({ filter, defaultScope, title = "Connectors", descrip
                     </DropdownMenuContent>
                   </DropdownMenu>
                 ) : (
-                  <Pill title={m.scope === "global" ? "Global entries are managed by System Admins" : "Managed by this group's Workspace Admins"}>Read-only</Pill>
+                  <Pill title={m.scope === "global" ? "Global entries are managed by System Admins" : "Managed by this group's Workspace Admins"}>
+                    Read-only
+                  </Pill>
                 )}
               </li>
             )
           })}
         </ul>
       )}
-      <McpServerDialog open={edit.open} onOpenChange={(o) => setEdit((s) => ({ ...s, open: o }))} server={edit.server} defaultScope={defaultScope} scopes={scopes} />
+      <McpServerDialog
+        open={edit.open}
+        onOpenChange={(o) => setEdit((s) => ({ ...s, open: o }))}
+        server={edit.server}
+        defaultScope={defaultScope}
+        scopes={scopes}
+      />
     </section>
   )
 }
-

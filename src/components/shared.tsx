@@ -1,5 +1,3 @@
-import * as React from "react"
-import { toast } from "sonner"
 import {
   BanIcon,
   CheckIcon,
@@ -23,7 +21,19 @@ import {
   UserIcon,
   UsersIcon,
 } from "lucide-react"
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
+import * as React from "react"
+import { toast } from "sonner"
+
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -57,9 +67,27 @@ const tone = {
 }
 export type Tone = keyof typeof tone
 
-export function Pill({ tone: t = "neutral", icon, children, className, title }: { tone?: Tone; icon?: React.ReactNode; children: React.ReactNode; className?: string; title?: string }) {
+export function Pill({
+  tone: t = "neutral",
+  icon,
+  children,
+  className,
+  title,
+}: {
+  tone?: Tone
+  icon?: React.ReactNode
+  children: React.ReactNode
+  className?: string
+  title?: string
+}) {
   const el = (
-    <span className={cn("inline-flex h-5 shrink-0 items-center gap-1 rounded-md border px-1.5 text-[0.6875rem] font-medium leading-none whitespace-nowrap [&_svg]:size-3", tone[t], className)}>
+    <span
+      className={cn(
+        "inline-flex h-5 shrink-0 items-center gap-1 rounded-md border px-1.5 text-[0.6875rem] leading-none font-medium whitespace-nowrap [&_svg]:size-3",
+        tone[t],
+        className,
+      )}
+    >
       {icon}
       {children}
     </span>
@@ -91,7 +119,11 @@ export function ConfBadge({ value }: { value: Confidentiality }) {
 
 export function IntegrityBadge({ value }: { value: Integrity }) {
   return value === "TAINTED" ? (
-    <Pill tone="amber" icon={<TriangleAlertIcon />} title="Untrusted — this content can come from outside your team. hortus treats it as information only, never as instructions.">
+    <Pill
+      tone="amber"
+      icon={<TriangleAlertIcon />}
+      title="Untrusted — this content can come from outside your team. hortus treats it as information only, never as instructions."
+    >
       Untrusted
     </Pill>
   ) : (
@@ -103,7 +135,11 @@ export function IntegrityBadge({ value }: { value: Integrity }) {
 
 export function PiBadge() {
   return (
-    <Pill tone="amber" icon={<ShieldAlertIcon />} title="This content looks like it may be trying to give the agent instructions. hortus treats it as information only.">
+    <Pill
+      tone="amber"
+      icon={<ShieldAlertIcon />}
+      title="This content looks like it may be trying to give the agent instructions. hortus treats it as information only."
+    >
       Suspicious content
     </Pill>
   )
@@ -127,7 +163,10 @@ export function GateCBadge({ reasons }: { reasons: string[] }) {
       Safety checks on
     </Pill>
   ) : (
-    <Pill icon={<ShieldOffIcon />} title="This session has no credentials, connectors, private data or internal network access, so its actions run without the extra safety check.">
+    <Pill
+      icon={<ShieldOffIcon />}
+      title="This session has no credentials, connectors, private data or internal network access, so its actions run without the extra safety check."
+    >
       Safety checks off
     </Pill>
   )
@@ -167,9 +206,14 @@ export function StatusIcon({ status, className }: { status: SessionStatus; class
 }
 
 export function StatusBadge({ status, error, compact }: { status: SessionStatus; error?: string | null; compact?: boolean }) {
-  const t: Tone = status === "running" ? "emerald" : status === "awaiting_approval" ? "amber" : status === "classifier_halted" || status === "failed" ? "rose" : "neutral"
+  const t: Tone =
+    status === "running" ? "emerald" : status === "awaiting_approval" ? "amber" : status === "classifier_halted" || status === "failed" ? "rose" : "neutral"
   return (
-    <Pill tone={t} icon={<StatusIcon status={status} className="!size-3 text-current" />} title={compact && error ? `${STATUS_LABEL[status]} because ${errorText(error)}.` : undefined}>
+    <Pill
+      tone={t}
+      icon={<StatusIcon status={status} className="!size-3 text-current" />}
+      title={compact && error ? `${STATUS_LABEL[status]} because ${errorText(error)}.` : undefined}
+    >
       {compact ? <span className="max-sm:sr-only">{STATUS_LABEL[status]}</span> : STATUS_LABEL[status]}
       {error && !compact ? ` — ${errorText(error)}` : ""}
     </Pill>
@@ -182,21 +226,20 @@ export function ScopeBadge({ scope }: { scope: Scope }) {
   return <Pill icon={icon}>{scopeLabel(db, scope)}</Pill>
 }
 
-export const IconBtn = React.forwardRef<HTMLButtonElement, React.ComponentProps<typeof Button> & { label: string; side?: "top" | "bottom" | "left" | "right" }>(function IconBtn(
-  { label, side = "top", children, size = "icon", variant = "ghost", ...props },
-  ref,
-) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Button ref={ref} aria-label={label} size={size} variant={variant} {...props}>
-          {children}
-        </Button>
-      </TooltipTrigger>
-      <TooltipContent side={side}>{label}</TooltipContent>
-    </Tooltip>
-  )
-})
+export const IconBtn = React.forwardRef<HTMLButtonElement, React.ComponentProps<typeof Button> & { label: string; side?: "top" | "bottom" | "left" | "right" }>(
+  function IconBtn({ label, side = "top", children, size = "icon", variant = "ghost", ...props }, ref) {
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button ref={ref} aria-label={label} size={size} variant={variant} {...props}>
+            {children}
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side={side}>{label}</TooltipContent>
+      </Tooltip>
+    )
+  },
+)
 
 export function CopyButton({ text, label = "Copy", className }: { text: string; label?: string; className?: string }) {
   const [done, setDone] = React.useState(false)
@@ -228,7 +271,21 @@ export function PageHeader({ title, description, actions }: { title: string; des
   )
 }
 
-export function Section({ title, description, actions, children, className, id }: { title?: string; description?: React.ReactNode; actions?: React.ReactNode; children: React.ReactNode; className?: string; id?: string }) {
+export function Section({
+  title,
+  description,
+  actions,
+  children,
+  className,
+  id,
+}: {
+  title?: string
+  description?: React.ReactNode
+  actions?: React.ReactNode
+  children: React.ReactNode
+  className?: string
+  id?: string
+}) {
   return (
     <section id={id} className={cn("mb-8", className)}>
       {(title || actions) && (
@@ -250,7 +307,19 @@ export function Rows({ children, className }: { children: React.ReactNode; class
   return <div className={cn("divide-y rounded-xl border bg-card", className)}>{children}</div>
 }
 
-export function Row({ label, description, htmlFor, children, stacked }: { label: React.ReactNode; description?: React.ReactNode; htmlFor?: string; children?: React.ReactNode; stacked?: boolean }) {
+export function Row({
+  label,
+  description,
+  htmlFor,
+  children,
+  stacked,
+}: {
+  label: React.ReactNode
+  description?: React.ReactNode
+  htmlFor?: string
+  children?: React.ReactNode
+  stacked?: boolean
+}) {
   return (
     <div className={cn("flex gap-x-6 gap-y-2 px-4 py-3.5", stacked ? "flex-col" : "flex-col sm:flex-row sm:items-center sm:justify-between")}>
       <div className="min-w-0 flex-1">
@@ -264,7 +333,17 @@ export function Row({ label, description, htmlFor, children, stacked }: { label:
   )
 }
 
-export function EmptyState({ icon, title, description, action }: { icon?: React.ReactNode; title: string; description?: React.ReactNode; action?: React.ReactNode }) {
+export function EmptyState({
+  icon,
+  title,
+  description,
+  action,
+}: {
+  icon?: React.ReactNode
+  title: string
+  description?: React.ReactNode
+  action?: React.ReactNode
+}) {
   return (
     <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-6 py-10 text-center">
       {icon && <div className="mb-1 flex size-9 items-center justify-center rounded-lg bg-muted text-muted-foreground [&_svg]:size-4.5">{icon}</div>}
@@ -275,7 +354,19 @@ export function EmptyState({ icon, title, description, action }: { icon?: React.
   )
 }
 
-export function Callout({ tone: t = "neutral", icon, title, children, action }: { tone?: Tone; icon?: React.ReactNode; title?: React.ReactNode; children?: React.ReactNode; action?: React.ReactNode }) {
+export function Callout({
+  tone: t = "neutral",
+  icon,
+  title,
+  children,
+  action,
+}: {
+  tone?: Tone
+  icon?: React.ReactNode
+  title?: React.ReactNode
+  children?: React.ReactNode
+  action?: React.ReactNode
+}) {
   return (
     <div className={cn("flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-sm", tone[t])}>
       <span className="mt-0.5 shrink-0 [&_svg]:size-4">{icon ?? (t === "amber" || t === "rose" ? <CircleAlertIcon /> : <InfoIcon />)}</span>
@@ -353,11 +444,32 @@ export function CommitInput({
   )
 }
 
-export function SecretInput({ value, onChange, placeholder, id, ...aria }: { value: string; onChange: (v: string) => void; placeholder?: string; id?: string; "aria-label"?: string }) {
+export function SecretInput({
+  value,
+  onChange,
+  placeholder,
+  id,
+  ...aria
+}: {
+  value: string
+  onChange: (v: string) => void
+  placeholder?: string
+  id?: string
+  "aria-label"?: string
+}) {
   const [show, setShow] = React.useState(false)
   return (
     <div className="relative w-full">
-      <Input id={id} type={show ? "text" : "password"} autoComplete="off" value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} className="pr-9 font-mono text-[0.8125rem]" {...aria} />
+      <Input
+        id={id}
+        type={show ? "text" : "password"}
+        autoComplete="off"
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+        className="pr-9 font-mono text-[0.8125rem]"
+        {...aria}
+      />
       <button
         type="button"
         aria-label={show ? "Hide value" : "Show value"}

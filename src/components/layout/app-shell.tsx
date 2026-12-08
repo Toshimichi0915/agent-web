@@ -1,8 +1,3 @@
-import { ACCOUNT, ADMIN, MINE, WORKSPACE } from "@/pages/settings/nav"
-import * as React from "react"
-import { Link, Outlet, useLocation, useMatch, useNavigate } from "react-router"
-import { useTheme } from "@/lib/theme"
-import { toast } from "sonner"
 import {
   BanIcon,
   CalendarClockIcon,
@@ -11,6 +6,7 @@ import {
   CircleCheckIcon,
   CirclePauseIcon,
   FolderIcon,
+  GlobeIcon,
   InboxIcon,
   KeyboardIcon,
   LogOutIcon,
@@ -25,13 +21,17 @@ import {
   SettingsIcon,
   ShieldIcon,
   SquarePenIcon,
+  SquareTerminalIcon,
   SunIcon,
   TriangleAlertIcon,
   UserIcon,
   UsersIcon,
-  SquareTerminalIcon,
-  GlobeIcon,
 } from "lucide-react"
+import * as React from "react"
+import { Link, Outlet, useLocation, useMatch, useNavigate } from "react-router"
+import { toast } from "sonner"
+
+import { DemoTag, STATUS_LABEL, StatusIcon, toastResult } from "@/components/shared"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
 import { Command, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, CommandShortcut } from "@/components/ui/command"
@@ -72,16 +72,17 @@ import {
   SidebarTrigger,
   useSidebar,
 } from "@/components/ui/sidebar"
-import { DemoTag, STATUS_LABEL, StatusIcon, toastResult } from "@/components/shared"
 import { createWorkspace, logout, switchUser } from "@/lib/actions"
 import { dayBucket, initials } from "@/lib/format"
 import { isSysAdmin, isTerminal, isWorkspaceAdmin, myWorkspaces, ownerLabel } from "@/lib/perms"
 import { abortSession, closeSession, followUpInPlan, renameSession } from "@/lib/sim"
 import { confirm, resetDb, useDb, useMe } from "@/lib/store"
+import { useTheme } from "@/lib/theme"
 import type { Session, Workspace } from "@/lib/types"
 import { lastWorkspaceId, MOD, openNewWorkspace, openPalette, openShortcuts, rememberWorkspace, useUi } from "@/lib/ui"
 import { cn } from "@/lib/utils"
 import { webHostingOn } from "@/lib/web"
+import { ACCOUNT, ADMIN, MINE, WORKSPACE } from "@/pages/settings/nav"
 
 export function useCurrentWorkspace(): Workspace | undefined {
   const db = useDb()
@@ -130,7 +131,9 @@ function WorkspaceSwitcher({ current }: { current: Workspace | undefined }) {
   const group = mine.filter((w) => w.ownerKind === "group")
   const item = (w: Workspace) => (
     <DropdownMenuItem key={w.id} onSelect={() => navigate(`/w/${w.id}`)} className="gap-2">
-      <span className="flex size-6 shrink-0 items-center justify-center rounded-md border bg-background text-muted-foreground">{w.ownerKind === "group" ? <UsersIcon className="size-3.5" /> : <UserIcon className="size-3.5" />}</span>
+      <span className="flex size-6 shrink-0 items-center justify-center rounded-md border bg-background text-muted-foreground">
+        {w.ownerKind === "group" ? <UsersIcon className="size-3.5" /> : <UserIcon className="size-3.5" />}
+      </span>
       <span className="min-w-0 flex-1">
         <span className="block truncate">{w.name}</span>
       </span>
@@ -144,10 +147,14 @@ function WorkspaceSwitcher({ current }: { current: Workspace | undefined }) {
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <SidebarMenuButton size="lg" tooltip={current ? `Workspace: ${current.name}` : "Choose workspace"} className="data-[state=open]:bg-sidebar-accent">
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border bg-background text-muted-foreground">{current?.ownerKind === "group" ? <UsersIcon className="size-4" /> : <UserIcon className="size-4" />}</span>
+              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border bg-background text-muted-foreground">
+                {current?.ownerKind === "group" ? <UsersIcon className="size-4" /> : <UserIcon className="size-4" />}
+              </span>
               <span className="grid min-w-0 flex-1 text-left leading-tight">
                 <span className="truncate text-sm font-medium">{current?.name ?? "No workspace"}</span>
-                <span className="truncate text-xs text-muted-foreground">{current ? (current.ownerKind === "group" ? `Group · ${ownerLabel(db, current)}` : "Personal workspace") : "Create one to begin"}</span>
+                <span className="truncate text-xs text-muted-foreground">
+                  {current ? (current.ownerKind === "group" ? `Group · ${ownerLabel(db, current)}` : "Personal workspace") : "Create one to begin"}
+                </span>
               </span>
               <ChevronsUpDownIcon className="ml-auto text-muted-foreground" />
             </SidebarMenuButton>
@@ -225,7 +232,14 @@ function SessionRow({ s, active, onRename }: { s: Session; active: boolean; onRe
               <DropdownMenuItem
                 variant="destructive"
                 onSelect={async () => {
-                  if (await confirm({ title: "Abort this session?", description: "The agent stops immediately and the session cannot be resumed. Files already written to the workspace are kept.", confirmText: "Abort session", destructive: true })) {
+                  if (
+                    await confirm({
+                      title: "Abort this session?",
+                      description: "The agent stops immediately and the session cannot be resumed. Files already written to the workspace are kept.",
+                      confirmText: "Abort session",
+                      destructive: true,
+                    })
+                  ) {
                     abortSession(s.id)
                     toast.success("Session aborted")
                   }
@@ -273,9 +287,7 @@ function UserMenu() {
               </DropdownMenuItem>
             )}
             <DropdownMenuSub>
-              <DropdownMenuSubTrigger>
-                {theme === "dark" ? <MoonIcon /> : theme === "light" ? <SunIcon /> : <MonitorIcon />} Theme
-              </DropdownMenuSubTrigger>
+              <DropdownMenuSubTrigger>{theme === "dark" ? <MoonIcon /> : theme === "light" ? <SunIcon /> : <MonitorIcon />} Theme</DropdownMenuSubTrigger>
               <DropdownMenuSubContent>
                 <DropdownMenuRadioGroup value={theme} onValueChange={setTheme}>
                   <DropdownMenuRadioItem value="system">System</DropdownMenuRadioItem>
@@ -325,7 +337,13 @@ function UserMenu() {
             </DropdownMenuSub>
             <DropdownMenuItem
               onSelect={async () => {
-                if (await confirm({ title: "Reset demo data?", description: "All changes you made in this mock are discarded and the sample data is restored.", confirmText: "Reset" })) {
+                if (
+                  await confirm({
+                    title: "Reset demo data?",
+                    description: "All changes you made in this mock are discarded and the sample data is restored.",
+                    confirmText: "Reset",
+                  })
+                ) {
                   resetDb()
                   navigate("/")
                   toast.success("Demo data restored")
@@ -384,7 +402,12 @@ function AppSidebar({ current }: { current: Workspace | undefined }) {
     <Sidebar collapsible="icon">
       <SidebarHeader>
         <div className="flex h-8 items-center gap-2 px-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
-          <Link to="/" className="flex items-center gap-2 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring" aria-label="hortus home" onClick={close}>
+          <Link
+            to="/"
+            className="flex items-center gap-2 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+            aria-label="hortus home"
+            onClick={close}
+          >
             <Logo />
             <span className="text-[0.9375rem] font-semibold tracking-tight group-data-[collapsible=icon]:hidden">hortus</span>
           </Link>
@@ -556,85 +579,89 @@ function CommandPalette({ current }: { current: Workspace | undefined }) {
   return (
     <CommandDialog open={open} onOpenChange={openPalette} title="Search" description="Search sessions, workspaces and settings">
       <Command>
-      <CommandInput placeholder="Search sessions, workspaces, settings…" />
-      <CommandList>
-        <CommandEmpty>No results.</CommandEmpty>
-        <CommandGroup heading="Actions">
-          {current && (
-            <CommandItem onSelect={() => go(`/w/${current.id}`)}>
-              <SquarePenIcon /> New session in {current.name}
-              <CommandShortcut>{MOD}⇧O</CommandShortcut>
+        <CommandInput placeholder="Search sessions, workspaces, settings…" />
+        <CommandList>
+          <CommandEmpty>No results.</CommandEmpty>
+          <CommandGroup heading="Actions">
+            {current && (
+              <CommandItem onSelect={() => go(`/w/${current.id}`)}>
+                <SquarePenIcon /> New session in {current.name}
+                <CommandShortcut>{MOD}⇧O</CommandShortcut>
+              </CommandItem>
+            )}
+            <CommandItem onSelect={() => go("/inbox")}>
+              <InboxIcon /> Open inbox
             </CommandItem>
-          )}
-          <CommandItem onSelect={() => go("/inbox")}>
-            <InboxIcon /> Open inbox
-          </CommandItem>
-          {current && (
-            <>
-              <CommandItem onSelect={() => go(`/w/${current.id}/files`)}>
-                <FolderIcon /> Browse files
-              </CommandItem>
-              <CommandItem onSelect={() => go(`/w/${current.id}/ssh`)}>
-                <SquareTerminalIcon /> Connect with SSH or SFTP
-              </CommandItem>
-              {(webHostingOn(db) || db.webSites.some((x) => x.workspaceId === current.id)) && (
-                <CommandItem onSelect={() => go(`/w/${current.id}/apps`)}>
-                  <GlobeIcon /> Web apps
+            {current && (
+              <>
+                <CommandItem onSelect={() => go(`/w/${current.id}/files`)}>
+                  <FolderIcon /> Browse files
                 </CommandItem>
-              )}
-              <CommandItem onSelect={() => go(`/w/${current.id}/schedules`)}>
-                <CalendarClockIcon /> Schedules
-              </CommandItem>
-              <CommandItem onSelect={() => go(`/settings/workspace/${current.id}/general`)}>
-                <SettingsIcon /> Workspace settings
-              </CommandItem>
-            </>
-          )}
-          <CommandItem onSelect={() => go("/settings/profile")}>
-            <UserIcon /> Account settings
-          </CommandItem>
-          {isSysAdmin(me) && (
-            <CommandItem onSelect={() => go("/settings/admin/overview")}>
-              <ShieldIcon /> Admin panel
+                <CommandItem onSelect={() => go(`/w/${current.id}/ssh`)}>
+                  <SquareTerminalIcon /> Connect with SSH or SFTP
+                </CommandItem>
+                {(webHostingOn(db) || db.webSites.some((x) => x.workspaceId === current.id)) && (
+                  <CommandItem onSelect={() => go(`/w/${current.id}/apps`)}>
+                    <GlobeIcon /> Web apps
+                  </CommandItem>
+                )}
+                <CommandItem onSelect={() => go(`/w/${current.id}/schedules`)}>
+                  <CalendarClockIcon /> Schedules
+                </CommandItem>
+                <CommandItem onSelect={() => go(`/settings/workspace/${current.id}/general`)}>
+                  <SettingsIcon /> Workspace settings
+                </CommandItem>
+              </>
+            )}
+            <CommandItem onSelect={() => go("/settings/profile")}>
+              <UserIcon /> Account settings
             </CommandItem>
-          )}
-        </CommandGroup>
-        <CommandGroup heading="Settings">
-          {[...ACCOUNT, ...MINE].map((i) => (
-            <CommandItem key={`a-${i.id}`} value={`settings ${i.label}`} onSelect={() => go(`/settings/${i.id}`)}>
-              <i.icon /> {i.label}
-            </CommandItem>
-          ))}
-          {current &&
-            WORKSPACE.filter((i) => i.id !== "shared" || current.ownerKind === "group").map((i) => (
-              <CommandItem key={`w-${i.id}`} value={`settings workspace ${current.name} ${i.label}`} onSelect={() => go(`/settings/workspace/${current.id}/${i.id}`)}>
-                <i.icon /> {i.label} <span className="text-muted-foreground">· {current.name}</span>
+            {isSysAdmin(me) && (
+              <CommandItem onSelect={() => go("/settings/admin/overview")}>
+                <ShieldIcon /> Admin panel
               </CommandItem>
-            ))}
-          {isSysAdmin(me) &&
-            ADMIN.map((i) => (
-              <CommandItem key={`s-${i.id}`} value={`settings admin ${i.label}`} onSelect={() => go(`/settings/admin/${i.id}`)}>
-                <i.icon /> {i.label} <span className="text-muted-foreground">· Admin</span>
+            )}
+          </CommandGroup>
+          <CommandGroup heading="Settings">
+            {[...ACCOUNT, ...MINE].map((i) => (
+              <CommandItem key={`a-${i.id}`} value={`settings ${i.label}`} onSelect={() => go(`/settings/${i.id}`)}>
+                <i.icon /> {i.label}
               </CommandItem>
             ))}
-        </CommandGroup>
-        <CommandGroup heading="Workspaces">
-          {mine.map((w) => (
-            <CommandItem key={w.id} value={`workspace ${w.name}`} onSelect={() => go(`/w/${w.id}`)}>
-              {w.ownerKind === "group" ? <UsersIcon /> : <UserIcon />} {w.name}
-            </CommandItem>
-          ))}
-        </CommandGroup>
-        <CommandGroup heading="Sessions">
-          {sessions.slice(0, 50).map((s) => (
-            <CommandItem key={s.id} value={`${s.title} ${s.id}`} onSelect={() => go(`/w/${s.workspaceId}/s/${s.id}`)}>
-              <StatusIcon status={s.status} />
-              <span className="truncate">{s.title}</span>
-              <span className="ml-auto shrink-0 text-xs text-muted-foreground">{db.workspaces.find((w) => w.id === s.workspaceId)?.name}</span>
-            </CommandItem>
-          ))}
-        </CommandGroup>
-      </CommandList>
+            {current &&
+              WORKSPACE.filter((i) => i.id !== "shared" || current.ownerKind === "group").map((i) => (
+                <CommandItem
+                  key={`w-${i.id}`}
+                  value={`settings workspace ${current.name} ${i.label}`}
+                  onSelect={() => go(`/settings/workspace/${current.id}/${i.id}`)}
+                >
+                  <i.icon /> {i.label} <span className="text-muted-foreground">· {current.name}</span>
+                </CommandItem>
+              ))}
+            {isSysAdmin(me) &&
+              ADMIN.map((i) => (
+                <CommandItem key={`s-${i.id}`} value={`settings admin ${i.label}`} onSelect={() => go(`/settings/admin/${i.id}`)}>
+                  <i.icon /> {i.label} <span className="text-muted-foreground">· Admin</span>
+                </CommandItem>
+              ))}
+          </CommandGroup>
+          <CommandGroup heading="Workspaces">
+            {mine.map((w) => (
+              <CommandItem key={w.id} value={`workspace ${w.name}`} onSelect={() => go(`/w/${w.id}`)}>
+                {w.ownerKind === "group" ? <UsersIcon /> : <UserIcon />} {w.name}
+              </CommandItem>
+            ))}
+          </CommandGroup>
+          <CommandGroup heading="Sessions">
+            {sessions.slice(0, 50).map((s) => (
+              <CommandItem key={s.id} value={`${s.title} ${s.id}`} onSelect={() => go(`/w/${s.workspaceId}/s/${s.id}`)}>
+                <StatusIcon status={s.status} />
+                <span className="truncate">{s.title}</span>
+                <span className="ml-auto shrink-0 text-xs text-muted-foreground">{db.workspaces.find((w) => w.id === s.workspaceId)?.name}</span>
+              </CommandItem>
+            ))}
+          </CommandGroup>
+        </CommandList>
       </Command>
     </CommandDialog>
   )
@@ -708,12 +735,21 @@ export function NewWorkspaceDialog() {
           <DialogHeader>
             <DialogTitle>New personal workspace</DialogTitle>
             <DialogDescription>
-              A workspace is an isolated folder with its own files, cache, uploads and session history. Use separate workspaces for work that should not share secrets. You have {count} of {max}.
+              A workspace is an isolated folder with its own files, cache, uploads and session history. Use separate workspaces for work that should not share
+              secrets. You have {count} of {max}.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-1.5 py-4">
             <Label htmlFor="new-ws-name">Name</Label>
-            <Input id="new-ws-name" value={name} onChange={(e) => (setName(e.target.value), setError(null))} placeholder="side-project" autoFocus aria-invalid={!!error} aria-describedby={error ? "new-ws-error" : undefined} />
+            <Input
+              id="new-ws-name"
+              value={name}
+              onChange={(e) => (setName(e.target.value), setError(null))}
+              placeholder="side-project"
+              autoFocus
+              aria-invalid={!!error}
+              aria-describedby={error ? "new-ws-error" : undefined}
+            />
             {error && (
               <p id="new-ws-error" role="alert" className="text-xs text-destructive">
                 {error}
@@ -766,7 +802,10 @@ export function AppShell() {
       <AppSidebar current={current} />
       <SidebarInset id="main" tabIndex={-1} className="h-svh min-w-0 overflow-hidden outline-none">
         {db.paused && (
-          <div role="status" className="flex shrink-0 items-center justify-center gap-2 border-b border-amber-600/30 bg-amber-500/12 px-4 py-1.5 text-center text-[0.8125rem] text-amber-900 dark:text-amber-200">
+          <div
+            role="status"
+            className="flex shrink-0 items-center justify-center gap-2 border-b border-amber-600/30 bg-amber-500/12 px-4 py-1.5 text-center text-[0.8125rem] text-amber-900 dark:text-amber-200"
+          >
             <CirclePauseIcon className="size-4 shrink-0" />
             <span>
               hortus is paused. No new model calls, sessions or scheduled runs will start.

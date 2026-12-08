@@ -1,6 +1,9 @@
+import { CalendarClockIcon } from "lucide-react"
 import * as React from "react"
 import { toast } from "sonner"
-import { CalendarClockIcon } from "lucide-react"
+
+import { FieldBlock, ResourceChecklist } from "@/components/editors"
+import { Callout } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -8,8 +11,6 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { FieldBlock, ResourceChecklist } from "@/components/editors"
-import { Callout } from "@/components/shared"
 import { saveSchedule, validateSchedule } from "@/lib/actions"
 import { describeRule, formatFloating, formFromRule, nextOccurrences, ruleFromForm, TIMEZONES, WEEKDAYS, type RuleForm } from "@/lib/rrule"
 import { useDb, useMe } from "@/lib/store"
@@ -39,7 +40,19 @@ export function NextFirings({ rrule, dtstart, tzid }: { rrule: string; dtstart: 
 }
 
 /** Editable schedule fields, shared by the schedule dialog and the request_schedule approval card. */
-export function ScheduleFields({ workspaceId, value, onChange, idPrefix, compact }: { workspaceId: ID; value: ScheduleSpec; onChange: (v: ScheduleSpec) => void; idPrefix: string; compact?: boolean }) {
+export function ScheduleFields({
+  workspaceId,
+  value,
+  onChange,
+  idPrefix,
+  compact,
+}: {
+  workspaceId: ID
+  value: ScheduleSpec
+  onChange: (v: ScheduleSpec) => void
+  idPrefix: string
+  compact?: boolean
+}) {
   const db = useDb()
   const w = db.workspaces.find((x) => x.id === workspaceId)
   const [form, setForm] = React.useState<RuleForm>(() => formFromRule(value.rrule))
@@ -59,14 +72,22 @@ export function ScheduleFields({ workspaceId, value, onChange, idPrefix, compact
         <Input id={`${idPrefix}-name`} value={value.name} onChange={(e) => set({ name: e.target.value })} placeholder="Nightly dependency audit" />
       </FieldBlock>
       <FieldBlock label="Mode">
-        <RadioGroup value={value.mode} onValueChange={(v) => set({ mode: v as "plan" | "execution", ...(v === "plan" ? { credentialIds: [], mcpServerIds: [] } : {}) })} className="grid gap-2 sm:grid-cols-2">
+        <RadioGroup
+          value={value.mode}
+          onValueChange={(v) => set({ mode: v as "plan" | "execution", ...(v === "plan" ? { credentialIds: [], mcpServerIds: [] } : {}) })}
+          className="grid gap-2 sm:grid-cols-2"
+        >
           {(
             [
               ["plan", "Plan", "Read-only research. Stops at a plan for you to approve before anything changes."],
               ["execution", "Execution", "Runs unattended with the credentials you select below."],
             ] as const
           ).map(([v, label, desc]) => (
-            <label key={v} htmlFor={`${idPrefix}-mode-${v}`} className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50">
+            <label
+              key={v}
+              htmlFor={`${idPrefix}-mode-${v}`}
+              className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50"
+            >
               <RadioGroupItem id={`${idPrefix}-mode-${v}`} value={v} className="mt-0.5" />
               <span>
                 <span className="font-medium">{label}</span>
@@ -76,13 +97,30 @@ export function ScheduleFields({ workspaceId, value, onChange, idPrefix, compact
           ))}
         </RadioGroup>
       </FieldBlock>
-      <FieldBlock label="Prompt" htmlFor={`${idPrefix}-prompt`} hint={`${(size / 1024).toFixed(1)} KB of 32 KB. Each run starts from this exact prompt.`} error={size > 32 * 1024 ? "The prompt must be 32 KB or smaller." : null}>
-        <Textarea id={`${idPrefix}-prompt`} value={value.prompt} onChange={(e) => set({ prompt: e.target.value })} rows={compact ? 4 : 5} placeholder="What should the agent do on every run?" />
+      <FieldBlock
+        label="Prompt"
+        htmlFor={`${idPrefix}-prompt`}
+        hint={`${(size / 1024).toFixed(1)} KB of 32 KB. Each run starts from this exact prompt.`}
+        error={size > 32 * 1024 ? "The prompt must be 32 KB or smaller." : null}
+      >
+        <Textarea
+          id={`${idPrefix}-prompt`}
+          value={value.prompt}
+          onChange={(e) => set({ prompt: e.target.value })}
+          rows={compact ? 4 : 5}
+          placeholder="What should the agent do on every run?"
+        />
       </FieldBlock>
       {value.mode === "execution" ? (
         <FieldBlock label="Credentials & connectors" hint="Unattended runs cannot ask for more access, so select everything the task needs.">
           <div className="rounded-lg border p-2.5">
-            <ResourceChecklist credentials={creds} mcpServers={mcp} credentialIds={value.credentialIds} mcpServerIds={value.mcpServerIds} onChange={(c, m) => set({ credentialIds: c, mcpServerIds: m })} />
+            <ResourceChecklist
+              credentials={creds}
+              mcpServers={mcp}
+              credentialIds={value.credentialIds}
+              mcpServerIds={value.mcpServerIds}
+              onChange={(c, m) => set({ credentialIds: c, mcpServerIds: m })}
+            />
           </div>
         </FieldBlock>
       ) : (
@@ -114,7 +152,14 @@ export function ScheduleFields({ workspaceId, value, onChange, idPrefix, compact
                 Every
               </label>
               <div className="flex items-center gap-1.5">
-                <Input id={`${idPrefix}-interval`} type="number" min={1} value={form.interval} onChange={(e) => setRule({ interval: Math.max(1, Number(e.target.value) || 1) })} className="w-20" />
+                <Input
+                  id={`${idPrefix}-interval`}
+                  type="number"
+                  min={1}
+                  value={form.interval}
+                  onChange={(e) => setRule({ interval: Math.max(1, Number(e.target.value) || 1) })}
+                  className="w-20"
+                />
                 <span className="text-sm text-muted-foreground">{form.preset === "hourly" ? "hour(s)" : "day(s)"}</span>
               </div>
             </div>
@@ -124,7 +169,15 @@ export function ScheduleFields({ workspaceId, value, onChange, idPrefix, compact
               <label htmlFor={`${idPrefix}-mday`} className="text-xs text-muted-foreground">
                 Day of month
               </label>
-              <Input id={`${idPrefix}-mday`} type="number" min={1} max={28} value={form.monthDay} onChange={(e) => setRule({ monthDay: Number(e.target.value) || 1 })} className="w-20" />
+              <Input
+                id={`${idPrefix}-mday`}
+                type="number"
+                min={1}
+                max={28}
+                value={form.monthDay}
+                onChange={(e) => setRule({ monthDay: Number(e.target.value) || 1 })}
+                className="w-20"
+              />
             </div>
           )}
           {form.preset !== "custom" && (
@@ -133,7 +186,15 @@ export function ScheduleFields({ workspaceId, value, onChange, idPrefix, compact
                 {form.preset === "hourly" ? "At minute" : "At"}
               </label>
               {form.preset === "hourly" ? (
-                <Input id={`${idPrefix}-time`} type="number" min={0} max={59} value={Number(form.time.split(":")[1])} onChange={(e) => setRule({ time: `00:${String(Math.min(59, Math.max(0, Number(e.target.value) || 0))).padStart(2, "0")}` })} className="w-20" />
+                <Input
+                  id={`${idPrefix}-time`}
+                  type="number"
+                  min={0}
+                  max={59}
+                  value={Number(form.time.split(":")[1])}
+                  onChange={(e) => setRule({ time: `00:${String(Math.min(59, Math.max(0, Number(e.target.value) || 0))).padStart(2, "0")}` })}
+                  className="w-20"
+                />
               ) : (
                 <Input id={`${idPrefix}-time`} type="time" value={form.time} onChange={(e) => setRule({ time: e.target.value || "09:00" })} className="w-28" />
               )}
@@ -141,7 +202,14 @@ export function ScheduleFields({ workspaceId, value, onChange, idPrefix, compact
           )}
         </div>
         {form.preset === "weekly" && (
-          <ToggleGroup type="multiple" variant="outline" value={form.days} onValueChange={(v) => v.length && setRule({ days: v })} aria-label="Days of the week" className="flex-wrap">
+          <ToggleGroup
+            type="multiple"
+            variant="outline"
+            value={form.days}
+            onValueChange={(v) => v.length && setRule({ days: v })}
+            aria-label="Days of the week"
+            className="flex-wrap"
+          >
             {WEEKDAYS.map((dday) => (
               <ToggleGroupItem key={dday.id} value={dday.id} className="px-2.5">
                 {dday.label}
@@ -150,8 +218,18 @@ export function ScheduleFields({ workspaceId, value, onChange, idPrefix, compact
           </ToggleGroup>
         )}
         {form.preset === "custom" && (
-          <FieldBlock label="Recurrence rule (iCalendar format)" htmlFor={`${idPrefix}-raw`} hint={`Minimum interval is ${db.config.limits.min_schedule_interval_min} minutes.`}>
-            <Input id={`${idPrefix}-raw`} value={form.raw} onChange={(e) => setRule({ raw: e.target.value })} className="font-mono text-[0.8125rem]" placeholder="FREQ=WEEKLY;BYDAY=MO,TH;BYHOUR=9;BYMINUTE=0" />
+          <FieldBlock
+            label="Recurrence rule (iCalendar format)"
+            htmlFor={`${idPrefix}-raw`}
+            hint={`Minimum interval is ${db.config.limits.min_schedule_interval_min} minutes.`}
+          >
+            <Input
+              id={`${idPrefix}-raw`}
+              value={form.raw}
+              onChange={(e) => setRule({ raw: e.target.value })}
+              className="font-mono text-[0.8125rem]"
+              placeholder="FREQ=WEEKLY;BYDAY=MO,TH;BYHOUR=9;BYMINUTE=0"
+            />
           </FieldBlock>
         )}
       </fieldset>
@@ -174,7 +252,13 @@ export function ScheduleFields({ workspaceId, value, onChange, idPrefix, compact
           </Select>
         </FieldBlock>
         <FieldBlock label="Stop each run after (minutes)" htmlFor={`${idPrefix}-rt`}>
-          <Input id={`${idPrefix}-rt`} type="number" min={1} value={value.maxRuntimeMin} onChange={(e) => set({ maxRuntimeMin: Number(e.target.value) || 0 })} />
+          <Input
+            id={`${idPrefix}-rt`}
+            type="number"
+            min={1}
+            value={value.maxRuntimeMin}
+            onChange={(e) => set({ maxRuntimeMin: Number(e.target.value) || 0 })}
+          />
         </FieldBlock>
       </div>
       <NextFirings rrule={value.rrule} dtstart={value.dtstart} tzid={value.tzid} />
@@ -182,7 +266,17 @@ export function ScheduleFields({ workspaceId, value, onChange, idPrefix, compact
   )
 }
 
-export function ScheduleDialog({ open, onOpenChange, workspaceId, schedule }: { open: boolean; onOpenChange: (o: boolean) => void; workspaceId: ID; schedule: Schedule | null }) {
+export function ScheduleDialog({
+  open,
+  onOpenChange,
+  workspaceId,
+  schedule,
+}: {
+  open: boolean
+  onOpenChange: (o: boolean) => void
+  workspaceId: ID
+  schedule: Schedule | null
+}) {
   const db = useDb()
   const me = useMe()
   const blank = React.useCallback(
@@ -205,7 +299,21 @@ export function ScheduleDialog({ open, onOpenChange, workspaceId, schedule }: { 
 
   React.useEffect(() => {
     if (!open) return
-    setSpec(schedule ? { name: schedule.name, prompt: schedule.prompt, mode: schedule.mode, credentialIds: schedule.credentialIds, mcpServerIds: schedule.mcpServerIds, rrule: schedule.rrule, dtstart: schedule.dtstart, tzid: schedule.tzid, maxRuntimeMin: schedule.maxRuntimeMin } : blank())
+    setSpec(
+      schedule
+        ? {
+            name: schedule.name,
+            prompt: schedule.prompt,
+            mode: schedule.mode,
+            credentialIds: schedule.credentialIds,
+            mcpServerIds: schedule.mcpServerIds,
+            rrule: schedule.rrule,
+            dtstart: schedule.dtstart,
+            tzid: schedule.tzid,
+            maxRuntimeMin: schedule.maxRuntimeMin,
+          }
+        : blank(),
+    )
     setError(null)
     setKey((k) => k + 1)
   }, [open, schedule, blank])

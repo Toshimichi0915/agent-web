@@ -1,7 +1,8 @@
+import { ExternalLinkIcon } from "lucide-react"
 import * as React from "react"
 import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
-import { ExternalLinkIcon } from "lucide-react"
+
 import { CopyButton } from "@/components/shared"
 import { confirm } from "@/lib/store"
 import { cn } from "@/lib/utils"
@@ -76,13 +77,21 @@ export const Markdown = React.memo(function Markdown({ children, className, head
             return (
               <div className="group/code relative">
                 <pre tabIndex={0}>{kids}</pre>
-                <CopyButton text={nodeText(kids)} label="Copy code" className="absolute top-1.5 right-1.5 bg-muted opacity-0 group-focus-within/code:opacity-100 group-hover/code:opacity-100 focus-visible:opacity-100" />
+                <CopyButton
+                  text={nodeText(kids)}
+                  label="Copy code"
+                  className="absolute top-1.5 right-1.5 bg-muted opacity-0 group-focus-within/code:opacity-100 group-hover/code:opacity-100 focus-visible:opacity-100"
+                />
               </div>
             )
           },
           // Images in agent output are never auto-loaded: they could leak data through the URL.
           img({ src, alt }) {
-            return <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">[image blocked: {alt || (typeof src === "string" ? src : "untitled")}]</span>
+            return (
+              <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+                [image blocked: {alt || (typeof src === "string" ? src : "untitled")}]
+              </span>
+            )
           },
         }}
       >

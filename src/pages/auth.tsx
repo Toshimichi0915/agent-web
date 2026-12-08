@@ -1,12 +1,13 @@
+import { FingerprintIcon } from "lucide-react"
 import * as React from "react"
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from "react-router"
 import { toast } from "sonner"
-import { FingerprintIcon } from "lucide-react"
+
+import { Logo } from "@/components/layout/app-shell"
+import { DemoTag } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Logo } from "@/components/layout/app-shell"
-import { DemoTag } from "@/components/shared"
 import { addPasskey, enroll, login, removePassword } from "@/lib/actions"
 import { getDb, useDb } from "@/lib/store"
 
@@ -55,7 +56,8 @@ export function LoginPage() {
 
   const passkey = () => {
     const name = username.trim().toLowerCase()
-    const user = getDb().users.find((u) => u.username === name) ?? (name ? undefined : getDb().users.find((u) => getDb().passkeys.some((p) => p.userId === u.id)))
+    const user =
+      getDb().users.find((u) => u.username === name) ?? (name ? undefined : getDb().users.find((u) => getDb().passkeys.some((p) => p.userId === u.id)))
     if (!user || !getDb().passkeys.some((p) => p.userId === user.id)) return setError("No passkey is registered for this account on this device.")
     const r = login(user.username)
     if (!r.ok) return setError(r.error)
@@ -79,11 +81,33 @@ export function LoginPage() {
       <form onSubmit={submit} className="space-y-4" noValidate>
         <div className="space-y-1.5">
           <Label htmlFor="login-user">Username</Label>
-          <Input id="login-user" className="h-10" autoComplete="username webauthn" autoCapitalize="none" spellCheck={false} autoFocus value={username} onChange={(e) => (setUsername(e.target.value), setError(null))} aria-invalid={!!error} aria-describedby={error ? "login-error" : undefined} required />
+          <Input
+            id="login-user"
+            className="h-10"
+            autoComplete="username webauthn"
+            autoCapitalize="none"
+            spellCheck={false}
+            autoFocus
+            value={username}
+            onChange={(e) => (setUsername(e.target.value), setError(null))}
+            aria-invalid={!!error}
+            aria-describedby={error ? "login-error" : undefined}
+            required
+          />
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="login-pass">Password</Label>
-          <Input id="login-pass" className="h-10" type="password" autoComplete="current-password" value={password} onChange={(e) => (setPassword(e.target.value), setError(null))} aria-invalid={!!error} aria-describedby={error ? "login-error" : undefined} required />
+          <Input
+            id="login-pass"
+            className="h-10"
+            type="password"
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => (setPassword(e.target.value), setError(null))}
+            aria-invalid={!!error}
+            aria-describedby={error ? "login-error" : undefined}
+            required
+          />
         </div>
         <ErrorText id="login-error">{error}</ErrorText>
         <Button type="submit" size="lg" className="h-10 w-full">
@@ -179,14 +203,40 @@ export function EnrollPage() {
       <form onSubmit={submit} className="space-y-4" noValidate>
         <div className="space-y-1.5">
           <Label htmlFor="enroll-code">Invite code</Label>
-          <Input id="enroll-code" className="h-10 font-mono" autoComplete="one-time-code" spellCheck={false} autoFocus value={code} onChange={(e) => (setCode(e.target.value), setError(null))} placeholder="xxxxxxxx-xxxxxxxx-xxxxxxxx" required />
+          <Input
+            id="enroll-code"
+            className="h-10 font-mono"
+            autoComplete="one-time-code"
+            spellCheck={false}
+            autoFocus
+            value={code}
+            onChange={(e) => (setCode(e.target.value), setError(null))}
+            placeholder="xxxxxxxx-xxxxxxxx-xxxxxxxx"
+            required
+          />
           <p className="text-xs text-muted-foreground">
-            Demo: use <button type="button" className="rounded font-mono underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => setCode("9f2c41ab-demo-invite")}>9f2c41ab-demo-invite</button>
+            Demo: use{" "}
+            <button
+              type="button"
+              className="rounded font-mono underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => setCode("9f2c41ab-demo-invite")}
+            >
+              9f2c41ab-demo-invite
+            </button>
           </p>
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="enroll-user">Username</Label>
-          <Input id="enroll-user" className="h-10" autoComplete="username" autoCapitalize="none" spellCheck={false} value={username} onChange={(e) => (setUsername(e.target.value), setError(null))} required />
+          <Input
+            id="enroll-user"
+            className="h-10"
+            autoComplete="username"
+            autoCapitalize="none"
+            spellCheck={false}
+            value={username}
+            onChange={(e) => (setUsername(e.target.value), setError(null))}
+            required
+          />
         </div>
         <fieldset className="space-y-2">
           <legend className="text-sm font-medium">Sign-in method</legend>
@@ -197,7 +247,15 @@ export function EnrollPage() {
                 ["passkey", "Passkey"],
               ] as const
             ).map(([v, label]) => (
-              <Button key={v} type="button" role="radio" aria-checked={method === v} variant={method === v ? "secondary" : "outline"} className="h-10" onClick={() => (setMethod(v), setError(null))}>
+              <Button
+                key={v}
+                type="button"
+                role="radio"
+                aria-checked={method === v}
+                variant={method === v ? "secondary" : "outline"}
+                className="h-10"
+                onClick={() => (setMethod(v), setError(null))}
+              >
                 {v === "passkey" && <FingerprintIcon />} {label}
               </Button>
             ))}
@@ -207,18 +265,37 @@ export function EnrollPage() {
           <>
             <div className="space-y-1.5">
               <Label htmlFor="enroll-pass">Password</Label>
-              <Input id="enroll-pass" className="h-10" type="password" autoComplete="new-password" value={password} onChange={(e) => (setPassword(e.target.value), setError(null))} aria-describedby="enroll-pass-hint" required />
+              <Input
+                id="enroll-pass"
+                className="h-10"
+                type="password"
+                autoComplete="new-password"
+                value={password}
+                onChange={(e) => (setPassword(e.target.value), setError(null))}
+                aria-describedby="enroll-pass-hint"
+                required
+              />
               <p id="enroll-pass-hint" className="text-xs text-muted-foreground">
                 At least 12 characters.
               </p>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="enroll-pass2">Confirm password</Label>
-              <Input id="enroll-pass2" className="h-10" type="password" autoComplete="new-password" value={confirmPw} onChange={(e) => (setConfirmPw(e.target.value), setError(null))} required />
+              <Input
+                id="enroll-pass2"
+                className="h-10"
+                type="password"
+                autoComplete="new-password"
+                value={confirmPw}
+                onChange={(e) => (setConfirmPw(e.target.value), setError(null))}
+                required
+              />
             </div>
           </>
         ) : (
-          <p className="rounded-lg bg-muted/60 px-3 py-2.5 text-[0.8125rem] text-muted-foreground">Your browser will ask you to create a passkey with your fingerprint, face or security key. You can add a password later in Settings.</p>
+          <p className="rounded-lg bg-muted/60 px-3 py-2.5 text-[0.8125rem] text-muted-foreground">
+            Your browser will ask you to create a passkey with your fingerprint, face or security key. You can add a password later in Settings.
+          </p>
         )}
         <ErrorText id="enroll-error">{error}</ErrorText>
         <Button type="submit" size="lg" className="h-10 w-full">

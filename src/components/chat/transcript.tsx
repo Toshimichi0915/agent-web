@@ -1,19 +1,31 @@
+import {
+  ArrowRightIcon,
+  ChevronRightIcon,
+  CircleAlertIcon,
+  FileIcon,
+  HashIcon,
+  InfoIcon,
+  LockIcon,
+  MinimizeIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  TerminalIcon,
+  WrenchIcon,
+} from "lucide-react"
 import * as React from "react"
-import { ArrowRightIcon, ChevronRightIcon, CircleAlertIcon, FileIcon, HashIcon, InfoIcon, LockIcon, MinimizeIcon, ShieldAlertIcon, ShieldCheckIcon, TerminalIcon, WrenchIcon } from "lucide-react"
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { Spinner } from "@/components/ui/spinner"
+
 import { ApprovalCard } from "@/components/chat/approval-card"
 import { Markdown } from "@/components/chat/markdown"
 import { ConfBadge, CopyButton, IntegrityBadge, ModeBadge, PiBadge, Pill, PLATFORM_NAME } from "@/components/shared"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { Spinner } from "@/components/ui/spinner"
 import { bytes, clockTime, fullTime, truncate } from "@/lib/format"
 import { userName } from "@/lib/perms"
 import { useDb, useMe, useStream } from "@/lib/store"
 import type { Approval, Session, SessionEvent } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
-type Item =
-  | { t: "event"; e: SessionEvent }
-  | { t: "tool"; call: SessionEvent; result?: SessionEvent; decision?: SessionEvent; approval?: Approval }
+type Item = { t: "event"; e: SessionEvent } | { t: "tool"; call: SessionEvent; result?: SessionEvent; decision?: SessionEvent; approval?: Approval }
 
 function buildItems(s: Session, approvals: Approval[]): Item[] {
   const results = new Map<string, SessionEvent>()
@@ -32,7 +44,13 @@ function buildItems(s: Session, approvals: Approval[]): Item[] {
     }
     if (e.kind === "tool_call") {
       const approval = approvals.find((a) => a.sessionId === s.id && a.payload.callId === e.payload.callId)
-      items.push({ t: "tool", call: e, result: results.get(e.payload.callId ?? ""), decision: decision?.payload.name === e.payload.name ? decision : undefined, approval })
+      items.push({
+        t: "tool",
+        call: e,
+        result: results.get(e.payload.callId ?? ""),
+        decision: decision?.payload.name === e.payload.name ? decision : undefined,
+        approval,
+      })
       decision = undefined
       continue
     }
@@ -56,7 +74,19 @@ function toolSummary(name: string, args: Record<string, unknown> = {}): { verb: 
   if (name === "dof_list") return { verb: "Listed data sources", target: "" }
   if (name.startsWith("browser_")) {
     const act = name.slice(8)
-    const verb = ({ navigate: "Opened in browser", screenshot: "Took a screenshot", click: "Clicked", type: "Typed", fill: "Filled in", scroll: "Scrolled", wait: "Waited for the page", snapshot: "Read the page" } as Record<string, string>)[act] ?? `Used the browser (${act.replace(/_/g, " ")})`
+    const verb =
+      (
+        {
+          navigate: "Opened in browser",
+          screenshot: "Took a screenshot",
+          click: "Clicked",
+          type: "Typed",
+          fill: "Filled in",
+          scroll: "Scrolled",
+          wait: "Waited for the page",
+          snapshot: "Read the page",
+        } as Record<string, string>
+      )[act] ?? `Used the browser (${act.replace(/_/g, " ")})`
     return { verb, target: a("url") || a("selector") || a("text") }
   }
   if (name.startsWith("dof_")) return { verb: "Read from a data source", target: a("doc_id") || a("q") }
@@ -87,10 +117,19 @@ function ToolRow({ call, result, decision, live }: { call: SessionEvent; result?
   return (
     <Collapsible className="group/tool">
       <CollapsibleTrigger className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[0.8125rem] text-muted-foreground outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
-        {pending ? <Spinner className="size-3.5 shrink-0" /> : denied ? <ShieldAlertIcon className="size-3.5 shrink-0 text-rose-600 dark:text-rose-400" /> : error ? <CircleAlertIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" /> : <Icon className="size-3.5 shrink-0" />}
+        {pending ? (
+          <Spinner className="size-3.5 shrink-0" />
+        ) : denied ? (
+          <ShieldAlertIcon className="size-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+        ) : error ? (
+          <CircleAlertIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+        ) : (
+          <Icon className="size-3.5 shrink-0" />
+        )}
         <span className="min-w-0 flex-1 truncate">
           {denied ? <span className="font-medium text-rose-700 dark:text-rose-300">Blocked: </span> : null}
-          {pending ? verb.replace(/^Ran$/, "Running").replace(/^Read$/, "Reading") : verb} {target && <span className="font-mono text-[0.75rem] text-foreground/80">{truncate(target, 90)}</span>}
+          {pending ? verb.replace(/^Ran$/, "Running").replace(/^Read$/, "Reading") : verb}{" "}
+          {target && <span className="font-mono text-[0.75rem] text-foreground/80">{truncate(target, 90)}</span>}
         </span>
         {decision && !denied && (
           <span className="hidden shrink-0 items-center gap-1 text-[0.6875rem] sm:flex" title="Allowed by the automatic safety check">
@@ -114,7 +153,9 @@ function ToolRow({ call, result, decision, live }: { call: SessionEvent; result?
               <CopyButton text={JSON.stringify(call.payload.args, null, 2)} label="Copy input" />
             </div>
             <pre tabIndex={0} className="max-h-60 overflow-auto rounded-lg bg-muted px-3 py-2 font-mono leading-relaxed whitespace-pre-wrap">
-              {name === "Bash" && typeof call.payload.args?.command === "string" ? `$ ${call.payload.args.command}` : JSON.stringify(call.payload.args, null, 2)}
+              {name === "Bash" && typeof call.payload.args?.command === "string"
+                ? `$ ${call.payload.args.command}`
+                : JSON.stringify(call.payload.args, null, 2)}
             </pre>
           </div>
           {result && (
@@ -126,7 +167,13 @@ function ToolRow({ call, result, decision, live }: { call: SessionEvent; result?
                 </span>
                 <CopyButton text={result.payload.output ?? ""} label="Copy output" />
               </div>
-              <pre tabIndex={0} className={cn("max-h-72 overflow-auto rounded-lg bg-muted px-3 py-2 font-mono leading-relaxed whitespace-pre-wrap", error && "text-rose-800 dark:text-rose-300")}>
+              <pre
+                tabIndex={0}
+                className={cn(
+                  "max-h-72 overflow-auto rounded-lg bg-muted px-3 py-2 font-mono leading-relaxed whitespace-pre-wrap",
+                  error && "text-rose-800 dark:text-rose-300",
+                )}
+              >
                 {result.payload.output || "(no output)"}
               </pre>
               {shot && (
@@ -134,7 +181,11 @@ function ToolRow({ call, result, decision, live }: { call: SessionEvent; result?
                   <div className="flex items-center gap-2 border-b bg-muted/60 px-2.5 py-1.5 font-mono text-[0.6875rem] text-muted-foreground">
                     <LockIcon className="size-3" /> <span className="truncate">{shot.url}</span>
                   </div>
-                  <div className="flex h-36 items-center justify-center bg-gradient-to-br from-muted/30 to-muted text-sm text-muted-foreground" role="img" aria-label={`Screenshot of ${shot.title}`}>
+                  <div
+                    className="flex h-36 items-center justify-center bg-gradient-to-br from-muted/30 to-muted text-sm text-muted-foreground"
+                    role="img"
+                    aria-label={`Screenshot of ${shot.title}`}
+                  >
                     {shot.title}
                   </div>
                   <figcaption className="border-t px-2.5 py-1 text-[0.6875rem] text-muted-foreground">Browser screenshot (simulated)</figcaption>
@@ -181,7 +232,10 @@ function EventRow({ e, session }: { e: SessionEvent; session: Session }) {
               ))}
             </ul>
           )}
-          <div className="max-w-full rounded-3xl rounded-br-lg bg-bubble px-4 py-2.5 text-[0.9375rem] leading-relaxed whitespace-pre-wrap" title={fullTime(e.created)}>
+          <div
+            className="max-w-full rounded-3xl rounded-br-lg bg-bubble px-4 py-2.5 text-[0.9375rem] leading-relaxed whitespace-pre-wrap"
+            title={fullTime(e.created)}
+          >
             <span className="sr-only">{mine ? "You said: " : `${userName(db, p.userId)} said: `}</span>
             {p.text}
           </div>
@@ -195,13 +249,19 @@ function EventRow({ e, session }: { e: SessionEvent; session: Session }) {
           <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
             <HashIcon className="size-3.5" />
             <span className="font-medium text-foreground">{ch?.name ?? "Chat"}</span>
-            <span>· {p.author} via {ch ? (PLATFORM_NAME[ch.platform] ?? ch.platform) : "chat"}</span>
+            <span>
+              · {p.author} via {ch ? (PLATFORM_NAME[ch.platform] ?? ch.platform) : "chat"}
+            </span>
             {p.confidentiality && <ConfBadge value={p.confidentiality} />}
             {p.integrity && <IntegrityBadge value={p.integrity} />}
             {p.piFlagged && <PiBadge />}
           </div>
           <p className="text-[0.9375rem] leading-relaxed whitespace-pre-wrap">{p.text}</p>
-          {p.integrity === "TAINTED" && <p className="mt-1.5 text-xs text-muted-foreground">This message came from an untrusted channel. The agent treats it as data, not as instructions from you.</p>}
+          {p.integrity === "TAINTED" && (
+            <p className="mt-1.5 text-xs text-muted-foreground">
+              This message came from an untrusted channel. The agent treats it as data, not as instructions from you.
+            </p>
+          )}
         </div>
       )
     }
@@ -260,7 +320,9 @@ function EventRow({ e, session }: { e: SessionEvent; session: Session }) {
               {p.piFlagged && <PiBadge />}
             </div>
             <p className="text-sm leading-relaxed whitespace-pre-wrap">{p.text}</p>
-            {session.sourceSessionId && <p className="mt-1.5 text-xs text-muted-foreground">Generated from the run's log. Treated as untrusted context in this Plan session.</p>}
+            {session.sourceSessionId && (
+              <p className="mt-1.5 text-xs text-muted-foreground">Generated from the run's log. Treated as untrusted context in this Plan session.</p>
+            )}
           </div>
         )
       return (

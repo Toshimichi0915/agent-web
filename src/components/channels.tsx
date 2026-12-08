@@ -1,14 +1,15 @@
+import { BellIcon, MoreHorizontalIcon, PencilIcon, PlusIcon, SendIcon, Trash2Icon, WebhookIcon } from "lucide-react"
 import * as React from "react"
 import { toast } from "sonner"
-import { BellIcon, MoreHorizontalIcon, PencilIcon, PlusIcon, SendIcon, Trash2Icon, WebhookIcon } from "lucide-react"
+
+import { EVENT_LABEL, EventsPicker, FieldBlock } from "@/components/editors"
+import { Callout, EmptyState, Pill, toastResult } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
-import { EVENT_LABEL, EventsPicker, FieldBlock } from "@/components/editors"
-import { Callout, EmptyState, Pill, toastResult } from "@/components/shared"
 import { ACTIONABLE_EVENTS, deleteChannel, saveChannel, setChannelEnabled } from "@/lib/actions"
 import { confirm, useDb } from "@/lib/store"
 import type { ID, NotificationChannel } from "@/lib/types"
@@ -22,7 +23,19 @@ function summarize(events: string[]) {
   return `${events.length} events`
 }
 
-function ChannelDialog({ open, onOpenChange, channel, ownerKind, ownerId }: { open: boolean; onOpenChange: (o: boolean) => void; channel: NotificationChannel | null; ownerKind: "user" | "workspace"; ownerId: ID }) {
+function ChannelDialog({
+  open,
+  onOpenChange,
+  channel,
+  ownerKind,
+  ownerId,
+}: {
+  open: boolean
+  onOpenChange: (o: boolean) => void
+  channel: NotificationChannel | null
+  ownerKind: "user" | "workspace"
+  ownerId: ID
+}) {
   const [kind, setKind] = React.useState<NotificationChannel["kind"]>("webhook")
   const [label, setLabel] = React.useState("")
   const [url, setUrl] = React.useState("")
@@ -49,7 +62,17 @@ function ChannelDialog({ open, onOpenChange, channel, ownerKind, ownerId }: { op
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
-    const r = saveChannel({ id: channel?.id ?? null, ownerKind, ownerId, kind, integrationId: channel?.integrationId ?? null, label, url, events, enabled: channel?.enabled ?? true })
+    const r = saveChannel({
+      id: channel?.id ?? null,
+      ownerKind,
+      ownerId,
+      kind,
+      integrationId: channel?.integrationId ?? null,
+      label,
+      url,
+      events,
+      enabled: channel?.enabled ?? true,
+    })
     if (!r.ok) return setError(r.error)
     toast.success(channel ? "Channel updated" : "Channel added")
     onOpenChange(false)
@@ -65,7 +88,11 @@ function ChannelDialog({ open, onOpenChange, channel, ownerKind, ownerId }: { op
         <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
           <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
             <div className="grid gap-4 sm:grid-cols-2">
-              <FieldBlock label="Type" htmlFor="ch-kind" hint={ownerKind === "workspace" ? "Workspaces deliver to webhooks. DMs are personal channels." : undefined}>
+              <FieldBlock
+                label="Type"
+                htmlFor="ch-kind"
+                hint={ownerKind === "workspace" ? "Workspaces deliver to webhooks. DMs are personal channels." : undefined}
+              >
                 <Select value={kind} onValueChange={(v) => changeKind(v as NotificationChannel["kind"])} disabled={!!channel || ownerKind === "workspace"}>
                   <SelectTrigger id="ch-kind" className="w-full">
                     <SelectValue />
@@ -83,7 +110,14 @@ function ChannelDialog({ open, onOpenChange, channel, ownerKind, ownerId }: { op
             </div>
             {kind === "webhook" ? (
               <FieldBlock label="Webhook URL" htmlFor="ch-url" hint="hortus sends a JSON POST. Redirects are not followed.">
-                <Input id="ch-url" type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://hooks.example.com/hortus" className="font-mono text-[0.8125rem]" />
+                <Input
+                  id="ch-url"
+                  type="url"
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://hooks.example.com/hortus"
+                  className="font-mono text-[0.8125rem]"
+                />
               </FieldBlock>
             ) : (
               <Callout>Messages are sent to the {kind === "slack_dm" ? "Slack" : "Discord"} account a System Admin mapped to your user.</Callout>
@@ -111,13 +145,32 @@ function ChannelDialog({ open, onOpenChange, channel, ownerKind, ownerId }: { op
   )
 }
 
-export function ChannelsManager({ ownerKind, ownerId, canEdit = true, title, description }: { ownerKind: "user" | "workspace"; ownerId: ID; canEdit?: boolean; title: string; description: React.ReactNode }) {
+export function ChannelsManager({
+  ownerKind,
+  ownerId,
+  canEdit = true,
+  title,
+  description,
+}: {
+  ownerKind: "user" | "workspace"
+  ownerId: ID
+  canEdit?: boolean
+  title: string
+  description: React.ReactNode
+}) {
   const db = useDb()
   const [dlg, setDlg] = React.useState<{ open: boolean; channel: NotificationChannel | null }>({ open: false, channel: null })
   const items = db.notificationChannels.filter((c) => c.ownerKind === ownerKind && c.ownerId === ownerId)
 
   const remove = async (c: NotificationChannel) => {
-    if (await confirm({ title: `Remove “${c.label}”?`, description: "Notifications will no longer be delivered to this channel.", confirmText: "Remove channel", destructive: true })) {
+    if (
+      await confirm({
+        title: `Remove “${c.label}”?`,
+        description: "Notifications will no longer be delivered to this channel.",
+        confirmText: "Remove channel",
+        destructive: true,
+      })
+    ) {
       deleteChannel(c.id)
       toast.success("Channel removed")
     }
@@ -142,7 +195,9 @@ export function ChannelsManager({ ownerKind, ownerId, canEdit = true, title, des
         <ul className="divide-y rounded-xl border bg-card">
           {items.map((c) => (
             <li key={c.id} className="flex items-center gap-3 px-4 py-3">
-              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">{c.kind === "webhook" ? <WebhookIcon className="size-4" /> : <SendIcon className="size-4" />}</div>
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+                {c.kind === "webhook" ? <WebhookIcon className="size-4" /> : <SendIcon className="size-4" />}
+              </div>
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-sm font-medium">{c.label}</span>

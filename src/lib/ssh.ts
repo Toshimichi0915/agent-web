@@ -17,8 +17,7 @@ export const KEY_TYPE_LABEL: Record<string, string> = {
   "sk-ecdsa-sha2-nistp256@openssh.com": "Security key (ECDSA)",
 }
 
-const DAMAGED =
-  "The key is incomplete or damaged. Copy the whole line from your .pub file."
+const DAMAGED = "The key is incomplete or damaged. Copy the whole line from your .pub file."
 
 export type ParsedKey = { type: string; blob: Uint8Array; comment: string }
 
@@ -37,31 +36,24 @@ function rsaBits(blob: Uint8Array): number {
   if (!n) return 0
   let bytes = n[0]
   while (bytes.length && bytes[0] === 0) bytes = bytes.subarray(1)
-  return bytes.length
-    ? (bytes.length - 1) * 8 + Math.floor(Math.log2(bytes[0])) + 1
-    : 0
+  return bytes.length ? (bytes.length - 1) * 8 + Math.floor(Math.log2(bytes[0])) + 1 : 0
 }
 
 /** Validates one line in OpenSSH public key format (the contents of a .pub file). */
-export function parsePublicKey(
-  text: string
-): { ok: true; key: ParsedKey } | { ok: false; error: string } {
+export function parsePublicKey(text: string): { ok: true; key: ParsedKey } | { ok: false; error: string } {
   const line = text.trim()
   if (!line) return { ok: false, error: "Paste your public key." }
   if (/PRIVATE KEY/.test(line))
     return {
       ok: false,
-      error:
-        "That is a private key. Never share it. Paste the matching public key instead (the file ending in .pub).",
+      error: "That is a private key. Never share it. Paste the matching public key instead (the file ending in .pub).",
     }
-  if (line.includes("\n"))
-    return { ok: false, error: "Paste a single key on one line." }
+  if (line.includes("\n")) return { ok: false, error: "Paste a single key on one line." }
   const [type, b64 = "", ...rest] = line.split(/\s+/)
   if (type === "ssh-dss")
     return {
       ok: false,
-      error:
-        "DSA keys are no longer considered safe. Create an Ed25519 key with: ssh-keygen -t ed25519",
+      error: "DSA keys are no longer considered safe. Create an Ed25519 key with: ssh-keygen -t ed25519",
     }
   if (!(type in KEY_TYPE_LABEL))
     return {
@@ -77,30 +69,25 @@ export function parsePublicKey(
     return { ok: false, error: DAMAGED }
   }
   const embedded = readString(blob, 0)
-  if (!embedded || new TextDecoder().decode(embedded[0]) !== type)
-    return { ok: false, error: DAMAGED }
+  if (!embedded || new TextDecoder().decode(embedded[0]) !== type) return { ok: false, error: DAMAGED }
   if (type === "ssh-rsa" && rsaBits(blob) < 2048)
     return {
       ok: false,
-      error:
-        "RSA keys must be at least 2048 bits. Create an Ed25519 key instead with: ssh-keygen -t ed25519",
+      error: "RSA keys must be at least 2048 bits. Create an Ed25519 key instead with: ssh-keygen -t ed25519",
     }
   return { ok: true, key: { type, blob, comment: rest.join(" ") } }
 }
 
 /** OpenSSH-style SHA-256 fingerprint ("SHA256:" + unpadded base64). */
 export async function fingerprint(blob: Uint8Array): Promise<string> {
-  const digest = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", blob as BufferSource)
-  )
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", blob as BufferSource))
   return `SHA256:${btoa(String.fromCharCode(...digest)).replace(/=+$/, "")}`
 }
 
 /** Splits "host", "host:port", "[v6]:port" or a bare IPv6 address. */
 function splitHostPort(v: string): { host: string; port: number | null } {
   const bracket = /^\[(.+)\](?::(\d+))?$/.exec(v)
-  if (bracket)
-    return { host: bracket[1], port: bracket[2] ? Number(bracket[2]) : null }
+  if (bracket) return { host: bracket[1], port: bracket[2] ? Number(bracket[2]) : null }
   if ((v.match(/:/g) ?? []).length > 1) return { host: v, port: null } // bare IPv6
   const [host, port] = v.split(":")
   return { host, port: port ? Number(port) : null }
@@ -136,20 +123,14 @@ export function sshSnippets(db: Db, w: Workspace) {
   const ep = sshEndpoint(db)
   if (!ep) return null
   const bracketed = ep.host.includes(":") ? `[${ep.host}]` : ep.host // sftp needs [ ] around IPv6; ssh doesn't accept them
-  const portFlag = (flag: string) =>
-    ep.port === 22 ? "" : ` ${flag} ${ep.port}`
+  const portFlag = (flag: string) => (ep.port === 22 ? "" : ` ${flag} ${ep.port}`)
   const alias = sshAlias(w)
   return {
     alias,
     ssh: `ssh${portFlag("-p")} ${w.id}@${ep.host}`,
     sftp: `sftp${portFlag("-P")} ${w.id}@${bracketed}`,
     rsync: `rsync -av ./my-folder/ ${alias}:/workspace/my-folder/`,
-    config: [
-      `Host ${alias}`,
-      `  HostName ${ep.host}`,
-      ...(ep.port === 22 ? [] : [`  Port ${ep.port}`]),
-      `  User ${w.id}`,
-    ].join("\n"),
+    config: [`Host ${alias}`, `  HostName ${ep.host}`, ...(ep.port === 22 ? [] : [`  Port ${ep.port}`]), `  User ${w.id}`].join("\n"),
     vscode: `vscode://vscode-remote/ssh-remote+${alias}/workspace`,
   }
 }
@@ -161,38 +142,22 @@ function idleMsLeft(db: Db, v: SshSandbox): number {
   return Math.max(0, keepMs - (Date.now() - new Date(v.idleSince).getTime()))
 }
 
-export const idleMinutesLeft = (db: Db, v: SshSandbox) =>
-  Math.max(1, Math.ceil(idleMsLeft(db, v) / 60_000))
+export const idleMinutesLeft = (db: Db, v: SshSandbox) => Math.max(1, Math.ceil(idleMsLeft(db, v) / 60_000))
 
 /** SSH sandboxes still running: connected, or idle within the keep-alive window. */
-export function liveSshSandboxes(
-  db: Db,
-  filter?: (v: SshSandbox) => boolean
-): SshSandbox[] {
-  return db.sshSandboxes.filter(
-    (v) =>
-      (v.connections > 0 || idleMsLeft(db, v) > 0) && (!filter || filter(v))
-  )
+export function liveSshSandboxes(db: Db, filter?: (v: SshSandbox) => boolean): SshSandbox[] {
+  return db.sshSandboxes.filter((v) => (v.connections > 0 || idleMsLeft(db, v) > 0) && (!filter || filter(v)))
 }
 
 /** Usernames ("you" for the signed-in user) with an open SSH connection to a workspace. */
 export function sshConnectedUsers(db: Db, wid: ID): string[] {
   return db.sshSandboxes
     .filter((v) => v.workspaceId === wid && v.connections > 0)
-    .map((v) =>
-      v.userId === db.authUserId
-        ? "you"
-        : (db.users.find((u) => u.id === v.userId)?.username ?? "unknown")
-    )
+    .map((v) => (v.userId === db.authUserId ? "you" : (db.users.find((u) => u.id === v.userId)?.username ?? "unknown")))
 }
 
 /** Members manage their own SSH sandbox; Workspace Admins and System Admins manage everyone's. */
-export const canManageSshSandbox = (
-  db: Db,
-  me: User,
-  w: Workspace | undefined,
-  userId: ID
-) => userId === me.id || isSysAdmin(me) || isWorkspaceAdmin(db, me, w)
+export const canManageSshSandbox = (db: Db, me: User, w: Workspace | undefined, userId: ID) => userId === me.id || isSysAdmin(me) || isWorkspaceAdmin(db, me, w)
 
 /** Whether the user signed in, or confirmed their password or passkey, within REAUTH_WINDOW_MS. */
 export function recentlyAuthenticated(db: Db, userId: ID): boolean {
@@ -200,9 +165,7 @@ export function recentlyAuthenticated(db: Db, userId: ID): boolean {
   return !!at && Date.now() - new Date(at).getTime() < REAUTH_WINDOW_MS
 }
 
-export const sshHomesTotal = (w: Workspace) =>
-  Object.values(w.sshHomesMb).reduce((a, b) => a + b, 0)
+export const sshHomesTotal = (w: Workspace) => Object.values(w.sshHomesMb).reduce((a, b) => a + b, 0)
 
 /** Total disk used by a workspace, including members' SSH home folders. */
-export const diskUsedMb = (w: Workspace) =>
-  w.usageMb.workspace + w.usageMb.cache + w.usageMb.uploads + sshHomesTotal(w)
+export const diskUsedMb = (w: Workspace) => w.usageMb.workspace + w.usageMb.cache + w.usageMb.uploads + sshHomesTotal(w)

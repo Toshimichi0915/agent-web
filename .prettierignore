@@ -1,7 +1,4 @@
 node_modules/
-coverage/
-.pnpm-store/
+dist/
 pnpm-lock.yaml
-package-lock.json
-pnpm-lock.yaml
-yarn.lock
+*.md

@@ -1,24 +1,49 @@
+import {
+  FingerprintIcon,
+  LaptopIcon,
+  LogOutIcon,
+  MonitorIcon,
+  MoonIcon,
+  PencilIcon,
+  PlusIcon,
+  SettingsIcon,
+  SmartphoneIcon,
+  SunIcon,
+  Trash2Icon,
+  UserIcon,
+  UsersIcon,
+} from "lucide-react"
 import * as React from "react"
 import { Link, useNavigate } from "react-router"
-import { useTheme } from "@/lib/theme"
 import { toast } from "sonner"
-import { FingerprintIcon, LaptopIcon, LogOutIcon, MonitorIcon, MoonIcon, PencilIcon, PlusIcon, SettingsIcon, SmartphoneIcon, SunIcon, Trash2Icon, UserIcon, UsersIcon } from "lucide-react"
+
+import { ChannelsManager } from "@/components/channels"
+import { FieldBlock } from "@/components/editors"
+import { CredentialsManager, McpManager } from "@/components/resources"
+import { Callout, EmptyState, IconBtn, PageHeader, Pill, PLATFORM_NAME, Row, Rows, Section, toastResult } from "@/components/shared"
+import { SshKeysList } from "@/components/ssh"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
-import { ChannelsManager } from "@/components/channels"
-import { FieldBlock } from "@/components/editors"
-import { CredentialsManager, McpManager } from "@/components/resources"
-import { SshKeysList } from "@/components/ssh"
-import { Callout, EmptyState, IconBtn, PageHeader, Pill, Row, Rows, Section, toastResult, PLATFORM_NAME } from "@/components/shared"
-import { addPasskey, deleteWorkspace, logout, removePasskey, removePassword, renamePasskey, revokeConsoleSession, revokeOtherConsoleSessions, setPassword } from "@/lib/actions"
+import {
+  addPasskey,
+  deleteWorkspace,
+  logout,
+  removePasskey,
+  removePassword,
+  renamePasskey,
+  revokeConsoleSession,
+  revokeOtherConsoleSessions,
+  setPassword,
+} from "@/lib/actions"
 import { fullTime, mb, relTime } from "@/lib/format"
 import { isSysAdmin, isWorkspaceAdmin, myWorkspaces } from "@/lib/perms"
+import { diskUsedMb, sshEndpoint } from "@/lib/ssh"
 import { confirm, useDb, useMe } from "@/lib/store"
+import { useTheme } from "@/lib/theme"
 import type { Scope, Workspace } from "@/lib/types"
 import { openNewWorkspace } from "@/lib/ui"
-import { diskUsedMb, sshEndpoint } from "@/lib/ssh"
 import { cn } from "@/lib/utils"
 
 function Profile() {
@@ -35,7 +60,10 @@ function Profile() {
           <Row label="Username">
             <span className="font-mono text-sm">{me.username}</span>
           </Row>
-          <Row label="Role" description={isSysAdmin(me) ? "You can manage users, workspaces and system settings." : "Workspace-level roles are listed under Groups below."}>
+          <Row
+            label="Role"
+            description={isSysAdmin(me) ? "You can manage users, workspaces and system settings." : "Workspace-level roles are listed under Groups below."}
+          >
             <Pill>{isSysAdmin(me) ? "System Admin" : "Member"}</Pill>
           </Row>
           <Row label="Member since">
@@ -47,7 +75,11 @@ function Profile() {
       </Section>
       <Section title="Groups" description="Groups own shared workspaces. Group admins are Workspace Admins of every workspace the group owns.">
         {groups.length === 0 ? (
-          <EmptyState icon={<UsersIcon />} title="You're not in any group" description="A System Admin can add you to a group to share workspaces with your team." />
+          <EmptyState
+            icon={<UsersIcon />}
+            title="You're not in any group"
+            description="A System Admin can add you to a group to share workspaces with your team."
+          />
         ) : (
           <Rows>
             {groups.map((g) => {
@@ -62,7 +94,10 @@ function Profile() {
           </Rows>
         )}
       </Section>
-      <Section title="Linked chat accounts" description="Used to recognise you in Slack, Discord and GitHub triggers and to deliver direct-message notifications. A System Admin manages these mappings.">
+      <Section
+        title="Linked chat accounts"
+        description="Used to recognise you in Slack, Discord and GitHub triggers and to deliver direct-message notifications. A System Admin manages these mappings."
+      >
         {ids.length === 0 ? (
           <EmptyState icon={<UserIcon />} title="No linked accounts" description="Ask a System Admin to map your Slack, Discord or GitHub ID to your user." />
         ) : (
@@ -155,13 +190,21 @@ function Security() {
   const [pwOpen, setPwOpen] = React.useState(false)
   const [pk, setPk] = React.useState<{ open: boolean; id: string | null; name: string }>({ open: false, id: null, name: "" })
   const passkeys = db.passkeys.filter((p) => p.userId === me.id)
-  const sessions = db.consoleSessions.filter((c) => c.userId === me.id).sort((a, b) => Number(!!b.current) - Number(!!a.current) || b.lastSeen.localeCompare(a.lastSeen))
+  const sessions = db.consoleSessions
+    .filter((c) => c.userId === me.id)
+    .sort((a, b) => Number(!!b.current) - Number(!!a.current) || b.lastSeen.localeCompare(a.lastSeen))
   return (
     <>
-      <PageHeader title="Security" description="hortus signs you in with a password, a passkey, or both. There is no email recovery: if you lose every method, a System Admin must reset your password." />
+      <PageHeader
+        title="Security"
+        description="hortus signs you in with a password, a passkey, or both. There is no email recovery: if you lose every method, a System Admin must reset your password."
+      />
       <Section title="Password">
         <Rows>
-          <Row label={me.hasPassword ? "Password is set" : "No password"} description={me.hasPassword ? "Use a long, unique password." : "You sign in with passkeys only."}>
+          <Row
+            label={me.hasPassword ? "Password is set" : "No password"}
+            description={me.hasPassword ? "Use a long, unique password." : "You sign in with passkeys only."}
+          >
             <Button variant="outline" onClick={() => setPwOpen(true)}>
               {me.hasPassword ? "Change password" : "Set password"}
             </Button>
@@ -171,7 +214,16 @@ function Security() {
                 className="text-muted-foreground"
                 onClick={async () => {
                   if (!passkeys.length) return void toast.error("Add a passkey before removing your password.")
-                  if (await confirm({ title: "Remove your password?", description: "You'll sign in with passkeys only. Make sure you have more than one passkey, or a System Admin will need to reset your account if you lose it.", confirmText: "Remove password", destructive: true })) toastResult(removePassword(me.id), "Password removed")
+                  if (
+                    await confirm({
+                      title: "Remove your password?",
+                      description:
+                        "You'll sign in with passkeys only. Make sure you have more than one passkey, or a System Admin will need to reset your account if you lose it.",
+                      confirmText: "Remove password",
+                      destructive: true,
+                    })
+                  )
+                    toastResult(removePassword(me.id), "Password removed")
                 }}
               >
                 Remove
@@ -208,7 +260,15 @@ function Security() {
                 <IconBtn
                   label={`Remove ${p.device}`}
                   onClick={async () => {
-                    if (await confirm({ title: `Remove passkey “${p.device}”?`, description: "You will no longer be able to sign in with it.", confirmText: "Remove passkey", destructive: true })) toastResult(removePasskey(p.id), "Passkey removed")
+                    if (
+                      await confirm({
+                        title: `Remove passkey “${p.device}”?`,
+                        description: "You will no longer be able to sign in with it.",
+                        confirmText: "Remove passkey",
+                        destructive: true,
+                      })
+                    )
+                      toastResult(removePasskey(p.id), "Passkey removed")
                   }}
                 >
                   <Trash2Icon />
@@ -226,7 +286,13 @@ function Security() {
             <Button
               variant="outline"
               onClick={async () => {
-                if (await confirm({ title: "Sign out of all other browsers?", description: "Every Console session except this one is ended immediately.", confirmText: "Sign out others" })) {
+                if (
+                  await confirm({
+                    title: "Sign out of all other browsers?",
+                    description: "Every Console session except this one is ended immediately.",
+                    confirmText: "Sign out others",
+                  })
+                ) {
                   revokeOtherConsoleSessions(me.id)
                   toast.success("Signed out of other browsers")
                 }
@@ -240,7 +306,11 @@ function Security() {
         <ul className="divide-y rounded-xl border bg-card">
           {sessions.map((c) => (
             <li key={c.id} className="flex items-center gap-3 px-4 py-3">
-              {/iphone|android|mobile/i.test(c.device) ? <SmartphoneIcon className="size-4 shrink-0 text-muted-foreground" /> : <LaptopIcon className="size-4 shrink-0 text-muted-foreground" />}
+              {/iphone|android|mobile/i.test(c.device) ? (
+                <SmartphoneIcon className="size-4 shrink-0 text-muted-foreground" />
+              ) : (
+                <LaptopIcon className="size-4 shrink-0 text-muted-foreground" />
+              )}
               <div className="min-w-0 flex-1">
                 <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
                   {c.device} {c.current && <Pill tone="emerald">This browser</Pill>}
@@ -281,7 +351,11 @@ function Security() {
           >
             <DialogHeader>
               <DialogTitle>{pk.id ? "Rename passkey" : "Add a passkey"}</DialogTitle>
-              <DialogDescription>{pk.id ? "Give it a name you'll recognise." : "Name this passkey, then your browser will ask you to confirm with your fingerprint, face or security key."}</DialogDescription>
+              <DialogDescription>
+                {pk.id
+                  ? "Give it a name you'll recognise."
+                  : "Name this passkey, then your browser will ask you to confirm with your fingerprint, face or security key."}
+              </DialogDescription>
             </DialogHeader>
             <div className="py-4">
               <FieldBlock label="Name" htmlFor="pk-name">
@@ -308,7 +382,10 @@ function SshKeys() {
   const me = useMe()
   return (
     <>
-      <PageHeader title="SSH keys" description="Public keys you use to connect to your workspaces with SSH, SFTP or a code editor. Each workspace shows the exact command under SSH & SFTP." />
+      <PageHeader
+        title="SSH keys"
+        description="Public keys you use to connect to your workspaces with SSH, SFTP or a code editor. Each workspace shows the exact command under SSH & SFTP."
+      />
       {!sshEndpoint(db) && (
         <div className="mb-5">
           <Callout tone="amber">SSH is turned off on this hortus server, so these keys can't be used right now.</Callout>
@@ -317,7 +394,10 @@ function SshKeys() {
       <Section>
         <SshKeysList userId={me.id} />
       </Section>
-      <p className="text-xs text-muted-foreground">Deleting a key immediately disconnects every SSH connection that signed in with it. You may be asked for your password or passkey again before adding a key.</p>
+      <p className="text-xs text-muted-foreground">
+        Deleting a key immediately disconnects every SSH connection that signed in with it. You may be asked for your password or passkey again before adding a
+        key.
+      </p>
     </>
   )
 }
@@ -327,7 +407,10 @@ function Notifications() {
   const missing = (["slack", "discord"] as const).filter((p) => !me.externalIds[p])
   return (
     <>
-      <PageHeader title="Notifications" description="Everything that needs you shows up in your Console inbox. Add channels to also be notified outside the Console." />
+      <PageHeader
+        title="Notifications"
+        description="Everything that needs you shows up in your Console inbox. Add channels to also be notified outside the Console."
+      />
       <Section>
         <Rows>
           <Row label="Console inbox" description="Always on. Approvals, finished turns and failures from every workspace you belong to.">
@@ -337,8 +420,17 @@ function Notifications() {
           </Row>
         </Rows>
       </Section>
-      <ChannelsManager ownerKind="user" ownerId={me.id} title="Your channels" description="Direct messages and personal webhooks. New DM channels start with “Actionable events”, so routine replies don't page you." />
-      {missing.length > 0 && <Callout>{missing.map((p) => p[0].toUpperCase() + p.slice(1)).join(" and ")} DMs need a System Admin to link your chat account to your user first.</Callout>}
+      <ChannelsManager
+        ownerKind="user"
+        ownerId={me.id}
+        title="Your channels"
+        description="Direct messages and personal webhooks. New DM channels start with “Actionable events”, so routine replies don't page you."
+      />
+      {missing.length > 0 && (
+        <Callout>
+          {missing.map((p) => p[0].toUpperCase() + p.slice(1)).join(" and ")} DMs need a System Admin to link your chat account to your user first.
+        </Callout>
+      )}
     </>
   )
 }
@@ -356,8 +448,18 @@ function Appearance() {
       <Section title="Theme">
         <RadioGroup value={theme ?? "system"} onValueChange={setTheme} className="grid gap-3 sm:grid-cols-3" aria-label="Theme">
           {options.map((o) => (
-            <label key={o.v} htmlFor={`theme-${o.v}`} className="cursor-pointer rounded-xl border p-3 has-data-[state=checked]:border-foreground/50 has-data-[state=checked]:bg-muted/40">
-              <div className={cn("mb-3 flex h-20 items-end gap-1.5 overflow-hidden rounded-lg border p-2", o.v === "dark" ? "bg-neutral-900" : o.v === "light" ? "bg-white" : "bg-gradient-to-r from-white from-50% to-neutral-900 to-50%")} aria-hidden>
+            <label
+              key={o.v}
+              htmlFor={`theme-${o.v}`}
+              className="cursor-pointer rounded-xl border p-3 has-data-[state=checked]:border-foreground/50 has-data-[state=checked]:bg-muted/40"
+            >
+              <div
+                className={cn(
+                  "mb-3 flex h-20 items-end gap-1.5 overflow-hidden rounded-lg border p-2",
+                  o.v === "dark" ? "bg-neutral-900" : o.v === "light" ? "bg-white" : "bg-gradient-to-r from-white from-50% to-neutral-900 to-50%",
+                )}
+                aria-hidden
+              >
                 <span className={cn("h-full w-1/4 rounded", o.v === "dark" ? "bg-neutral-800" : "bg-neutral-100")} />
                 <span className="flex h-full flex-1 flex-col justify-end gap-1">
                   <span className={cn("ml-auto h-2.5 w-1/2 rounded-full", o.v === "light" ? "bg-neutral-200" : "bg-neutral-700")} />
@@ -385,7 +487,8 @@ export async function confirmDeleteWorkspace(db: ReturnType<typeof useDb>, w: Wo
     description: (
       <>
         <p>
-          All files ({mb(diskUsedMb(w))}), uploads, session history, logs{schedules ? `, ${schedules} schedule${schedules === 1 ? "" : "s"}` : ""} and settings of this workspace are permanently deleted.
+          All files ({mb(diskUsedMb(w))}), uploads, session history, logs{schedules ? `, ${schedules} schedule${schedules === 1 ? "" : "s"}` : ""} and settings
+          of this workspace are permanently deleted.
         </p>
         {active > 0 && (
           <p className="rounded-lg border border-rose-600/30 bg-rose-500/10 px-3 py-2 text-rose-900 dark:text-rose-200">
@@ -420,13 +523,17 @@ function Workspaces() {
     const sessions = db.sessions.filter((s) => s.workspaceId === w.id).length
     return (
       <li key={w.id} className="flex items-center gap-3 px-4 py-3">
-        <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">{w.ownerKind === "group" ? <UsersIcon className="size-4" /> : <UserIcon className="size-4" />}</div>
+        <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+          {w.ownerKind === "group" ? <UsersIcon className="size-4" /> : <UserIcon className="size-4" />}
+        </div>
         <div className="min-w-0 flex-1">
           <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
             <Link to={`/w/${w.id}`} className="truncate hover:underline">
               {w.name}
             </Link>
-            {w.ownerKind === "group" && <Pill tone={isWorkspaceAdmin(db, me, w) ? "sky" : "neutral"}>{isWorkspaceAdmin(db, me, w) ? "Workspace Admin" : "Member"}</Pill>}
+            {w.ownerKind === "group" && (
+              <Pill tone={isWorkspaceAdmin(db, me, w) ? "sky" : "neutral"}>{isWorkspaceAdmin(db, me, w) ? "Workspace Admin" : "Member"}</Pill>
+            )}
             {w.configInvalid && <Pill tone="amber">Needs setup</Pill>}
           </p>
           <p className="text-xs text-muted-foreground">
@@ -449,21 +556,40 @@ function Workspaces() {
   }
   return (
     <>
-      <PageHeader title="Workspaces" description="A workspace is an isolated folder with its own files, credentials and session history. Keep work that shouldn't share secrets in separate workspaces." />
+      <PageHeader
+        title="Workspaces"
+        description="A workspace is an isolated folder with its own files, credentials and session history. Keep work that shouldn't share secrets in separate workspaces."
+      />
       <Section
         title={`Personal workspaces (${personal.length} of ${max})`}
         description="Only you can use these."
         actions={
-          <Button onClick={() => openNewWorkspace()} disabled={personal.length >= max} title={personal.length >= max ? `You can have at most ${max} personal workspaces` : undefined}>
+          <Button
+            onClick={() => openNewWorkspace()}
+            disabled={personal.length >= max}
+            title={personal.length >= max ? `You can have at most ${max} personal workspaces` : undefined}
+          >
             <PlusIcon /> New workspace
           </Button>
         }
       >
-        {personal.length === 0 ? <EmptyState icon={<UserIcon />} title="No personal workspaces" description="Create one to start working with hortus on your own." /> : <ul className="divide-y rounded-xl border bg-card">{personal.map((w) => row(w, true))}</ul>}
+        {personal.length === 0 ? (
+          <EmptyState icon={<UserIcon />} title="No personal workspaces" description="Create one to start working with hortus on your own." />
+        ) : (
+          <ul className="divide-y rounded-xl border bg-card">{personal.map((w) => row(w, true))}</ul>
+        )}
         {personal.length >= max && <p className="mt-2 text-xs text-muted-foreground">You've reached the limit of {max}. Delete one to create another.</p>}
       </Section>
       <Section title="Group workspaces" description="Shared with everyone in the owning group. System Admins create and delete these.">
-        {group.length === 0 ? <EmptyState icon={<UsersIcon />} title="No group workspaces" description="You'll see shared workspaces here once a System Admin adds you to a group." /> : <ul className="divide-y rounded-xl border bg-card">{group.map((w) => row(w, false))}</ul>}
+        {group.length === 0 ? (
+          <EmptyState
+            icon={<UsersIcon />}
+            title="No group workspaces"
+            description="You'll see shared workspaces here once a System Admin adds you to a group."
+          />
+        ) : (
+          <ul className="divide-y rounded-xl border bg-card">{group.map((w) => row(w, false))}</ul>
+        )}
       </Section>
     </>
   )
@@ -486,15 +612,26 @@ export function AccountSection({ section }: { section: string }) {
     case "credentials":
       return (
         <>
-          <PageHeader title="Credentials" description="Your personal secrets. They can be enabled only on your personal workspaces, and a session can use them only after you approve it." />
-          <CredentialsManager filter={(c) => c.scope === scope} defaultScope={scope} title="Personal credentials" description="API keys and tokens, or a saved browser login for sites without an API." />
+          <PageHeader
+            title="Credentials"
+            description="Your personal secrets. They can be enabled only on your personal workspaces, and a session can use them only after you approve it."
+          />
+          <CredentialsManager
+            filter={(c) => c.scope === scope}
+            defaultScope={scope}
+            title="Personal credentials"
+            description="API keys and tokens, or a saved browser login for sites without an API."
+          />
           <Callout>Credentials shared with a team live in a group workspace: open its settings and choose “Team credentials & connectors”.</Callout>
         </>
       )
     case "mcp":
       return (
         <>
-          <PageHeader title="Connectors" description="Extra tools the agent can use in your personal workspaces. Connectors give the agent extra tools through a remote MCP server; their secrets never reach the agent." />
+          <PageHeader
+            title="Connectors"
+            description="Extra tools the agent can use in your personal workspaces. Connectors give the agent extra tools through a remote MCP server; their secrets never reach the agent."
+          />
           <McpManager filter={(m) => m.scope === scope} defaultScope={scope} title="Personal connectors" />
           <Callout>Connectors shared with a team live in a group workspace: open its settings and choose “Team credentials & connectors”.</Callout>
         </>

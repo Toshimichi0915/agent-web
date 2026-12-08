@@ -1,44 +1,67 @@
 // Mutations for the Console mock. Each action mirrors a Console API call and
 // reproduces the spec's validation (409 conflicts, clamps, revocation) in memory.
 import type { Draft } from "immer"
+
 import { nowIso, todayUtc, uid } from "./format"
-import { blpOk, envCollisions, groupName, isTerminal, resourceEligible, scopeLabel, whyIneligible, workspaceAdmins, workspaceMembers, scopeOwner } from "./perms"
 import { effectiveBaseUrl, isSearchProvider, isValidLlmProviderName, knownModelPrice, LLM_ROLE_LABELS, LLM_ROLES, parseBaseUrl, SUGGESTED_MODELS } from "./llm"
+import {
+  blpOk,
+  envCollisions,
+  groupName,
+  isTerminal,
+  resourceEligible,
+  scopeLabel,
+  scopeOwner,
+  whyIneligible,
+  workspaceAdmins,
+  workspaceMembers,
+} from "./perms"
 import { minIntervalMinutes } from "./rrule"
 import { diskUsedMb, fingerprint, liveSshSandboxes, MAX_SSH_KEYS, parsePublicKey, recentlyAuthenticated, sshConnectedUsers, sshEndpoint } from "./ssh"
 import { getDb, mutate } from "./store"
-import { cwdError, generateSubdomain, liveWebSandboxes, MAX_LOG_LINES, SITE_NAME_RE, siteUrl, subdomainError, webHostingOn, webOwnerProblem, webSandboxOf } from "./web"
-import type {
-  Credential,
-  Db,
-  Dof,
-  EventKind,
-  EventPayload,
-  EventType,
-  FsNode,
-  HortusConfig,
-  ID,
-  Integration,
-  LlmApi,
-  LlmEffort,
-  LlmRole,
-  McpServer,
-  ModelConfig,
-  NotificationChannel,
-  Platform,
-  ProviderModelOption,
-  Role,
-  Schedule,
-  Session,
-  SshSandbox,
-  TriggerChannel,
-  Upload,
-  WebLogLine,
-  WebSite,
-  WebSiteSpec,
-  Workspace,
+import {
+  EVENT_TYPES,
+  type Credential,
+  type Db,
+  type Dof,
+  type EventKind,
+  type EventPayload,
+  type EventType,
+  type FsNode,
+  type HortusConfig,
+  type ID,
+  type Integration,
+  type LlmApi,
+  type LlmEffort,
+  type LlmRole,
+  type McpServer,
+  type ModelConfig,
+  type NotificationChannel,
+  type Platform,
+  type ProviderModelOption,
+  type Role,
+  type Schedule,
+  type Session,
+  type SshSandbox,
+  type TriggerChannel,
+  type Upload,
+  type WebLogLine,
+  type WebSite,
+  type WebSiteSpec,
+  type Workspace,
 } from "./types"
-import { EVENT_TYPES } from "./types"
+import {
+  cwdError,
+  generateSubdomain,
+  liveWebSandboxes,
+  MAX_LOG_LINES,
+  SITE_NAME_RE,
+  siteUrl,
+  subdomainError,
+  webHostingOn,
+  webOwnerProblem,
+  webSandboxOf,
+} from "./web"
 
 export type Result<T = undefined> = { ok: true; value: T } | { ok: false; error: string }
 const ok = <T>(value: T): Result<T> => ({ ok: true, value })
@@ -121,20 +144,36 @@ function revokeFromSessions(db: D, workspaceId: ID, kind: "credential" | "mcp_se
       (a) =>
         a.sessionId === s.id &&
         a.status === "pending" &&
-        (a.payload.credentialIds?.includes(resourceId) || a.payload.mcpServerIds?.includes(resourceId) || a.payload.credentialId === resourceId || a.payload.mcpServerId === resourceId),
+        (a.payload.credentialIds?.includes(resourceId) ||
+          a.payload.mcpServerIds?.includes(resourceId) ||
+          a.payload.credentialId === resourceId ||
+          a.payload.mcpServerId === resourceId),
     )
     if (!used && !pendingRef) continue
     const label = kind === "credential" ? "Credential" : "Connector"
     if (s.mode === "execution" && used) {
-      abortSessionDraft(db, s, kind === "credential" ? "credential_revoked" : "resource_revoked", `${label} “${name}” was turned off for this workspace, so this session was stopped.`)
+      abortSessionDraft(
+        db,
+        s,
+        kind === "credential" ? "credential_revoked" : "resource_revoked",
+        `${label} “${name}” was turned off for this workspace, so this session was stopped.`,
+      )
     } else {
       const planCard = db.approvals.find((a) => a.sessionId === s.id && a.status === "pending" && a.kind === "plan_to_execution")
       if (planCard) {
-        abortSessionDraft(db, s, kind === "credential" ? "credential_revoked" : "resource_revoked", `${label} “${name}” was turned off for this workspace, so the plan waiting for approval was cancelled.`)
+        abortSessionDraft(
+          db,
+          s,
+          kind === "credential" ? "credential_revoked" : "resource_revoked",
+          `${label} “${name}” was turned off for this workspace, so the plan waiting for approval was cancelled.`,
+        )
       } else {
         voidPendingApprovals(db, s.id)
         closeUnanswered(db, s, "voided")
-        pushEvent(db, s, "system_notice", { text: `${label} “${name}” was turned off for this workspace, so the pending request was cancelled.`, tag: "revoked" })
+        pushEvent(db, s, "system_notice", {
+          text: `${label} “${name}” was turned off for this workspace, so the pending request was cancelled.`,
+          tag: "revoked",
+        })
         s.status = "waiting"
         continue
       }
@@ -157,23 +196,33 @@ export function revalidate(db: D) {
     for (const id of w.enabledCredentialIds) {
       const c = db.credentials.find((x) => x.id === id)!
       if (!resourceEligible(db, w, c)) {
-        reasons.push(`Credential “${c.name}” (${scopeOwner(db, c.scope)}) is turned on here, but this workspace can't use it any more. Turn it off under Data & access.`)
+        reasons.push(
+          `Credential “${c.name}” (${scopeOwner(db, c.scope)}) is turned on here, but this workspace can't use it any more. Turn it off under Data & access.`,
+        )
         revokeFromSessions(db, w.id, "credential", c.id, c.name)
       }
     }
     for (const id of w.enabledMcpServerIds) {
       const m = db.mcpServers.find((x) => x.id === id)!
       if (!resourceEligible(db, w, m)) {
-        reasons.push(`Connector “${m.name}” (${scopeOwner(db, m.scope)}) is turned on here, but this workspace can't use it any more. Turn it off under Data & access.`)
+        reasons.push(
+          `Connector “${m.name}” (${scopeOwner(db, m.scope)}) is turned on here, but this workspace can't use it any more. Turn it off under Data & access.`,
+        )
         revokeFromSessions(db, w.id, "mcp_server", m.id, m.name)
       }
     }
     for (const id of w.enabledDofIds) {
       const dof = db.dofs.find((x) => x.id === id)!
-      if (dof.kind !== "workspace_logs" && !blpOk(db, w, dof)) reasons.push(`Data source “${dof.name}” is private, and not every member of this workspace is on its access list. Turn it off under Data & access, or ask a System Admin to add the missing people.`)
+      if (dof.kind !== "workspace_logs" && !blpOk(db, w, dof))
+        reasons.push(
+          `Data source “${dof.name}” is private, and not every member of this workspace is on its access list. Turn it off under Data & access, or ask a System Admin to add the missing people.`,
+        )
     }
     for (const t of db.triggerChannels) {
-      if (t.workspaceId === w.id && !blpOk(db, w, t)) reasons.push(`Chat trigger “${t.name}” is linked here, but not every workspace member is allowed to read that channel. A System Admin must fix its access list or unlink it.`)
+      if (t.workspaceId === w.id && !blpOk(db, w, t))
+        reasons.push(
+          `Chat trigger “${t.name}” is linked here, but not every workspace member is allowed to read that channel. A System Admin must fix its access list or unlink it.`,
+        )
     }
     for (const sch of db.schedules) {
       if (sch.workspaceId !== w.id || !sch.enabled) continue
@@ -181,13 +230,15 @@ export function revalidate(db: D) {
         ...sch.credentialIds.filter((id) => !w.enabledCredentialIds.includes(id)),
         ...sch.mcpServerIds.filter((id) => !w.enabledMcpServerIds.includes(id)),
       ]
-      if (missing.length) reasons.push(`Schedule “${sch.name}” uses a credential or connector that is no longer turned on. Edit the schedule or turn it back on.`)
+      if (missing.length)
+        reasons.push(`Schedule “${sch.name}” uses a credential or connector that is no longer turned on. Edit the schedule or turn it back on.`)
     }
     revalidateWebApps(db, w)
     const wasInvalid = w.configInvalid
     w.configInvalid = reasons.length > 0
     w.configInvalidReason = reasons.length ? reasons.join("\n") : null
-    if (w.configInvalid && !wasInvalid) notify(db, workspaceAdmins(db, w), { workspaceId: w.id, sessionId: null, eventType: "workspace_config_invalid", title: w.name })
+    if (w.configInvalid && !wasInvalid)
+      notify(db, workspaceAdmins(db, w), { workspaceId: w.id, sessionId: null, eventType: "workspace_config_invalid", title: w.name })
   }
 }
 
@@ -270,7 +321,8 @@ export function removePasskey(id: ID): Result {
   const pk = db.passkeys.find((p) => p.id === id)
   if (!pk) return done()
   const u = db.users.find((x) => x.id === pk.userId)
-  if (u && !u.hasPassword && db.passkeys.filter((p) => p.userId === u.id).length <= 1) return fail("This is your only sign-in method. Set a password or add another passkey first.")
+  if (u && !u.hasPassword && db.passkeys.filter((p) => p.userId === u.id).length <= 1)
+    return fail("This is your only sign-in method. Set a password or add another passkey first.")
   mutate((d) => {
     d.passkeys = d.passkeys.filter((p) => p.id !== id)
   })
@@ -293,7 +345,11 @@ export function revokeOtherConsoleSessions(userId: ID) {
 
 export function setUserRole(userId: ID, role: Role): Result {
   const db = getDb()
-  if (role === "member" && db.users.filter((u) => u.role === "system_admin" && !u.disabled).length <= 1 && db.users.find((u) => u.id === userId)?.role === "system_admin")
+  if (
+    role === "member" &&
+    db.users.filter((u) => u.role === "system_admin" && !u.disabled).length <= 1 &&
+    db.users.find((u) => u.id === userId)?.role === "system_admin"
+  )
     return fail("At least one active System Admin is required.")
   mutate((d) => {
     const u = d.users.find((x) => x.id === userId)
@@ -306,7 +362,8 @@ export function setUserDisabled(userId: ID, disabled: boolean): Result {
   const db = getDb()
   const target = db.users.find((u) => u.id === userId)
   if (!target) return fail("User not found.")
-  if (disabled && target.role === "system_admin" && db.users.filter((u) => u.role === "system_admin" && !u.disabled).length <= 1) return fail("At least one active System Admin is required.")
+  if (disabled && target.role === "system_admin" && db.users.filter((u) => u.role === "system_admin" && !u.disabled).length <= 1)
+    return fail("At least one active System Admin is required.")
   mutate((d) => {
     const u = d.users.find((x) => x.id === userId)!
     u.disabled = disabled
@@ -372,7 +429,10 @@ export function setExternalId(userId: ID, platform: Platform, value: string): Re
 }
 
 export function createInvite(role: Role, days: number, createdBy: ID): string {
-  const hex = () => Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, "0")
+  const hex = () =>
+    Math.floor(Math.random() * 0xffffffff)
+      .toString(16)
+      .padStart(8, "0")
   const id = hex()
   const code = `${id}-${hex()}-${hex()}`
   mutate((db) => {
@@ -414,7 +474,8 @@ export function deleteGroup(gid: ID): Result {
   if (blockers.length) return fail(`Still in use by: ${blockers.join(", ")}.`)
   mutate((db) => {
     db.groups = db.groups.filter((g) => g.id !== gid)
-    const strip = <T extends { acl: { kind: string; id: ID }[] }>(items: T[]) => items.forEach((it) => (it.acl = it.acl.filter((p) => !(p.kind === "group" && p.id === gid))))
+    const strip = <T extends { acl: { kind: string; id: ID }[] }>(items: T[]) =>
+      items.forEach((it) => (it.acl = it.acl.filter((p) => !(p.kind === "group" && p.id === gid))))
     strip(db.dofs)
     strip(db.triggerChannels)
     strip(db.credentials)
@@ -444,7 +505,8 @@ export function removeGroupMember(gid: ID, userId: ID) {
     for (const w of db.workspaces) if (wids.includes(w.id)) delete w.sshHomesMb[userId]
     for (const s of db.sessions) {
       if (!wids.includes(s.workspaceId) || isTerminal(s) || s.currentActorUserId !== userId) continue
-      if (s.status === "running" || s.status === "queued") abortSessionDraft(db, s, "access_revoked", "The acting user was removed from the group. The session was aborted.")
+      if (s.status === "running" || s.status === "queued")
+        abortSessionDraft(db, s, "access_revoked", "The acting user was removed from the group. The session was aborted.")
       else {
         const planCard = db.approvals.find((a) => a.sessionId === s.id && a.status === "pending" && a.kind === "plan_to_execution")
         if (planCard) abortSessionDraft(db, s, "access_revoked", "The acting user was removed from the group; the pending plan approval was voided.")
@@ -527,7 +589,11 @@ const MOCK_MODELS: Record<string, ProviderModelOption[]> = {
   openai: [...new Set([...SUGGESTED_MODELS.openai_responses, "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "text-embedding-3-large"])].map((id) => ({ id })),
   openrouter: [
     ...SUGGESTED_MODELS.anthropic.slice(0, 4).map((id) => ({ id: `anthropic/${id}`, contextTokens: 200000, usdPerMtok: knownModelPrice(id) ?? undefined })),
-    ...["gpt-5.4", "gpt-5-mini", "gpt-4.1", "o4-mini"].map((id) => ({ id: `openai/${id}`, contextTokens: 400000, usdPerMtok: knownModelPrice(id) ?? undefined })),
+    ...["gpt-5.4", "gpt-5-mini", "gpt-4.1", "o4-mini"].map((id) => ({
+      id: `openai/${id}`,
+      contextTokens: 400000,
+      usdPerMtok: knownModelPrice(id) ?? undefined,
+    })),
     { id: "google/gemini-3-pro", contextTokens: 1048576, usdPerMtok: { input: 2, output: 12 } },
     { id: "google/gemini-3-flash", contextTokens: 1048576, usdPerMtok: { input: 0.3, output: 2.5 } },
     { id: "deepseek/deepseek-v3.2", contextTokens: 163840, usdPerMtok: { input: 0.27, output: 0.4 } },
@@ -557,12 +623,21 @@ export async function listProviderModels(name: string, signal?: AbortSignal): Pr
 export function updateModelRole(
   presetId: ID,
   role: LlmRole,
-  input: { provider: string; model: string; effort: LlmEffort | null; reasoning: boolean | null; maxTokens: number | null; contextTokens: number | null; usdPerMtok: { input: number; output: number } | null },
+  input: {
+    provider: string
+    model: string
+    effort: LlmEffort | null
+    reasoning: boolean | null
+    maxTokens: number | null
+    contextTokens: number | null
+    usdPerMtok: { input: number; output: number } | null
+  },
 ): Result {
   const provider = input.provider.trim()
   const model = input.model.trim()
   if (!provider || !model) return fail("Choose a provider and enter a model ID.")
-  if (!input.usdPerMtok && !knownModelPrice(model)) return fail(`No built-in price is known for “${model}”. Enter input and output prices (0 for local or free models).`)
+  if (!input.usdPerMtok && !knownModelPrice(model))
+    return fail(`No built-in price is known for “${model}”. Enter input and output prices (0 for local or free models).`)
   if (!getDb().config.model_presets.some((p) => p.id === presetId)) return fail("That preset no longer exists. Reload the page.")
   mutate((db) => {
     const m: ModelConfig = { provider, model }
@@ -668,8 +743,10 @@ export function saveIntegration(input: Pick<Integration, "name" | "platform" | "
   const db = getDb()
   const name = input.name.trim()
   if (!name) return fail("Enter a name.")
-  if (db.integrations.some((i) => i.platform === input.platform && i.id !== input.id)) return fail(`A ${input.platform} integration already exists (one per platform).`)
-  if (db.integrations.some((i) => i.name.toLowerCase() === name.toLowerCase() && i.id !== input.id)) return fail("An integration with that name already exists.")
+  if (db.integrations.some((i) => i.platform === input.platform && i.id !== input.id))
+    return fail(`A ${input.platform} integration already exists (one per platform).`)
+  if (db.integrations.some((i) => i.name.toLowerCase() === name.toLowerCase() && i.id !== input.id))
+    return fail("An integration with that name already exists.")
   mutate((d) => {
     const cur = d.integrations.find((i) => i.id === input.id)
     if (cur) Object.assign(cur, { name, config: input.config, updated: nowIso() })
@@ -709,7 +786,13 @@ export function setPaused(paused: boolean) {
 
 // ───────────────────────── workspaces ─────────────────────────
 
-export function createWorkspace(input: { name: string; ownerKind: "user" | "group"; ownerId: ID; bySysAdmin?: boolean; modelPresetId?: ID | null }): Result<ID> {
+export function createWorkspace(input: {
+  name: string
+  ownerKind: "user" | "group"
+  ownerId: ID
+  bySysAdmin?: boolean
+  modelPresetId?: ID | null
+}): Result<ID> {
   const db = getDb()
   const name = input.name.trim()
   if (!/^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,47}$/.test(name)) return fail("Use 1–48 letters, digits, spaces, dots, - or _.")
@@ -749,7 +832,21 @@ export function createWorkspace(input: { name: string; ownerKind: "user" | "grou
       files: { name: "workspace", type: "dir", children: [], modified: nowIso() },
       repos: [],
     })
-    d.dofs.push({ id: `d_logs_${id}`, name: `workspace-logs:${id}`, kind: "workspace_logs", ownerWorkspaceId: id, integrationId: null, confidentiality: "PRIVATE", integrity: "TAINTED", sourceConfig: "{}", tokenHint: null, lastSync: null, docCount: 0, acl: [], created: nowIso() })
+    d.dofs.push({
+      id: `d_logs_${id}`,
+      name: `workspace-logs:${id}`,
+      kind: "workspace_logs",
+      ownerWorkspaceId: id,
+      integrationId: null,
+      confidentiality: "PRIVATE",
+      integrity: "TAINTED",
+      sourceConfig: "{}",
+      tokenHint: null,
+      lastSync: null,
+      docCount: 0,
+      acl: [],
+      created: nowIso(),
+    })
   })
   return ok(id)
 }
@@ -811,12 +908,14 @@ export function deleteWorkspace(id: ID) {
 
 /** What turning a credential or connector off on a workspace would interrupt. */
 export function resourceUsage(db: Db, wid: ID, kind: "credential" | "mcp_server", rid: ID) {
-  const uses = (ids: { credentialIds?: ID[]; mcpServerIds?: ID[]; credentialId?: ID; mcpServerId?: ID }) => (kind === "credential" ? ids.credentialIds?.includes(rid) || ids.credentialId === rid : ids.mcpServerIds?.includes(rid) || ids.mcpServerId === rid)
+  const uses = (ids: { credentialIds?: ID[]; mcpServerIds?: ID[]; credentialId?: ID; mcpServerId?: ID }) =>
+    kind === "credential" ? ids.credentialIds?.includes(rid) || ids.credentialId === rid : ids.mcpServerIds?.includes(rid) || ids.mcpServerId === rid
   const sessions = db.sessions.filter(
     (s) =>
       s.workspaceId === wid &&
       !isTerminal(s) &&
-      ((kind === "credential" ? s.approvedCredentialIds : s.approvedMcpServerIds).includes(rid) || db.approvals.some((a) => a.sessionId === s.id && a.status === "pending" && uses(a.payload))),
+      ((kind === "credential" ? s.approvedCredentialIds : s.approvedMcpServerIds).includes(rid) ||
+        db.approvals.some((a) => a.sessionId === s.id && a.status === "pending" && uses(a.payload))),
   )
   const schedules = db.schedules.filter((x) => x.workspaceId === wid && (kind === "credential" ? x.credentialIds : x.mcpServerIds).includes(rid))
   const webSites = kind === "credential" ? db.webSites.filter((x) => x.workspaceId === wid && x.enabled && x.credentialIds.includes(rid)) : []
@@ -835,7 +934,8 @@ export function setResourceEnabled(wid: ID, kind: "dof" | "credential" | "mcp_se
     if (why) return fail(why)
     const enabledIds = kind === "credential" ? w.enabledCredentialIds : w.enabledMcpServerIds
     const clash = list.find((x) => x.id !== rid && enabledIds.includes(x.id) && x.name === res.name)
-    if (clash) return fail(`Another enabled ${kind === "credential" ? "credential" : "connector"} is already named “${res.name}” (${scopeLabel(db, clash.scope)}).`)
+    if (clash)
+      return fail(`Another enabled ${kind === "credential" ? "credential" : "connector"} is already named “${res.name}” (${scopeLabel(db, clash.scope)}).`)
   }
   if (enabled && kind === "dof") {
     const dof = db.dofs.find((x) => x.id === rid)
@@ -856,7 +956,8 @@ export function setResourceEnabled(wid: ID, kind: "dof" | "credential" | "mcp_se
 
 export function clearCache(wid: ID): Result {
   const db = getDb()
-  if (db.sessions.some((s) => s.workspaceId === wid && s.status === "running")) return fail("A session is running on this workspace. Interrupt it or wait for the turn to finish.")
+  if (db.sessions.some((s) => s.workspaceId === wid && s.status === "running"))
+    return fail("A session is running on this workspace. Interrupt it or wait for the turn to finish.")
   const connected = sshConnectedUsers(db, wid)
   if (connected.length) return fail(`Caches can't be cleared while someone is connected over SSH (${connected.join(", ")}). Try again after they disconnect.`)
   mutate((d) => {
@@ -949,7 +1050,9 @@ export function deleteUpload(id: ID) {
 
 const newToken = () => `hdt_${Array.from({ length: 4 }, () => Math.random().toString(36).slice(2, 10)).join("")}`
 
-export function saveDof(input: Omit<Dof, "id" | "created" | "lastSync" | "docCount" | "tokenHint" | "ownerWorkspaceId"> & { id: ID | null }): Result<{ id: ID; token: string | null }> {
+export function saveDof(
+  input: Omit<Dof, "id" | "created" | "lastSync" | "docCount" | "tokenHint" | "ownerWorkspaceId"> & { id: ID | null },
+): Result<{ id: ID; token: string | null }> {
   const db = getDb()
   const name = input.name.trim()
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$/.test(name)) return fail("Names use letters, digits, ., _, : or -.")
@@ -969,7 +1072,15 @@ export function saveDof(input: Omit<Dof, "id" | "created" | "lastSync" | "docCou
   const token = !input.id && input.kind === "push" ? newToken() : null
   mutate((d) => {
     const cur = d.dofs.find((x) => x.id === id)
-    const base = { name, kind: input.kind, integrationId: input.kind === "push" ? null : input.integrationId, confidentiality: input.confidentiality, integrity: input.integrity, sourceConfig: input.sourceConfig || "{}", acl: input.confidentiality === "PUBLIC" ? [] : input.acl }
+    const base = {
+      name,
+      kind: input.kind,
+      integrationId: input.kind === "push" ? null : input.integrationId,
+      confidentiality: input.confidentiality,
+      integrity: input.integrity,
+      sourceConfig: input.sourceConfig || "{}",
+      acl: input.confidentiality === "PUBLIC" ? [] : input.acl,
+    }
     if (cur) Object.assign(cur, base)
     else d.dofs.push({ id, ownerWorkspaceId: null, tokenHint: token ? token.slice(4, 12) : null, lastSync: null, docCount: 0, created: nowIso(), ...base })
     revalidate(d)
@@ -1012,17 +1123,29 @@ export function saveTriggerChannel(input: Omit<TriggerChannel, "id" | "created" 
   if (!integ) return fail("Choose an integration.")
   const ext = input.externalChannelId.trim()
   if (!ext) return fail("Enter the external channel ID.")
-  if (db.triggerChannels.some((t) => t.platform === integ.platform && t.externalChannelId === ext && t.id !== input.id)) return fail("That external channel is already registered.")
+  if (db.triggerChannels.some((t) => t.platform === integ.platform && t.externalChannelId === ext && t.id !== input.id))
+    return fail("That external channel is already registered.")
   if (input.confidentiality === "PRIVATE" && input.acl.length === 0) return fail("Private channels need at least one user or group on the access list.")
   const acl = input.confidentiality === "PUBLIC" ? [] : input.acl
   if (input.workspaceId) {
     const w = db.workspaces.find((x) => x.id === input.workspaceId)
     if (!w) return fail("Workspace not found.")
-    if (!blpOk(db, w, { confidentiality: input.confidentiality, acl })) return fail(`Cannot bind to “${w.name}”: not every workspace member is on this channel's access list.`)
+    if (!blpOk(db, w, { confidentiality: input.confidentiality, acl }))
+      return fail(`Cannot bind to “${w.name}”: not every workspace member is on this channel's access list.`)
   }
   mutate((d) => {
     const cur = d.triggerChannels.find((t) => t.id === input.id)
-    const base = { name, integrationId: integ.id, platform: integ.platform, externalChannelId: ext, confidentiality: input.confidentiality, integrity: input.integrity, triggerMode: input.triggerMode, workspaceId: input.workspaceId, acl }
+    const base = {
+      name,
+      integrationId: integ.id,
+      platform: integ.platform,
+      externalChannelId: ext,
+      confidentiality: input.confidentiality,
+      integrity: input.integrity,
+      triggerMode: input.triggerMode,
+      workspaceId: input.workspaceId,
+      acl,
+    }
     if (cur) Object.assign(cur, base)
     else d.triggerChannels.push({ id: uid("t"), created: nowIso(), ...base })
     revalidate(d)
@@ -1048,12 +1171,14 @@ export function saveCredential(input: Omit<Credential, "id" | "created" | "updat
   const db = getDb()
   const name = input.name.trim()
   if (!/^[a-zA-Z0-9_-]+$/.test(name)) return fail("Names may only contain letters, digits, - and _.")
-  if (db.credentials.some((c) => c.scope === input.scope && c.name === name && c.id !== input.id)) return fail(`A credential named “${name}” already exists in ${scopeLabel(db, input.scope)}.`)
+  if (db.credentials.some((c) => c.scope === input.scope && c.name === name && c.id !== input.id))
+    return fail(`A credential named “${name}” already exists in ${scopeLabel(db, input.scope)}.`)
   if (input.kind === "env") {
     if (!input.env.length) return fail("Add at least one environment variable.")
     const seen = new Set<string>()
     for (const e of input.env) {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(e.key)) return fail(`“${e.key || "(empty)"}” is not a valid variable name. Use letters, digits and _ and do not start with a digit.`)
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(e.key))
+        return fail(`“${e.key || "(empty)"}” is not a valid variable name. Use letters, digits and _ and do not start with a digit.`)
       if (seen.has(e.key)) return fail(`Duplicate key ${e.key}.`)
       seen.add(e.key)
     }
@@ -1067,9 +1192,15 @@ export function saveCredential(input: Omit<Credential, "id" | "created" | "updat
     }
     const groups: { label: string; ids: ID[] }[] = [
       ...db.schedules.filter((s) => s.enabled && s.credentialIds.includes(input.id!)).map((s) => ({ label: `schedule “${s.name}”`, ids: s.credentialIds })),
-      ...db.sessions.filter((s) => !isTerminal(s) && s.approvedCredentialIds.includes(input.id!)).map((s) => ({ label: `session “${s.title}”`, ids: s.approvedCredentialIds })),
-      ...db.approvals.filter((a) => a.status === "pending" && a.payload.credentialIds?.includes(input.id!)).map((a) => ({ label: "a pending approval", ids: a.payload.credentialIds! })),
-      ...db.approvals.filter((a) => a.status === "pending" && a.payload.site?.credentialIds.includes(input.id!)).map((a) => ({ label: "a pending web app request", ids: a.payload.site!.credentialIds })),
+      ...db.sessions
+        .filter((s) => !isTerminal(s) && s.approvedCredentialIds.includes(input.id!))
+        .map((s) => ({ label: `session “${s.title}”`, ids: s.approvedCredentialIds })),
+      ...db.approvals
+        .filter((a) => a.status === "pending" && a.payload.credentialIds?.includes(input.id!))
+        .map((a) => ({ label: "a pending approval", ids: a.payload.credentialIds! })),
+      ...db.approvals
+        .filter((a) => a.status === "pending" && a.payload.site?.credentialIds.includes(input.id!))
+        .map((a) => ({ label: "a pending web app request", ids: a.payload.site!.credentialIds })),
       ...db.webSites.filter((x) => x.enabled && x.credentialIds.includes(input.id!)).map((x) => ({ label: `web app “${x.name}”`, ids: x.credentialIds })),
     ]
     for (const g of groups) {
@@ -1081,7 +1212,11 @@ export function saveCredential(input: Omit<Credential, "id" | "created" | "updat
   const id = input.id ?? uid("c")
   mutate((d) => {
     const cur = d.credentials.find((c) => c.id === id)
-    const base = { ...input, name, acl: input.confidentiality === "PUBLIC" || input.scope !== "global" ? (input.scope === "global" ? [] : input.acl) : input.acl }
+    const base = {
+      ...input,
+      name,
+      acl: input.confidentiality === "PUBLIC" || input.scope !== "global" ? (input.scope === "global" ? [] : input.acl) : input.acl,
+    }
     if (cur) Object.assign(cur, base, { id, updated: nowIso() })
     else d.credentials.push({ ...base, id, createdBy: userId, created: nowIso(), updated: nowIso() })
     revalidate(d)
@@ -1104,7 +1239,8 @@ export function saveMcpServer(input: Omit<McpServer, "id" | "created" | "updated
   const name = input.name.trim()
   if (!/^[a-zA-Z0-9_-]+$/.test(name)) return fail("Names may only contain letters, digits, - and _.")
   if (name.includes("__")) return fail("Names can't contain two underscores in a row.")
-  if (db.mcpServers.some((c) => c.scope === input.scope && c.name === name && c.id !== input.id)) return fail(`A connector named “${name}” already exists in ${scopeLabel(db, input.scope)}.`)
+  if (db.mcpServers.some((c) => c.scope === input.scope && c.name === name && c.id !== input.id))
+    return fail(`A connector named “${name}” already exists in ${scopeLabel(db, input.scope)}.`)
   let url = input.url.trim()
   if (!/^https?:\/\/[^/\s]+/i.test(url)) return fail("The URL must start with http:// or https:// and include a host.")
   url = url.replace(/^https?/i, (m) => m.toLowerCase())
@@ -1122,7 +1258,12 @@ export function saveMcpServer(input: Omit<McpServer, "id" | "created" | "updated
   const id = input.id ?? uid("m")
   mutate((d) => {
     const cur = d.mcpServers.find((c) => c.id === id)
-    const base = { ...input, name, url, acl: input.scope === "global" && input.confidentiality === "PRIVATE" ? input.acl : input.scope === "global" ? [] : input.acl }
+    const base = {
+      ...input,
+      name,
+      url,
+      acl: input.scope === "global" && input.confidentiality === "PRIVATE" ? input.acl : input.scope === "global" ? [] : input.acl,
+    }
     if (cur) Object.assign(cur, base, { id, updated: nowIso() })
     else d.mcpServers.push({ ...base, id, createdBy: userId, tools: ["search", "fetch"], created: nowIso(), updated: nowIso() })
     revalidate(d)
@@ -1142,7 +1283,10 @@ export function deleteMcpServer(id: ID) {
 
 // ───────────────────────── schedules ─────────────────────────
 
-export function validateSchedule(db: Db, input: Pick<Schedule, "workspaceId" | "name" | "mode" | "prompt" | "credentialIds" | "mcpServerIds" | "rrule" | "maxRuntimeMin">): string | null {
+export function validateSchedule(
+  db: Db,
+  input: Pick<Schedule, "workspaceId" | "name" | "mode" | "prompt" | "credentialIds" | "mcpServerIds" | "rrule" | "maxRuntimeMin">,
+): string | null {
   const w = db.workspaces.find((x) => x.id === input.workspaceId)
   if (!w) return "Workspace not found."
   if (!input.name.trim()) return "Enter a name."
@@ -1161,7 +1305,10 @@ export function validateSchedule(db: Db, input: Pick<Schedule, "workspaceId" | "
   return null
 }
 
-export function saveSchedule(input: Omit<Schedule, "id" | "created" | "activeSessionId" | "lastFireAt" | "createdBy"> & { id: ID | null }, userId: ID): Result<ID> {
+export function saveSchedule(
+  input: Omit<Schedule, "id" | "created" | "activeSessionId" | "lastFireAt" | "createdBy"> & { id: ID | null },
+  userId: ID,
+): Result<ID> {
   const err = validateSchedule(getDb(), input)
   if (err) return fail(err)
   const id = input.id ?? uid("sch")
@@ -1219,14 +1366,29 @@ export async function addSshKey(userId: ID, name: string, text: string): Promise
   const db = getDb()
   if (!recentlyAuthenticated(db, userId)) return fail("For your security, confirm your password or passkey again before adding a key.")
   if (!name.trim()) return fail("Give the key a name, such as the computer it's on.")
-  if (db.sshKeys.filter((k) => k.userId === userId).length >= MAX_SSH_KEYS) return fail(`You can have at most ${MAX_SSH_KEYS} SSH keys. Delete one you no longer use first.`)
+  if (db.sshKeys.filter((k) => k.userId === userId).length >= MAX_SSH_KEYS)
+    return fail(`You can have at most ${MAX_SSH_KEYS} SSH keys. Delete one you no longer use first.`)
   const parsed = parsePublicKey(text)
   if (!parsed.ok) return fail(parsed.error)
   const fp = await fingerprint(parsed.key.blob)
   const clash = getDb().sshKeys.find((k) => k.fingerprint === fp)
-  if (clash) return fail(clash.userId === userId ? `You already added this key as “${clash.name}”.` : "This key is already registered to another user. Each key can belong to only one person.")
+  if (clash)
+    return fail(
+      clash.userId === userId
+        ? `You already added this key as “${clash.name}”.`
+        : "This key is already registered to another user. Each key can belong to only one person.",
+    )
   mutate((d) => {
-    d.sshKeys.push({ id: uid("sk"), userId, name: name.trim(), type: parsed.key.type, publicKey: text.trim(), fingerprint: fp, created: nowIso(), lastUse: null })
+    d.sshKeys.push({
+      id: uid("sk"),
+      userId,
+      name: name.trim(),
+      type: parsed.key.type,
+      publicKey: text.trim(),
+      fingerprint: fp,
+      created: nowIso(),
+      lastUse: null,
+    })
   })
   return done()
 }
@@ -1265,11 +1427,20 @@ export function simulateSshConnect(wid: ID, userId: ID): Result {
   const mine = liveSshSandboxes(db, (v) => v.workspaceId === wid && v.userId === userId)[0]
   if (!mine) {
     if (diskUsedMb(w) >= w.quotaMb) return fail("This workspace is over its disk quota. Free up space before connecting.")
-    if (liveSshSandboxes(db, (v) => v.connections > 0).length >= db.config.vm.max_shell) return fail("All SSH sandboxes on this server are busy. Try again in a few minutes.")
+    if (liveSshSandboxes(db, (v) => v.connections > 0).length >= db.config.vm.max_shell)
+      return fail("All SSH sandboxes on this server are busy. Try again in a few minutes.")
   }
   mutate((d) => {
     d.sshSandboxes = liveSshSandboxes(d as Db).filter((v) => !(v.workspaceId === wid && v.userId === userId)) as Draft<SshSandbox>[]
-    d.sshSandboxes.push({ workspaceId: wid, userId, keyIds: [...new Set([...(mine?.keyIds ?? []), key.id])], remoteIp: "203.0.113.24", connections: (mine?.connections ?? 0) + 1, connectedAt: mine?.connections ? mine.connectedAt : nowIso(), idleSince: null })
+    d.sshSandboxes.push({
+      workspaceId: wid,
+      userId,
+      keyIds: [...new Set([...(mine?.keyIds ?? []), key.id])],
+      remoteIp: "203.0.113.24",
+      connections: (mine?.connections ?? 0) + 1,
+      connectedAt: mine?.connections ? mine.connectedAt : nowIso(),
+      idleSince: null,
+    })
     const k = d.sshKeys.find((x) => x.id === key.id)
     if (k) k.lastUse = nowIso()
     const dw = d.workspaces.find((x) => x.id === wid)
@@ -1297,7 +1468,10 @@ function appendLogs(site: Draft<WebSite>, lines: { stream?: WebLogLine["stream"]
 }
 
 function startupLines(site: WebSite): { text: string }[] {
-  return [{ text: `$ cd /workspace/${site.cwd === "." ? "" : site.cwd} && ${site.command}`.replace("/workspace/ &&", "/workspace &&") }, { text: `Listening on http://127.0.0.1:${site.port}` }]
+  return [
+    { text: `$ cd /workspace/${site.cwd === "." ? "" : site.cwd} && ${site.command}`.replace("/workspace/ &&", "/workspace &&") },
+    { text: `Listening on http://127.0.0.1:${site.port}` },
+  ]
 }
 
 /** Marks the sandbox (or one app) as running a moment after it was started. */
@@ -1391,7 +1565,8 @@ function webAdmission(db: Db, w: Workspace): string | null {
   if (vm && vm.status !== "stopped") return null
   if (db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb) return "The hortus server is low on disk space. Ask a System Admin to free some up."
   if (diskUsedMb(w) >= w.quotaMb) return "This workspace is over its disk quota. Free up space first."
-  if (liveWebSandboxes(db).length >= db.config.vm.max_web) return `All ${db.config.vm.max_web} web sandboxes on this server are in use by other workspaces. Ask a System Admin to raise the limit, or try again later.`
+  if (liveWebSandboxes(db).length >= db.config.vm.max_web)
+    return `All ${db.config.vm.max_web} web sandboxes on this server are in use by other workspaces. Ask a System Admin to raise the limit, or try again later.`
   return null
 }
 
@@ -1415,7 +1590,8 @@ export function validateSiteSpec(db: Db, wid: ID, spec: WebSiteSpec, id: ID | nu
   let subdomain = spec.subdomain.trim().toLowerCase()
   const subErr = subdomainError(subdomain)
   if (subErr) return fail(subErr)
-  if (subdomain && db.webSites.some((x) => x.id !== id && x.subdomain === subdomain)) return fail(`The address ${subdomain} is already taken on this server. Pick another one.`)
+  if (subdomain && db.webSites.some((x) => x.id !== id && x.subdomain === subdomain))
+    return fail(`The address ${subdomain} is already taken on this server. Pick another one.`)
   if (!subdomain) subdomain = generateSubdomain(db, name, id ?? undefined)
   if (!id && db.webSites.filter((x) => x.workspaceId === wid).length >= db.config.web.max_sites_per_workspace)
     return fail(`A workspace can have at most ${db.config.web.max_sites_per_workspace} web apps. Delete one first.`)
@@ -1438,7 +1614,8 @@ export function saveSite(wid: ID, id: ID | null, spec: WebSiteSpec, enabled: boo
   const db = getDb()
   const w = db.workspaces.find((x) => x.id === wid)
   if (!w) return fail("Workspace not found.")
-  if (!webHostingOn(db)) return fail("Web hosting is turned off on this hortus server, so apps can't be added or changed. You can still turn apps off or delete them.")
+  if (!webHostingOn(db))
+    return fail("Web hosting is turned off on this hortus server, so apps can't be added or changed. You can still turn apps off or delete them.")
   const v = validateSiteSpec(db, wid, spec, id)
   if (!v.ok) return v
   const cur = id ? db.webSites.find((x) => x.id === id) : undefined
@@ -1450,11 +1627,27 @@ export function saveSite(wid: ID, id: ID | null, spec: WebSiteSpec, enabled: boo
   const siteId = id ?? uid("web")
   mutate((d) => {
     let site = d.webSites.find((x) => x.id === siteId)
-    const restart = !!site && site.enabled && enabled && (site.port !== v.value.port || site.command !== v.value.command || site.cwd !== v.value.cwd || site.credentialIds.join() !== v.value.credentialIds.join())
+    const restart =
+      !!site &&
+      site.enabled &&
+      enabled &&
+      (site.port !== v.value.port || site.command !== v.value.command || site.cwd !== v.value.cwd || site.credentialIds.join() !== v.value.credentialIds.join())
     if (site?.enabled && !enabled) appendLogs(site, [{ text: "Stopped (app turned off)" }])
     if (site) Object.assign(site, v.value, { enabled, updated: nowIso(), ...(enabled ? { lastError: null } : {}) })
     else {
-      d.webSites.push({ ...v.value, id: siteId, workspaceId: wid, createdBy: userId, enabled, lastError: null, created: nowIso(), updated: nowIso(), process: "starting", exitCode: null, logs: [] })
+      d.webSites.push({
+        ...v.value,
+        id: siteId,
+        workspaceId: wid,
+        createdBy: userId,
+        enabled,
+        lastError: null,
+        created: nowIso(),
+        updated: nowIso(),
+        process: "starting",
+        exitCode: null,
+        logs: [],
+      })
       site = d.webSites[d.webSites.length - 1]
     }
     const vm = d.webSandboxes.find((x) => x.workspaceId === wid)
@@ -1581,7 +1774,13 @@ export function setWebHosting(domain: string | null) {
       for (const w of d.workspaces) {
         const vm = d.webSandboxes.find((v) => v.workspaceId === w.id)
         const anyOn = d.webSites.some((x) => x.workspaceId === w.id && x.enabled)
-        if (anyOn && (!vm || vm.status === "stopped" && (vm.error === "hosting_off" || !vm.error)) && !webOwnerProblem(d as Db, w as Workspace) && liveWebSandboxes(d as Db).length < d.config.vm.max_web) bootWebSandboxDraft(d, w.id)
+        if (
+          anyOn &&
+          (!vm || (vm.status === "stopped" && (vm.error === "hosting_off" || !vm.error))) &&
+          !webOwnerProblem(d as Db, w as Workspace) &&
+          liveWebSandboxes(d as Db).length < d.config.vm.max_web
+        )
+          bootWebSandboxDraft(d, w.id)
       }
     }
   })
@@ -1600,7 +1799,8 @@ export function markSiteRestartedDraft(db: D, id: ID) {
 export function simulateWebSandboxCrash(wid: ID) {
   mutate((d) => {
     stopWebSandboxDraft(d, wid, "vm_crash_loop", true)
-    for (const x of d.webSites) if (x.workspaceId === wid && x.enabled) appendLogs(x, [{ stream: "err", text: "Web sandbox crashed 5 times in 10 minutes and was stopped." }])
+    for (const x of d.webSites)
+      if (x.workspaceId === wid && x.enabled) appendLogs(x, [{ stream: "err", text: "Web sandbox crashed 5 times in 10 minutes and was stopped." }])
   })
 }
 
@@ -1611,7 +1811,11 @@ export function simulateSiteCrash(id: ID) {
     const w = site && d.workspaces.find((x) => x.id === site.workspaceId)
     if (!site || !w || !site.enabled) return
     bootTokens.delete(id)
-    for (let i = 1; i <= 5; i++) appendLogs(site, [{ stream: "err", text: `Error: Cannot find module './server'` }, { stream: "err", text: `Exited with code 1 — restarting in ${2 ** (i - 1)}s (${i} of 5)` }])
+    for (let i = 1; i <= 5; i++)
+      appendLogs(site, [
+        { stream: "err", text: `Error: Cannot find module './server'` },
+        { stream: "err", text: `Exited with code 1 — restarting in ${2 ** (i - 1)}s (${i} of 5)` },
+      ])
     appendLogs(site, [{ stream: "err", text: "Crashed 5 times in a row. Not restarting until someone restarts the app." }])
     site.process = "crash_loop"
     site.exitCode = 1
@@ -1622,7 +1826,19 @@ export function simulateSiteCrash(id: ID) {
 /** Turns an approved request_web_site into an app. Used by the approval flow. */
 export function createSiteFromApproval(db: D, wid: ID, spec: WebSiteSpec, userId: ID): ID {
   const id = uid("web")
-  db.webSites.push({ ...spec, id, workspaceId: wid, createdBy: userId, enabled: true, lastError: null, created: nowIso(), updated: nowIso(), process: "starting", exitCode: null, logs: [] })
+  db.webSites.push({
+    ...spec,
+    id,
+    workspaceId: wid,
+    createdBy: userId,
+    enabled: true,
+    lastError: null,
+    created: nowIso(),
+    updated: nowIso(),
+    process: "starting",
+    exitCode: null,
+    logs: [],
+  })
   const vm = db.webSandboxes.find((x) => x.workspaceId === wid)
   if (vm?.status === "running") finishStarting(wid, id)
   syncWebSandboxDraft(db, wid)
@@ -1634,7 +1850,8 @@ export function resumeWebSandboxes() {
   const db = getDb()
   for (const vm of db.webSandboxes) {
     if (vm.status === "starting") finishStarting(vm.workspaceId)
-    else if (vm.status === "running") for (const x of db.webSites) if (x.workspaceId === vm.workspaceId && x.enabled && x.process === "starting") finishStarting(vm.workspaceId, x.id)
+    else if (vm.status === "running")
+      for (const x of db.webSites) if (x.workspaceId === vm.workspaceId && x.enabled && x.process === "starting") finishStarting(vm.workspaceId, x.id)
   }
 }
 
@@ -1680,7 +1897,8 @@ export function saveChannel(input: Omit<NotificationChannel, "id"> & { id: ID | 
     if (!owner?.externalIds[platform]) return fail(`Your ${platform} user ID is not mapped yet. Ask a System Admin to map it.`)
   }
   mutate((d) => {
-    const integrationId = input.kind === "webhook" ? null : (d.integrations.find((i) => i.platform === (input.kind === "slack_dm" ? "slack" : "discord"))?.id ?? null)
+    const integrationId =
+      input.kind === "webhook" ? null : (d.integrations.find((i) => i.platform === (input.kind === "slack_dm" ? "slack" : "discord"))?.id ?? null)
     const base = { ...input, label: input.label.trim(), url: input.kind === "webhook" ? input.url.trim() : "", integrationId }
     const cur = d.notificationChannels.find((c) => c.id === input.id)
     if (cur) Object.assign(cur, base, { id: cur.id })

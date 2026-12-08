@@ -1,7 +1,47 @@
+import {
+  BlocksIcon,
+  CirclePauseIcon,
+  CirclePlayIcon,
+  CpuIcon,
+  DatabaseIcon,
+  GlobeIcon,
+  HashIcon,
+  KeyRoundIcon,
+  PencilIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  RotateCwIcon,
+  SettingsIcon,
+  SquareTerminalIcon,
+  TicketIcon,
+  Trash2Icon,
+  UserIcon,
+  UsersIcon,
+} from "lucide-react"
 import * as React from "react"
 import { Link } from "react-router"
 import { toast } from "sonner"
-import { BlocksIcon, CirclePauseIcon, CpuIcon, GlobeIcon, KeyRoundIcon, SquareTerminalIcon, CirclePlayIcon, DatabaseIcon, HashIcon, PencilIcon, PlusIcon, RefreshCwIcon, RotateCwIcon, SettingsIcon, TicketIcon, Trash2Icon, UserIcon, UsersIcon } from "lucide-react"
+
+import { AclEditor, CidrEditor, ConfidentialityField, DnsZoneEditor, FieldBlock, StringListEditor, validateCidr } from "@/components/editors"
+import { CredentialsManager, McpManager } from "@/components/resources"
+import {
+  Callout,
+  CommitInput,
+  ConfBadge,
+  CopyButton,
+  EmptyState,
+  IntegrityBadge,
+  Mono,
+  PageHeader,
+  Pill,
+  Row,
+  RowMenu,
+  Rows,
+  SecretInput,
+  Section,
+  toastResult,
+} from "@/components/shared"
+import { SshKeysList, SshSandboxesList } from "@/components/ssh"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -12,18 +52,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
-import { AclEditor, CidrEditor, ConfidentialityField, DnsZoneEditor, FieldBlock, StringListEditor, validateCidr } from "@/components/editors"
-import { CredentialsManager, McpManager } from "@/components/resources"
-import { SshKeysList, SshSandboxesList } from "@/components/ssh"
 import { WebSandboxesList } from "@/components/web"
-import { liveWebSandboxes, SUBDOMAIN_RE, webHostingOn } from "@/lib/web"
-import { defaultModelPreset, setWebHosting, workspaceModelPreset } from "@/lib/actions"
-import { modelDisplayName } from "@/lib/llm"
-import { Callout, CommitInput, ConfBadge, CopyButton, EmptyState, IntegrityBadge, Mono, PageHeader, Pill, Row, RowMenu, Rows, Section, SecretInput, toastResult } from "@/components/shared"
 import {
   addGroupMember,
   createInvite,
   createWorkspace,
+  defaultModelPreset,
   deleteDof,
   deleteGroup,
   deleteIntegration,
@@ -43,16 +77,35 @@ import {
   setPaused,
   setUserDisabled,
   setUserRole,
+  setWebHosting,
   syncDof,
   updateConfig,
+  workspaceModelPreset,
   type Result,
 } from "@/lib/actions"
-import { fullTime, mb, nowIso, relTime, usd, resetTime } from "@/lib/format"
+import { fullTime, mb, nowIso, relTime, resetTime, usd } from "@/lib/format"
+import { modelDisplayName } from "@/lib/llm"
 import { aclUsers, dailyUsage, groupName, ownerLabel, userName } from "@/lib/perms"
-import { confirm, useDb, useMe } from "@/lib/store"
-import type { Confidentiality, Dof, DofKind, Group, HortusConfig, ID, Integration, Integrity, Platform, Principal, Role, TriggerChannel, TriggerMode, User } from "@/lib/types"
 import { diskUsedMb, liveSshSandboxes, sshEndpoint } from "@/lib/ssh"
+import { confirm, useDb, useMe } from "@/lib/store"
+import type {
+  Confidentiality,
+  Dof,
+  DofKind,
+  Group,
+  HortusConfig,
+  ID,
+  Integration,
+  Integrity,
+  Platform,
+  Principal,
+  Role,
+  TriggerChannel,
+  TriggerMode,
+  User,
+} from "@/lib/types"
 import { cn } from "@/lib/utils"
+import { liveWebSandboxes, SUBDOMAIN_RE, webHostingOn } from "@/lib/web"
 import { confirmDeleteWorkspace } from "./account"
 import { AiModels } from "./providers"
 
@@ -63,15 +116,12 @@ const okResult: Result = { ok: true, value: undefined }
 const bad = (error: string): Result => ({ ok: false, error })
 
 function Restart() {
-  return (
-    <Pill title="The change is saved now and takes effect the next time the hortus server restarts.">Applies after restart</Pill>
-  )
+  return <Pill title="The change is saved now and takes effect the next time the hortus server restarts.">Applies after restart</Pill>
 }
 
 function aclText(db: ReturnType<typeof useDb>, acl: Principal[]) {
   return acl.map((p) => (p.kind === "group" ? groupName(db, p.id) : userName(db, p.id))).join(", ")
 }
-
 
 /** One-time secret reveal (invite codes, reset passwords, push tokens). */
 function RevealDialog({ data, onClose }: { data: { title: string; description: string; value: string; extra?: React.ReactNode } | null; onClose: () => void }) {
@@ -109,7 +159,10 @@ function Overview() {
   const lowDisk = db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb
   const sshOpen = liveSshSandboxes(db, (v) => v.connections > 0).length
   const webLive = liveWebSandboxes(db).length
-  const rows = db.usageDaily.filter((u) => u.bucket === "global").sort((a, b) => a.day.localeCompare(b.day)).slice(-14)
+  const rows = db.usageDaily
+    .filter((u) => u.bucket === "global")
+    .sort((a, b) => a.day.localeCompare(b.day))
+    .slice(-14)
   const max = Math.max(1, ...rows.map((r) => r.usd))
   const top = db.workspaces
     .map((w) => ({ w, usd: dailyUsage(db, `workspace:${w.id}`) }))
@@ -150,10 +203,21 @@ function Overview() {
       <PageHeader title="Overview" description="System status, spending and the global emergency stop." />
       <Section>
         <div className={cn("flex flex-wrap items-center gap-4 rounded-xl border bg-card p-4", db.paused && "border-amber-600/40 bg-amber-500/8")}>
-          <div className={cn("flex size-10 shrink-0 items-center justify-center rounded-full", db.paused ? "bg-amber-500/20 text-amber-800 dark:text-amber-300" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300")}>{db.paused ? <CirclePauseIcon className="size-5" /> : <CirclePlayIcon className="size-5" />}</div>
+          <div
+            className={cn(
+              "flex size-10 shrink-0 items-center justify-center rounded-full",
+              db.paused ? "bg-amber-500/20 text-amber-800 dark:text-amber-300" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+            )}
+          >
+            {db.paused ? <CirclePauseIcon className="size-5" /> : <CirclePlayIcon className="size-5" />}
+          </div>
           <div className="min-w-0 flex-1">
             <p className="text-sm font-semibold">{db.paused ? "hortus is paused" : "hortus is running"}</p>
-            <p className="text-sm text-muted-foreground">{db.paused ? "No model calls, sessions or scheduled runs can start until you resume." : "Pause to immediately stop all model calls across every workspace."}</p>
+            <p className="text-sm text-muted-foreground">
+              {db.paused
+                ? "No model calls, sessions or scheduled runs can start until you resume."
+                : "Pause to immediately stop all model calls across every workspace."}
+            </p>
           </div>
           <Button variant={db.paused ? "default" : "outline"} onClick={() => void toggle()}>
             {db.paused ? (
@@ -177,7 +241,12 @@ function Overview() {
             { k: "SSH sandboxes", v: `${sshOpen} of ${db.config.vm.max_shell}`, sub: sshEndpoint(db) ? "with open connections" : "SSH server is off" },
             { k: "Web sandboxes", v: `${webLive} of ${db.config.vm.max_web}`, sub: webHostingOn(db) ? "hosting web apps" : "web hosting is off" },
             { k: "Active users", v: String(db.users.filter((u) => !u.disabled).length), sub: `${db.workspaces.length} workspaces` },
-            { k: "Server free disk", v: mb(db.hostFreeDiskMb), sub: lowDisk ? "below the minimum — sessions can't start" : `minimum ${mb(db.config.workspaces.min_free_disk_mb)}`, warn: lowDisk },
+            {
+              k: "Server free disk",
+              v: mb(db.hostFreeDiskMb),
+              sub: lowDisk ? "below the minimum — sessions can't start" : `minimum ${mb(db.config.workspaces.min_free_disk_mb)}`,
+              warn: lowDisk,
+            },
           ].map((s) => (
             <div key={s.k} className={cn("rounded-xl border bg-card p-3.5", s.warn && "border-rose-600/40")}>
               <dt className="text-xs text-muted-foreground">{s.k}</dt>
@@ -203,7 +272,14 @@ function Overview() {
             </span>
             <span className="text-xs text-muted-foreground tabular-nums">{Math.round(pct)}%</span>
           </div>
-          <div className="mb-4 h-2 overflow-hidden rounded-full bg-muted" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label="Global daily budget used">
+          <div
+            className="mb-4 h-2 overflow-hidden rounded-full bg-muted"
+            role="progressbar"
+            aria-valuenow={Math.round(pct)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label="Global daily budget used"
+          >
             <div className={cn("h-full rounded-full", pct >= 100 ? "bg-rose-500" : pct >= 85 ? "bg-amber-500" : "bg-brand")} style={{ width: `${pct}%` }} />
           </div>
           <div className="flex h-24 items-end gap-1" role="img" aria-label={`Global daily spend for the last ${rows.length} days. Highest: ${usd(max)}.`}>
@@ -236,11 +312,17 @@ function Overview() {
         </div>
       </Section>
 
-      <Section title="SSH sandboxes" description="Private sandboxes of people working on a workspace through SSH, SFTP or a code editor. Idle ones shut down on their own after a few minutes.">
+      <Section
+        title="SSH sandboxes"
+        description="Private sandboxes of people working on a workspace through SSH, SFTP or a code editor. Idle ones shut down on their own after a few minutes."
+      >
         <SshSandboxesList />
       </Section>
 
-      <Section title="Web sandboxes" description="One per workspace that hosts web apps. They keep running until their apps are turned off or someone stops them.">
+      <Section
+        title="Web sandboxes"
+        description="One per workspace that hosts web apps. They keep running until their apps are turned off or someone stops them."
+      >
         <WebSandboxesList />
       </Section>
 
@@ -293,7 +375,9 @@ function ExternalIdsDialog({ user, onClose }: { user: User | null; onClose: () =
         >
           <DialogHeader>
             <DialogTitle>Linked chat accounts for {user?.username}</DialogTitle>
-            <DialogDescription>hortus uses these IDs to recognise the user in triggers and to send them direct messages. Leave a field empty to unlink.</DialogDescription>
+            <DialogDescription>
+              hortus uses these IDs to recognise the user in triggers and to send them direct messages. Leave a field empty to unlink.
+            </DialogDescription>
           </DialogHeader>
           <div className="grid gap-4 py-4">
             {(
@@ -304,7 +388,13 @@ function ExternalIdsDialog({ user, onClose }: { user: User | null; onClose: () =
               ] as const
             ).map(([p, label, ph]) => (
               <FieldBlock key={p} label={label} htmlFor={`ext-${p}`}>
-                <Input id={`ext-${p}`} value={vals[p]} placeholder={ph} onChange={(e) => (setVals((v) => ({ ...v, [p]: e.target.value })), setError(null))} className="font-mono text-[0.8125rem]" />
+                <Input
+                  id={`ext-${p}`}
+                  value={vals[p]}
+                  placeholder={ph}
+                  onChange={(e) => (setVals((v) => ({ ...v, [p]: e.target.value })), setError(null))}
+                  className="font-mono text-[0.8125rem]"
+                />
               </FieldBlock>
             ))}
             {error && <Callout tone="rose">{error}</Callout>}
@@ -339,7 +429,11 @@ function Users() {
             <p>They are signed out everywhere and can't sign in again until re-enabled.</p>
             <ul className="list-disc space-y-0.5 pl-5">
               <li>Sessions they are driving are aborted or handed back as “waiting”.</li>
-              {personal > 0 && <li>Sessions in their {personal} personal workspace{personal === 1 ? "" : "s"} are aborted.</li>}
+              {personal > 0 && (
+                <li>
+                  Sessions in their {personal} personal workspace{personal === 1 ? "" : "s"} are aborted.
+                </li>
+              )}
               <li>Their SSH connections are closed and their SSH keys stop working.</li>
               <li>Their pending approvals are voided. Their data is kept.</li>
             </ul>
@@ -352,12 +446,31 @@ function Users() {
       toastResult(setUserDisabled(u.id, true), `${u.username} disabled`)
   }
   const role = async (u: User, r: Role) => {
-    if (r === "system_admin" && !(await confirm({ title: `Make ${u.username} a System Admin?`, description: "System Admins can manage every user, workspace, credential and system setting.", confirmText: "Make System Admin" }))) return
+    if (
+      r === "system_admin" &&
+      !(await confirm({
+        title: `Make ${u.username} a System Admin?`,
+        description: "System Admins can manage every user, workspace, credential and system setting.",
+        confirmText: "Make System Admin",
+      }))
+    )
+      return
     toastResult(setUserRole(u.id, r), "Role updated")
   }
   const reset = async (u: User) => {
-    if (!(await confirm({ title: `Reset password for ${u.username}?`, description: "A temporary password is generated and all of their Console sessions are ended. Passkeys keep working.", confirmText: "Reset password" }))) return
-    setReveal({ title: "Temporary password", description: `Give this to ${u.username} over a trusted channel. They should change it after signing in.`, value: resetUserPassword(u.id) })
+    if (
+      !(await confirm({
+        title: `Reset password for ${u.username}?`,
+        description: "A temporary password is generated and all of their Console sessions are ended. Passkeys keep working.",
+        confirmText: "Reset password",
+      }))
+    )
+      return
+    setReveal({
+      title: "Temporary password",
+      description: `Give this to ${u.username} over a trusted channel. They should change it after signing in.`,
+      value: resetUserPassword(u.id),
+    })
   }
 
   return (
@@ -405,8 +518,18 @@ function Users() {
                       {ids.length ? ` · linked: ${ids.map((i) => PLATFORM_LABEL[i as Platform] ?? i).join(", ")}` : ""}
                     </p>
                   </TableCell>
-                  <TableCell className="hidden text-[0.8125rem] whitespace-normal md:table-cell">{groups.length ? groups.map((g) => `${g.name}${g.members.find((m) => m.userId === u.id)?.isAdmin ? " (admin)" : ""}`).join(", ") : <span className="text-muted-foreground">—</span>}</TableCell>
-                  <TableCell className="hidden text-[0.8125rem] lg:table-cell">{[u.hasPassword && "Password", pk > 0 && `${pk} passkey${pk === 1 ? "" : "s"}`, sk > 0 && `${sk} SSH key${sk === 1 ? "" : "s"}`].filter(Boolean).join(" + ") || "None"}</TableCell>
+                  <TableCell className="hidden text-[0.8125rem] whitespace-normal md:table-cell">
+                    {groups.length ? (
+                      groups.map((g) => `${g.name}${g.members.find((m) => m.userId === u.id)?.isAdmin ? " (admin)" : ""}`).join(", ")
+                    ) : (
+                      <span className="text-muted-foreground">—</span>
+                    )}
+                  </TableCell>
+                  <TableCell className="hidden text-[0.8125rem] lg:table-cell">
+                    {[u.hasPassword && "Password", pk > 0 && `${pk} passkey${pk === 1 ? "" : "s"}`, sk > 0 && `${sk} SSH key${sk === 1 ? "" : "s"}`]
+                      .filter(Boolean)
+                      .join(" + ") || "None"}
+                  </TableCell>
                   <TableCell>
                     <RowMenu label={`Actions for ${u.username}`}>
                       <DropdownMenuItem onSelect={() => setExt(u)}>
@@ -439,7 +562,9 @@ function Users() {
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>SSH keys of {keysOf?.username}</DialogTitle>
-            <DialogDescription>Delete a key if it may be lost or stolen. Every SSH connection that signed in with it is closed immediately. Only {keysOf?.username} can add keys.</DialogDescription>
+            <DialogDescription>
+              Delete a key if it may be lost or stolen. Every SSH connection that signed in with it is closed immediately. Only {keysOf?.username} can add keys.
+            </DialogDescription>
           </DialogHeader>
           {keysOf && <SshKeysList userId={keysOf.id} asAdmin />}
         </DialogContent>
@@ -485,7 +610,8 @@ function Invites() {
                     {expired && <Pill tone="amber">Expired</Pill>}
                   </p>
                   <p className="text-xs text-muted-foreground">
-                    Created {relTime(c.created)} by {userName(db, c.createdBy)} · {expired ? "expired" : "expires"} <span title={fullTime(c.expiresAt)}>{relTime(c.expiresAt)}</span>
+                    Created {relTime(c.created)} by {userName(db, c.createdBy)} · {expired ? "expired" : "expires"}{" "}
+                    <span title={fullTime(c.expiresAt)}>{relTime(c.expiresAt)}</span>
                   </p>
                 </div>
                 <Button
@@ -536,7 +662,11 @@ function Invites() {
                       ["system_admin", "System Admin", "Full control of this hortus instance"],
                     ] as const
                   ).map(([v, label, desc]) => (
-                    <label key={v} htmlFor={`inv-${v}`} className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50">
+                    <label
+                      key={v}
+                      htmlFor={`inv-${v}`}
+                      className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50"
+                    >
                       <RadioGroupItem id={`inv-${v}`} value={v} className="mt-0.5" />
                       <span>
                         <span className="font-medium">{label}</span>
@@ -568,7 +698,12 @@ function Invites() {
 
 function Groups() {
   const db = useDb()
-  const [name, setName] = React.useState<{ open: boolean; group: Group | null; value: string; error: string | null }>({ open: false, group: null, value: "", error: null })
+  const [name, setName] = React.useState<{ open: boolean; group: Group | null; value: string; error: string | null }>({
+    open: false,
+    group: null,
+    value: "",
+    error: null,
+  })
   const [adding, setAdding] = React.useState<Record<ID, string>>({})
 
   const remove = async (g: Group) => {
@@ -592,15 +727,27 @@ function Groups() {
       })
       return
     }
-    if (await confirm({ title: `Delete group “${g.name}”?`, description: "Its members lose access granted through this group, and it is removed from every access list. This cannot be undone.", confirmText: "Delete group", destructive: true })) toastResult(deleteGroup(g.id), "Group deleted")
+    if (
+      await confirm({
+        title: `Delete group “${g.name}”?`,
+        description: "Its members lose access granted through this group, and it is removed from every access list. This cannot be undone.",
+        confirmText: "Delete group",
+        destructive: true,
+      })
+    )
+      toastResult(deleteGroup(g.id), "Group deleted")
   }
   const addMember = async (g: Group, uid: ID) => {
     const who = userName(db, uid)
     const ws = db.workspaces.filter((w) => w.ownerKind === "group" && w.ownerId === g.id)
     // Private data sources and chat channels whose access list doesn't cover the new member.
     const broken = ws.flatMap((w) => [
-      ...db.dofs.filter((d) => w.enabledDofIds.includes(d.id) && d.kind !== "workspace_logs" && d.confidentiality === "PRIVATE" && !aclUsers(db, d.acl).has(uid)).map((d) => `data source “${d.name}” on ${w.name}`),
-      ...db.triggerChannels.filter((t) => t.workspaceId === w.id && t.confidentiality === "PRIVATE" && !aclUsers(db, t.acl).has(uid)).map((t) => `chat trigger “${t.name}” on ${w.name}`),
+      ...db.dofs
+        .filter((d) => w.enabledDofIds.includes(d.id) && d.kind !== "workspace_logs" && d.confidentiality === "PRIVATE" && !aclUsers(db, d.acl).has(uid))
+        .map((d) => `data source “${d.name}” on ${w.name}`),
+      ...db.triggerChannels
+        .filter((t) => t.workspaceId === w.id && t.confidentiality === "PRIVATE" && !aclUsers(db, t.acl).has(uid))
+        .map((t) => `chat trigger “${t.name}” on ${w.name}`),
     ])
     const ok = await confirm({
       title: `Add ${who} to ${g.name}?`,
@@ -658,7 +805,9 @@ function Groups() {
     if (
       await confirm({
         title: `Remove ${userName(db, uid)} from ${g.name}?`,
-        description: ws.length ? `They lose access to ${ws.join(", ")} immediately. Sessions they are driving there are aborted or handed back, and their pending approvals are voided.` : "They lose access granted through this group.",
+        description: ws.length
+          ? `They lose access to ${ws.join(", ")} immediately. Sessions they are driving there are aborted or handed back, and their pending approvals are voided.`
+          : "They lose access granted through this group.",
         confirmText: "Remove member",
         destructive: true,
       })
@@ -692,7 +841,8 @@ function Groups() {
                 <div className="min-w-0 flex-1">
                   <h2 className="text-sm font-semibold">{g.name}</h2>
                   <p className="truncate text-xs text-muted-foreground">
-                    {g.members.length} member{g.members.length === 1 ? "" : "s"} · {ws.length ? `owns ${ws.map((w) => w.name).join(", ")}` : "owns no workspaces"}
+                    {g.members.length} member{g.members.length === 1 ? "" : "s"} ·{" "}
+                    {ws.length ? `owns ${ws.map((w) => w.name).join(", ")}` : "owns no workspaces"}
                   </p>
                 </div>
                 <RowMenu label={`Actions for group ${g.name}`}>
@@ -728,7 +878,13 @@ function Groups() {
                         />
                         Admin
                       </label>
-                      <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-destructive" aria-label={`Remove ${u?.username} from ${g.name}`} onClick={() => void removeMember(g, m.userId)}>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-muted-foreground hover:text-destructive"
+                        aria-label={`Remove ${u?.username} from ${g.name}`}
+                        onClick={() => void removeMember(g, m.userId)}
+                      >
                         Remove
                       </Button>
                     </li>
@@ -779,11 +935,19 @@ function Groups() {
           >
             <DialogHeader>
               <DialogTitle>{name.group ? "Rename group" : "New group"}</DialogTitle>
-              <DialogDescription>{name.group ? "The new name appears everywhere the group is referenced." : "Add members after creating the group."}</DialogDescription>
+              <DialogDescription>
+                {name.group ? "The new name appears everywhere the group is referenced." : "Add members after creating the group."}
+              </DialogDescription>
             </DialogHeader>
             <div className="py-4">
               <FieldBlock label="Group name" htmlFor="group-name" error={name.error}>
-                <Input id="group-name" value={name.value} onChange={(e) => setName((s) => ({ ...s, value: e.target.value, error: null }))} placeholder="platform" autoFocus />
+                <Input
+                  id="group-name"
+                  value={name.value}
+                  onChange={(e) => setName((s) => ({ ...s, value: e.target.value, error: null }))}
+                  placeholder="platform"
+                  autoFocus
+                />
               </FieldBlock>
             </div>
             <DialogFooter>
@@ -861,15 +1025,19 @@ function AdminWorkspaces() {
                       {w.webAllowInternalEgress && <Pill>Web apps reach internal network</Pill>}
                     </div>
                     <p className="text-xs text-muted-foreground">
-                      {w.ownerKind === "group" ? `Group · ${ownerLabel(db, w)}` : `Personal · ${ownerLabel(db, w)}`} · Models: {workspaceModelPreset(db, w).name}
+                      {w.ownerKind === "group" ? `Group · ${ownerLabel(db, w)}` : `Personal · ${ownerLabel(db, w)}`} · Models:{" "}
+                      {workspaceModelPreset(db, w).name}
                       {w.modelPresetId ? "" : " (default)"}
                     </p>
                   </TableCell>
-                  <TableCell className={cn("hidden text-[0.8125rem] tabular-nums sm:table-cell", pct >= 85 && "font-medium text-amber-700 dark:text-amber-400")}>
+                  <TableCell
+                    className={cn("hidden text-[0.8125rem] tabular-nums sm:table-cell", pct >= 85 && "font-medium text-amber-700 dark:text-amber-400")}
+                  >
                     {mb(used)} of {mb(w.quotaMb)}
                   </TableCell>
                   <TableCell className="hidden text-[0.8125rem] tabular-nums md:table-cell">
-                    {usd(dailyUsage(db, `workspace:${w.id}`))} of {usd(w.dailyUsd)} <span className="text-muted-foreground">(ceiling {usd(w.maxDailyUsd)})</span>
+                    {usd(dailyUsage(db, `workspace:${w.id}`))} of {usd(w.dailyUsd)}{" "}
+                    <span className="text-muted-foreground">(ceiling {usd(w.maxDailyUsd)})</span>
                   </TableCell>
                   <TableCell>
                     <RowMenu label={`Actions for ${w.name}`}>
@@ -945,13 +1113,20 @@ function AdminWorkspaces() {
                   </label>
                 </RadioGroup>
               </FieldBlock>
-              <FieldBlock label={kind === "group" ? "Group" : "User"} htmlFor="aws-owner" hint={kind === "user" ? "System Admins may exceed the per-user limit of personal workspaces." : undefined}>
+              <FieldBlock
+                label={kind === "group" ? "Group" : "User"}
+                htmlFor="aws-owner"
+                hint={kind === "user" ? "System Admins may exceed the per-user limit of personal workspaces." : undefined}
+              >
                 <Select value={owner} onValueChange={(v) => (setOwner(v), setError(null))}>
                   <SelectTrigger id="aws-owner" className="w-full">
                     <SelectValue placeholder={kind === "group" ? "Choose a group…" : "Choose a user…"} />
                   </SelectTrigger>
                   <SelectContent>
-                    {(kind === "group" ? db.groups.map((g) => ({ id: g.id, label: g.name })) : db.users.filter((u) => !u.disabled).map((u) => ({ id: u.id, label: u.username }))).map((o) => (
+                    {(kind === "group"
+                      ? db.groups.map((g) => ({ id: g.id, label: g.name }))
+                      : db.users.filter((u) => !u.disabled).map((u) => ({ id: u.id, label: u.username }))
+                    ).map((o) => (
                       <SelectItem key={o.id} value={o.id}>
                         {o.label}
                       </SelectItem>
@@ -959,7 +1134,11 @@ function AdminWorkspaces() {
                   </SelectContent>
                 </Select>
               </FieldBlock>
-              <FieldBlock label="AI models" htmlFor="aws-preset" hint="The model preset this workspace uses. Workspace Admins can switch it later, except to presets only System Admins can assign.">
+              <FieldBlock
+                label="AI models"
+                htmlFor="aws-preset"
+                hint="The model preset this workspace uses. Workspace Admins can switch it later, except to presets only System Admins can assign."
+              >
                 <Select value={preset} onValueChange={setPreset}>
                   <SelectTrigger id="aws-preset" className="w-full">
                     <SelectValue />
@@ -1047,10 +1226,32 @@ function Integrations() {
   const remove = async (i: Integration) => {
     const blockers = integrationBlockers(db, i.id)
     if (blockers.length) {
-      await confirm({ title: `“${i.name}” is still in use`, description: <><p>Remove these first:</p><ul className="list-disc space-y-0.5 pl-5">{blockers.map((b) => <li key={b}>{b}</li>)}</ul></>, confirmText: "OK", cancelText: "Close" })
+      await confirm({
+        title: `“${i.name}” is still in use`,
+        description: (
+          <>
+            <p>Remove these first:</p>
+            <ul className="list-disc space-y-0.5 pl-5">
+              {blockers.map((b) => (
+                <li key={b}>{b}</li>
+              ))}
+            </ul>
+          </>
+        ),
+        confirmText: "OK",
+        cancelText: "Close",
+      })
       return
     }
-    if (await confirm({ title: `Disconnect “${i.name}”?`, description: "Its stored secrets are destroyed. Direct-message notification channels that use it are removed.", confirmText: "Disconnect", destructive: true })) toastResult(deleteIntegration(i.id), "Integration disconnected")
+    if (
+      await confirm({
+        title: `Disconnect “${i.name}”?`,
+        description: "Its stored secrets are destroyed. Direct-message notification channels that use it are removed.",
+        confirmText: "Disconnect",
+        destructive: true,
+      })
+    )
+      toastResult(deleteIntegration(i.id), "Integration disconnected")
   }
   return (
     <>
@@ -1058,7 +1259,11 @@ function Integrations() {
         title="Integrations"
         description="Connections to Slack, Discord and GitHub, used by data sources, chat triggers and direct-message notifications. One connection per platform."
         actions={
-          <Button onClick={() => setDlg({ open: true, item: null })} disabled={free.length === 0} title={free.length === 0 ? "All three platforms are already connected" : undefined}>
+          <Button
+            onClick={() => setDlg({ open: true, item: null })}
+            disabled={free.length === 0}
+            title={free.length === 0 ? "All three platforms are already connected" : undefined}
+          >
             <PlusIcon /> Connect
           </Button>
         }
@@ -1120,17 +1325,44 @@ function Integrations() {
                   </Select>
                 </FieldBlock>
                 <FieldBlock label="Name" htmlFor="int-name">
-                  <Input id="int-name" value={name} onChange={(e) => (setName(e.target.value), setError(null))} placeholder={`Acme ${PLATFORM_LABEL[platform]}`} />
+                  <Input
+                    id="int-name"
+                    value={name}
+                    onChange={(e) => (setName(e.target.value), setError(null))}
+                    placeholder={`Acme ${PLATFORM_LABEL[platform]}`}
+                  />
                 </FieldBlock>
               </div>
               {INTEGRATION_FIELDS[platform].map((f) => (
-                <FieldBlock key={f.key} label={f.label} htmlFor={`int-${f.key}`} hint={dlg.item && f.secret ? "Leave empty to keep the current value." : undefined}>
+                <FieldBlock
+                  key={f.key}
+                  label={f.label}
+                  htmlFor={`int-${f.key}`}
+                  hint={dlg.item && f.secret ? "Leave empty to keep the current value." : undefined}
+                >
                   {f.multiline ? (
-                    <Textarea id={`int-${f.key}`} rows={4} value={cfg[f.key] ?? ""} onChange={(e) => (setCfg((c) => ({ ...c, [f.key]: e.target.value })), setError(null))} className="font-mono text-xs" placeholder={dlg.item ? "•••• (unchanged)" : "-----BEGIN RSA PRIVATE KEY-----"} />
+                    <Textarea
+                      id={`int-${f.key}`}
+                      rows={4}
+                      value={cfg[f.key] ?? ""}
+                      onChange={(e) => (setCfg((c) => ({ ...c, [f.key]: e.target.value })), setError(null))}
+                      className="font-mono text-xs"
+                      placeholder={dlg.item ? "•••• (unchanged)" : "-----BEGIN RSA PRIVATE KEY-----"}
+                    />
                   ) : f.secret ? (
-                    <SecretInput id={`int-${f.key}`} value={cfg[f.key] ?? ""} onChange={(v) => (setCfg((c) => ({ ...c, [f.key]: v })), setError(null))} placeholder={dlg.item ? "•••• (unchanged)" : undefined} />
+                    <SecretInput
+                      id={`int-${f.key}`}
+                      value={cfg[f.key] ?? ""}
+                      onChange={(v) => (setCfg((c) => ({ ...c, [f.key]: v })), setError(null))}
+                      placeholder={dlg.item ? "•••• (unchanged)" : undefined}
+                    />
                   ) : (
-                    <Input id={`int-${f.key}`} value={cfg[f.key] ?? ""} onChange={(e) => (setCfg((c) => ({ ...c, [f.key]: e.target.value })), setError(null))} className="font-mono text-[0.8125rem]" />
+                    <Input
+                      id={`int-${f.key}`}
+                      value={cfg[f.key] ?? ""}
+                      onChange={(e) => (setCfg((c) => ({ ...c, [f.key]: e.target.value })), setError(null))}
+                      className="font-mono text-[0.8125rem]"
+                    />
                   )}
                 </FieldBlock>
               ))}
@@ -1160,7 +1392,11 @@ function IntegrityField({ value, onChange, idPrefix, cleanHint }: { value: Integ
           ["CLEAN", "Trusted", cleanHint],
         ] as const
       ).map(([v, label, desc]) => (
-        <label key={v} htmlFor={`${idPrefix}-${v}`} className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50">
+        <label
+          key={v}
+          htmlFor={`${idPrefix}-${v}`}
+          className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50"
+        >
           <RadioGroupItem id={`${idPrefix}-${v}`} value={v} className="mt-0.5" />
           <span>
             <span className="font-medium">{label}</span>
@@ -1204,7 +1440,13 @@ function SyncFields({ kind, value, onChange }: { kind: DofKind; value: string; o
       {!raw && kind === "github" && (
         <>
           <FieldBlock label="Repository" htmlFor="dof-repo" hint="In the form owner/name.">
-            <Input id="dof-repo" value={text("repo")} onChange={(e) => set({ repo: e.target.value })} placeholder="acme/api" className="font-mono text-[0.8125rem]" />
+            <Input
+              id="dof-repo"
+              value={text("repo")}
+              onChange={(e) => set({ repo: e.target.value })}
+              placeholder="acme/api"
+              className="font-mono text-[0.8125rem]"
+            />
           </FieldBlock>
           <FieldBlock label="What to include">
             <div className="flex flex-wrap gap-4">
@@ -1229,12 +1471,28 @@ function SyncFields({ kind, value, onChange }: { kind: DofKind; value: string; o
         </FieldBlock>
       )}
       {!raw && (kind === "slack" || kind === "discord") && (
-        <FieldBlock label="Channels to sync" hint={kind === "slack" ? "Add each channel's ID. In Slack: open the channel's details and copy the ID at the bottom (it starts with C)." : "Add each channel's ID. In Discord: right-click the channel and choose Copy Channel ID."}>
-          <StringListEditor label="Channel ID" placeholder={kind === "slack" ? "C0123456789" : "112233445566778899"} value={list("channels")} onChange={(v) => set({ channels: v })} />
+        <FieldBlock
+          label="Channels to sync"
+          hint={
+            kind === "slack"
+              ? "Add each channel's ID. In Slack: open the channel's details and copy the ID at the bottom (it starts with C)."
+              : "Add each channel's ID. In Discord: right-click the channel and choose Copy Channel ID."
+          }
+        >
+          <StringListEditor
+            label="Channel ID"
+            placeholder={kind === "slack" ? "C0123456789" : "112233445566778899"}
+            value={list("channels")}
+            onChange={(v) => set({ channels: v })}
+          />
         </FieldBlock>
       )}
       {raw && (
-        <FieldBlock label="Sync settings (JSON)" htmlFor="dof-src" hint="Channel IDs, repository names and other options. Secrets don't go here; they live in the integration.">
+        <FieldBlock
+          label="Sync settings (JSON)"
+          htmlFor="dof-src"
+          hint="Channel IDs, repository names and other options. Secrets don't go here; they live in the integration."
+        >
           <Textarea id="dof-src" rows={5} value={value} onChange={(e) => onChange(e.target.value)} className="font-mono text-xs" spellCheck={false} />
         </FieldBlock>
       )}
@@ -1279,18 +1537,45 @@ function Dofs() {
     const r = saveDof({ id: dlg.item?.id ?? null, name, kind, integrationId: integration, confidentiality: conf, integrity: integ, sourceConfig: source, acl })
     if (!r.ok) return setError(r.error)
     setDlg((s) => ({ ...s, open: false }))
-    if (r.value.token) setReveal({ title: "Push token", description: `Use this bearer token to push documents into “${name.trim()}”.`, value: r.value.token, extra: <p className="text-[0.8125rem] text-muted-foreground">POST <Mono>{db.config.console.base_url}/api/dofs/{r.value.id}/documents</Mono></p> })
+    if (r.value.token)
+      setReveal({
+        title: "Push token",
+        description: `Use this bearer token to push documents into “${name.trim()}”.`,
+        value: r.value.token,
+        extra: (
+          <p className="text-[0.8125rem] text-muted-foreground">
+            POST{" "}
+            <Mono>
+              {db.config.console.base_url}/api/dofs/{r.value.id}/documents
+            </Mono>
+          </p>
+        ),
+      })
     else toast.success(dlg.item ? "Data source updated" : "Data source created")
   }
   const remove = async (d: Dof) => {
     const ws = db.workspaces.filter((w) => w.enabledDofIds.includes(d.id)).map((w) => w.name)
-    if (await confirm({ title: `Delete data source “${d.name}”?`, description: `Its ${d.docCount.toLocaleString()} indexed documents are deleted.${ws.length ? ` It is removed from ${ws.join(", ")}.` : ""}`, confirmText: "Delete data source", destructive: true })) {
+    if (
+      await confirm({
+        title: `Delete data source “${d.name}”?`,
+        description: `Its ${d.docCount.toLocaleString()} indexed documents are deleted.${ws.length ? ` It is removed from ${ws.join(", ")}.` : ""}`,
+        confirmText: "Delete data source",
+        destructive: true,
+      })
+    ) {
       deleteDof(d.id)
       toast.success("Data source deleted")
     }
   }
   const rotate = async (d: Dof) => {
-    if (await confirm({ title: `Rotate the push token for “${d.name}”?`, description: "The current token stops working immediately. Update every system that pushes documents.", confirmText: "Rotate token" })) setReveal({ title: "New push token", description: `The old token for “${d.name}” no longer works.`, value: rotateDofToken(d.id) })
+    if (
+      await confirm({
+        title: `Rotate the push token for “${d.name}”?`,
+        description: "The current token stops working immediately. Update every system that pushes documents.",
+        confirmText: "Rotate token",
+      })
+    )
+      setReveal({ title: "New push token", description: `The old token for “${d.name}” no longer works.`, value: rotateDofToken(d.id) })
   }
 
   return (
@@ -1305,7 +1590,11 @@ function Dofs() {
         }
       />
       {items.length === 0 ? (
-        <EmptyState icon={<DatabaseIcon />} title="No data sources" description="Sync a Slack channel or GitHub repository, or push your own documents over HTTP." />
+        <EmptyState
+          icon={<DatabaseIcon />}
+          title="No data sources"
+          description="Sync a Slack channel or GitHub repository, or push your own documents over HTTP."
+        />
       ) : (
         <ul className="divide-y rounded-xl border bg-card">
           {items.map((d) => {
@@ -1323,10 +1612,16 @@ function Dofs() {
                     <IntegrityBadge value={d.integrity} />
                   </div>
                   <p className="mt-0.5 text-xs text-muted-foreground">
-                    {d.docCount.toLocaleString()} documents · {d.lastSync ? `${d.kind === "push" ? "last push" : "synced"} ${relTime(d.lastSync)}` : "no documents yet"} · {ws.length ? `enabled on ${ws.map((w) => w.name).join(", ")}` : "not enabled on any workspace"}
+                    {d.docCount.toLocaleString()} documents ·{" "}
+                    {d.lastSync ? `${d.kind === "push" ? "last push" : "synced"} ${relTime(d.lastSync)}` : "no documents yet"} ·{" "}
+                    {ws.length ? `enabled on ${ws.map((w) => w.name).join(", ")}` : "not enabled on any workspace"}
                   </p>
                   {d.confidentiality === "PRIVATE" && <p className="mt-0.5 text-xs text-muted-foreground">Access list: {aclText(db, d.acl) || "nobody"}</p>}
-                  {d.kind === "push" && d.tokenHint && <p className="mt-0.5 text-xs text-muted-foreground">Push token: <span className="font-mono">hdt_{d.tokenHint}…</span></p>}
+                  {d.kind === "push" && d.tokenHint && (
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Push token: <span className="font-mono">hdt_{d.tokenHint}…</span>
+                    </p>
+                  )}
                 </div>
                 <RowMenu label={`Actions for ${d.name}`}>
                   <DropdownMenuItem onSelect={() => setDlg({ open: true, item: d })}>
@@ -1356,7 +1651,9 @@ function Dofs() {
           })}
         </ul>
       )}
-      <p className="mt-2 text-xs text-muted-foreground">Every workspace also has a built-in private “workspace logs” source with summaries of its own past sessions.</p>
+      <p className="mt-2 text-xs text-muted-foreground">
+        Every workspace also has a built-in private “workspace logs” source with summaries of its own past sessions.
+      </p>
 
       <Dialog open={dlg.open} onOpenChange={(o) => setDlg((s) => ({ ...s, open: o }))}>
         <DialogContent className={DLG}>
@@ -1368,7 +1665,13 @@ function Dofs() {
             <div className={DLG_BODY}>
               <div className="grid gap-4 sm:grid-cols-2">
                 <FieldBlock label="Name" htmlFor="dof-name" hint="Shown to the agent, e.g. slack-eng-platform.">
-                  <Input id="dof-name" value={name} onChange={(e) => (setName(e.target.value), setError(null))} className="font-mono text-[0.8125rem]" placeholder="eng-handbook" />
+                  <Input
+                    id="dof-name"
+                    value={name}
+                    onChange={(e) => (setName(e.target.value), setError(null))}
+                    className="font-mono text-[0.8125rem]"
+                    placeholder="eng-handbook"
+                  />
                 </FieldBlock>
                 <FieldBlock label="Source" htmlFor="dof-kind" hint={dlg.item ? "The source type can't be changed." : undefined}>
                   <Select
@@ -1399,12 +1702,20 @@ function Dofs() {
                 <ConfidentialityField idPrefix="dof-conf" value={conf} onChange={setConf} />
               </FieldBlock>
               {conf === "PRIVATE" && (
-                <FieldBlock label="Access list" hint="A workspace can enable this source only if every one of its members is listed here (directly or through a group).">
+                <FieldBlock
+                  label="Access list"
+                  hint="A workspace can enable this source only if every one of its members is listed here (directly or through a group)."
+                >
                   <AclEditor value={acl} onChange={setAcl} />
                 </FieldBlock>
               )}
               <FieldBlock label="Content trust">
-                <IntegrityField idPrefix="dof-int" value={integ} onChange={setInteg} cleanHint="Only for content written exclusively by people you trust, such as a curated handbook" />
+                <IntegrityField
+                  idPrefix="dof-int"
+                  value={integ}
+                  onChange={setInteg}
+                  cleanHint="Only for content written exclusively by people you trust, such as a curated handbook"
+                />
               </FieldBlock>
               {error && <Callout tone="rose">{error}</Callout>}
             </div>
@@ -1456,13 +1767,30 @@ function Triggers() {
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
-    const r = saveTriggerChannel({ id: dlg.item?.id ?? null, name, integrationId, externalChannelId: ext, triggerMode: mode, confidentiality: conf, integrity: integ, acl, workspaceId: workspaceId === "none" ? null : workspaceId })
+    const r = saveTriggerChannel({
+      id: dlg.item?.id ?? null,
+      name,
+      integrationId,
+      externalChannelId: ext,
+      triggerMode: mode,
+      confidentiality: conf,
+      integrity: integ,
+      acl,
+      workspaceId: workspaceId === "none" ? null : workspaceId,
+    })
     if (!r.ok) return setError(r.error)
     toast.success(dlg.item ? "Chat trigger updated" : "Chat trigger added")
     setDlg((s) => ({ ...s, open: false }))
   }
   const remove = async (t: TriggerChannel) => {
-    if (await confirm({ title: `Delete chat trigger “${t.name}”?`, description: "Messages in this channel will no longer start sessions. Existing sessions are kept.", confirmText: "Delete", destructive: true })) {
+    if (
+      await confirm({
+        title: `Delete chat trigger “${t.name}”?`,
+        description: "Messages in this channel will no longer start sessions. Existing sessions are kept.",
+        confirmText: "Delete",
+        destructive: true,
+      })
+    ) {
       deleteTriggerChannel(t.id)
       toast.success("Chat trigger deleted")
     }
@@ -1474,7 +1802,11 @@ function Triggers() {
         title="Chat triggers"
         description="Chat channels and repositories where people can start a Plan session by messaging hortus. Each one starts sessions in a single workspace."
         actions={
-          <Button onClick={() => setDlg({ open: true, item: null })} disabled={db.integrations.length === 0} title={db.integrations.length === 0 ? "Connect an integration first" : undefined}>
+          <Button
+            onClick={() => setDlg({ open: true, item: null })}
+            disabled={db.integrations.length === 0}
+            title={db.integrations.length === 0 ? "Connect an integration first" : undefined}
+          >
             <PlusIcon /> New chat trigger
           </Button>
         }
@@ -1482,12 +1814,20 @@ function Triggers() {
       {db.integrations.length === 0 && (
         <div className="mb-4">
           <Callout>
-            Connect Slack, Discord or GitHub under <Link className="underline underline-offset-2" to="/settings/admin/integrations">Integrations</Link> first.
+            Connect Slack, Discord or GitHub under{" "}
+            <Link className="underline underline-offset-2" to="/settings/admin/integrations">
+              Integrations
+            </Link>{" "}
+            first.
           </Callout>
         </div>
       )}
       {db.triggerChannels.length === 0 ? (
-        <EmptyState icon={<HashIcon />} title="No chat triggers yet" description="Link a Slack or Discord channel or a GitHub repository so people can start sessions by messaging hortus." />
+        <EmptyState
+          icon={<HashIcon />}
+          title="No chat triggers yet"
+          description="Link a Slack or Discord channel or a GitHub repository so people can start sessions by messaging hortus."
+        />
       ) : (
         <ul className="divide-y rounded-xl border bg-card">
           {db.triggerChannels.map((t) => {
@@ -1506,7 +1846,8 @@ function Triggers() {
                     {!w && <Pill tone="amber">Not linked</Pill>}
                   </div>
                   <p className="mt-0.5 text-xs text-muted-foreground">
-                    <span className="font-mono">{t.externalChannelId}</span> · {TRIGGER_MODE[t.triggerMode].toLowerCase()} · {w ? `starts sessions in ${w.name}` : "link it to a workspace to turn it on"}
+                    <span className="font-mono">{t.externalChannelId}</span> · {TRIGGER_MODE[t.triggerMode].toLowerCase()} ·{" "}
+                    {w ? `starts sessions in ${w.name}` : "link it to a workspace to turn it on"}
                   </p>
                   {t.confidentiality === "PRIVATE" && <p className="mt-0.5 text-xs text-muted-foreground">Access list: {aclText(db, t.acl) || "nobody"}</p>}
                 </div>
@@ -1529,7 +1870,9 @@ function Triggers() {
         <DialogContent className={DLG}>
           <DialogHeader className="border-b px-5 py-4">
             <DialogTitle>{dlg.item ? `Edit ${dlg.item.name}` : "New chat trigger"}</DialogTitle>
-            <DialogDescription>Only people with a linked hortus account who are members of the workspace can start sessions. Bots are ignored.</DialogDescription>
+            <DialogDescription>
+              Only people with a linked hortus account who are members of the workspace can start sessions. Bots are ignored.
+            </DialogDescription>
           </DialogHeader>
           <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
             <div className={DLG_BODY}>
@@ -1578,9 +1921,18 @@ function Triggers() {
                 </FieldBlock>
               )}
               <FieldBlock label="Content trust">
-                <IntegrityField idPrefix="tc-int" value={integ} onChange={setInteg} cleanHint="Only if every person who can post here is trusted to instruct the agent" />
+                <IntegrityField
+                  idPrefix="tc-int"
+                  value={integ}
+                  onChange={setInteg}
+                  cleanHint="Only if every person who can post here is trusted to instruct the agent"
+                />
               </FieldBlock>
-              <FieldBlock label="Starts sessions in" htmlFor="tc-ws" hint="Every member of the workspace must be on the channel's access list. A channel can be linked to one workspace only.">
+              <FieldBlock
+                label="Starts sessions in"
+                htmlFor="tc-ws"
+                hint="Every member of the workspace must be on the channel's access list. A channel can be linked to one workspace only."
+              >
                 <Select value={workspaceId} onValueChange={(v) => (setWorkspaceId(v), setError(null))}>
                   <SelectTrigger id="tc-ws" className="w-full">
                     <SelectValue />
@@ -1612,7 +1964,31 @@ function Triggers() {
 
 // ───────────────────────── config sections ─────────────────────────
 
-function NumRow({ id, label, description, value, onSet, prefix, suffix, min = 0, max, integer = true, restart }: { id: string; label: string; description?: string; value: number; onSet: (c: HortusConfig, n: number) => void; prefix?: string; suffix?: string; min?: number; max?: number; integer?: boolean; restart?: boolean }) {
+function NumRow({
+  id,
+  label,
+  description,
+  value,
+  onSet,
+  prefix,
+  suffix,
+  min = 0,
+  max,
+  integer = true,
+  restart,
+}: {
+  id: string
+  label: string
+  description?: string
+  value: number
+  onSet: (c: HortusConfig, n: number) => void
+  prefix?: string
+  suffix?: string
+  min?: number
+  max?: number
+  integer?: boolean
+  restart?: boolean
+}) {
   return (
     <Row
       label={
@@ -1631,7 +2007,8 @@ function NumRow({ id, label, description, value, onSet, prefix, suffix, min = 0,
         value={value}
         onCommit={(v) => {
           const n = integer ? Math.floor(Number(v)) : Number(v)
-          if (!Number.isFinite(n) || n < min || (max !== undefined && n > max)) return bad(`Enter a number ${max !== undefined ? `between ${min} and ${max}` : `of at least ${min}`}.`)
+          if (!Number.isFinite(n) || n < min || (max !== undefined && n > max))
+            return bad(`Enter a number ${max !== undefined ? `between ${min} and ${max}` : `of at least ${min}`}.`)
           updateConfig((c) => onSet(c as HortusConfig, n))
           return okResult
         }}
@@ -1640,7 +2017,25 @@ function NumRow({ id, label, description, value, onSet, prefix, suffix, min = 0,
   )
 }
 
-function TextRow({ id, label, description, value, onSet, restart, allowEmpty, placeholder }: { id: string; label: string; description?: string; value: string; onSet: (c: HortusConfig, v: string) => void; restart?: boolean; allowEmpty?: boolean; placeholder?: string }) {
+function TextRow({
+  id,
+  label,
+  description,
+  value,
+  onSet,
+  restart,
+  allowEmpty,
+  placeholder,
+}: {
+  id: string
+  label: string
+  description?: string
+  value: string
+  onSet: (c: HortusConfig, v: string) => void
+  restart?: boolean
+  allowEmpty?: boolean
+  placeholder?: string
+}) {
   return (
     <Row
       label={
@@ -1651,7 +2046,14 @@ function TextRow({ id, label, description, value, onSet, restart, allowEmpty, pl
       htmlFor={id}
       description={description}
     >
-      <CommitInput id={id} value={value} allowEmpty={allowEmpty} placeholder={placeholder} className="[&_input]:font-mono [&_input]:text-[0.8125rem]" onCommit={(v) => updateConfig((c) => onSet(c as HortusConfig, v))} />
+      <CommitInput
+        id={id}
+        value={value}
+        allowEmpty={allowEmpty}
+        placeholder={placeholder}
+        className="[&_input]:font-mono [&_input]:text-[0.8125rem]"
+        onCommit={(v) => updateConfig((c) => onSet(c as HortusConfig, v))}
+      />
     </Row>
   )
 }
@@ -1664,7 +2066,10 @@ function AdminNetwork() {
   const saved = () => toast.success("Network rules updated. Running sessions are re-checked immediately.")
   return (
     <>
-      <PageHeader title="Network" description="What the agent's sandboxes can reach. By default they can use the public internet and nothing private. Changes here apply immediately, including to running sessions: connections that are no longer allowed are dropped." />
+      <PageHeader
+        title="Network"
+        description="What the agent's sandboxes can reach. By default they can use the public internet and nothing private. Changes here apply immediately, including to running sessions: connections that are no longer allowed are dropped."
+      />
       <Section title="How the rules combine" description="Rules are applied from top to bottom. A rule higher up always wins over the ones below it.">
         <ol className="divide-y rounded-xl border bg-card text-sm">
           {[
@@ -1693,24 +2098,51 @@ function AdminNetwork() {
           <Pill>this server's own addresses</Pill>
         </div>
       </Section>
-      <Section title="Blocked for everyone" description="Extra ranges no sandbox may ever reach. This list overrides every allow rule, so only add ranges that no workspace should be able to open up. Private ranges are already blocked by default and don't need to be listed.">
+      <Section
+        title="Blocked for everyone"
+        description="Extra ranges no sandbox may ever reach. This list overrides every allow rule, so only add ranges that no workspace should be able to open up. Private ranges are already blocked by default and don't need to be listed."
+      >
         <div className="rounded-xl border bg-card p-4">
-          <StringListEditor label="IP range to block" placeholder="10.50.0.0/16" value={n.egress_deny_cidrs} validate={(v) => validateCidr(v) ?? (n.egress_deny_cidrs.includes(v) ? "Already in the list." : null)} onChange={(v) => (updateConfig((c) => void (c.network.egress_deny_cidrs = v)), saved())} />
+          <StringListEditor
+            label="IP range to block"
+            placeholder="10.50.0.0/16"
+            value={n.egress_deny_cidrs}
+            validate={(v) => validateCidr(v) ?? (n.egress_deny_cidrs.includes(v) ? "Already in the list." : null)}
+            onChange={(v) => (updateConfig((c) => void (c.network.egress_deny_cidrs = v)), saved())}
+          />
           {n.egress_deny_cidrs.length === 0 && <p className="mt-2 text-xs text-muted-foreground">None. Only the built-in and default blocks apply.</p>}
         </div>
       </Section>
-      <Section title="Allowed for every workspace" description="Internal ranges that all workspaces may reach, optionally limited to ports. Anything in “Blocked for everyone” still wins. While any range is listed here, every Execution session on this instance gets automatic safety checks, so prefer per-workspace rules.">
+      <Section
+        title="Allowed for every workspace"
+        description="Internal ranges that all workspaces may reach, optionally limited to ports. Anything in “Blocked for everyone” still wins. While any range is listed here, every Execution session on this instance gets automatic safety checks, so prefer per-workspace rules."
+      >
         <div className="rounded-xl border bg-card p-4">
           <CidrEditor value={n.egress_allow_cidrs} onChange={(v) => (updateConfig((c) => void (c.network.egress_allow_cidrs = v)), saved())} />
-          {n.egress_allow_cidrs.length === 0 && <p className="mt-2 text-xs text-muted-foreground">None. Per-workspace exceptions are set in each workspace's Network settings.</p>}
+          {n.egress_allow_cidrs.length === 0 && (
+            <p className="mt-2 text-xs text-muted-foreground">None. Per-workspace exceptions are set in each workspace's Network settings.</p>
+          )}
         </div>
       </Section>
       <Section title="DNS" description="Sandboxes resolve names only through hortus. Direct DNS (port 53) is always blocked.">
         <div className="space-y-4 rounded-xl border bg-card p-4">
           <FieldBlock label="Public resolvers">
-            <StringListEditor label="Resolver address" placeholder="1.1.1.1:53" value={n.dns_resolvers} validate={(v) => (/^[0-9a-fA-F.:[\]]+$/.test(v) ? (n.dns_resolvers.includes(v) ? "Already in the list." : null) : "Enter an IP address, optionally with :port.")} onChange={(v) => (v.length === 0 ? void toast.error("Keep at least one resolver.") : (updateConfig((c) => void (c.network.dns_resolvers = v)), saved()))} />
+            <StringListEditor
+              label="Resolver address"
+              placeholder="1.1.1.1:53"
+              value={n.dns_resolvers}
+              validate={(v) =>
+                /^[0-9a-fA-F.:[\]]+$/.test(v) ? (n.dns_resolvers.includes(v) ? "Already in the list." : null) : "Enter an IP address, optionally with :port."
+              }
+              onChange={(v) =>
+                v.length === 0 ? void toast.error("Keep at least one resolver.") : (updateConfig((c) => void (c.network.dns_resolvers = v)), saved())
+              }
+            />
           </FieldBlock>
-          <FieldBlock label="Internal domain names" hint="Names under these domains are looked up on your internal network. Results still have to pass the allow rules above.">
+          <FieldBlock
+            label="Internal domain names"
+            hint="Names under these domains are looked up on your internal network. Results still have to pass the allow rules above."
+          >
             <DnsZoneEditor value={n.internal_dns_zones} onChange={(v) => (updateConfig((c) => void (c.network.internal_dns_zones = v)), saved())} />
           </FieldBlock>
         </div>
@@ -1727,23 +2159,106 @@ function Limits() {
       <PageHeader title="Budgets & limits" description="Instance-wide spending caps and the defaults that new workspaces and sessions start with." />
       <Section title="Spending" description={`Budgets reset every day at ${resetTime()}.`}>
         <Rows>
-          <NumRow id="l-global" label="Global daily budget" description="Hard cap across every workspace. When reached, all model calls stop until the reset. Applies immediately." prefix="$" suffix="/ day" value={l.global_daily_usd} min={1} integer={false} onSet={(c, n) => (c.limits.global_daily_usd = n)} />
-          <NumRow id="l-ws" label="Default workspace daily budget" description="Starting budget and ceiling for newly created workspaces." prefix="$" suffix="/ day" value={l.default_workspace_daily_usd} min={1} integer={false} restart onSet={(c, n) => (c.limits.default_workspace_daily_usd = n)} />
-          <NumRow id="l-sess" label="Default session budget" description="Used when a workspace has no default of its own." prefix="$" value={l.default_session_usd} min={0.1} integer={false} restart onSet={(c, n) => (c.limits.default_session_usd = n)} />
+          <NumRow
+            id="l-global"
+            label="Global daily budget"
+            description="Hard cap across every workspace. When reached, all model calls stop until the reset. Applies immediately."
+            prefix="$"
+            suffix="/ day"
+            value={l.global_daily_usd}
+            min={1}
+            integer={false}
+            onSet={(c, n) => (c.limits.global_daily_usd = n)}
+          />
+          <NumRow
+            id="l-ws"
+            label="Default workspace daily budget"
+            description="Starting budget and ceiling for newly created workspaces."
+            prefix="$"
+            suffix="/ day"
+            value={l.default_workspace_daily_usd}
+            min={1}
+            integer={false}
+            restart
+            onSet={(c, n) => (c.limits.default_workspace_daily_usd = n)}
+          />
+          <NumRow
+            id="l-sess"
+            label="Default session budget"
+            description="Used when a workspace has no default of its own."
+            prefix="$"
+            value={l.default_session_usd}
+            min={0.1}
+            integer={false}
+            restart
+            onSet={(c, n) => (c.limits.default_session_usd = n)}
+          />
         </Rows>
       </Section>
       <Section title="Sessions">
         <Rows>
-          <NumRow id="l-turns" label="Default max turns" suffix="turns" value={l.default_max_turns} min={1} restart onSet={(c, n) => (c.limits.default_max_turns = n)} />
-          <NumRow id="l-plan-to" label="Plan turn timeout" description="A Plan turn is interrupted after this long." suffix="min" value={l.default_plan_timeout_min} min={1} restart onSet={(c, n) => (c.limits.default_plan_timeout_min = n)} />
-          <NumRow id="l-exec-to" label="Execution turn timeout" suffix="min" value={l.default_execution_timeout_min} min={1} restart onSet={(c, n) => (c.limits.default_execution_timeout_min = n)} />
-          <NumRow id="l-close" label="Close inactive sessions after" description="Sessions left waiting this long are closed automatically." suffix="days" value={l.inactive_session_close_days} min={1} restart onSet={(c, n) => (c.limits.inactive_session_close_days = n)} />
+          <NumRow
+            id="l-turns"
+            label="Default max turns"
+            suffix="turns"
+            value={l.default_max_turns}
+            min={1}
+            restart
+            onSet={(c, n) => (c.limits.default_max_turns = n)}
+          />
+          <NumRow
+            id="l-plan-to"
+            label="Plan turn timeout"
+            description="A Plan turn is interrupted after this long."
+            suffix="min"
+            value={l.default_plan_timeout_min}
+            min={1}
+            restart
+            onSet={(c, n) => (c.limits.default_plan_timeout_min = n)}
+          />
+          <NumRow
+            id="l-exec-to"
+            label="Execution turn timeout"
+            suffix="min"
+            value={l.default_execution_timeout_min}
+            min={1}
+            restart
+            onSet={(c, n) => (c.limits.default_execution_timeout_min = n)}
+          />
+          <NumRow
+            id="l-close"
+            label="Close inactive sessions after"
+            description="Sessions left waiting this long are closed automatically."
+            suffix="days"
+            value={l.inactive_session_close_days}
+            min={1}
+            restart
+            onSet={(c, n) => (c.limits.inactive_session_close_days = n)}
+          />
         </Rows>
       </Section>
       <Section title="Schedules & workspaces">
         <Rows>
-          <NumRow id="l-sched" label="Minimum schedule interval" description="Schedules that would run more often are rejected." suffix="min" value={l.min_schedule_interval_min} min={1} restart onSet={(c, n) => (c.limits.min_schedule_interval_min = n)} />
-          <NumRow id="l-pws" label="Personal workspaces per user" description="System Admins can create more on a user's behalf." value={l.max_personal_workspaces_per_user} min={0} max={100} restart onSet={(c, n) => (c.limits.max_personal_workspaces_per_user = n)} />
+          <NumRow
+            id="l-sched"
+            label="Minimum schedule interval"
+            description="Schedules that would run more often are rejected."
+            suffix="min"
+            value={l.min_schedule_interval_min}
+            min={1}
+            restart
+            onSet={(c, n) => (c.limits.min_schedule_interval_min = n)}
+          />
+          <NumRow
+            id="l-pws"
+            label="Personal workspaces per user"
+            description="System Admins can create more on a user's behalf."
+            value={l.max_personal_workspaces_per_user}
+            min={0}
+            max={100}
+            restart
+            onSet={(c, n) => (c.limits.max_personal_workspaces_per_user = n)}
+          />
         </Rows>
       </Section>
     </>
@@ -1755,16 +2270,34 @@ function System() {
   const c = db.config
   return (
     <>
-      <PageHeader title="System" description="How the hortus server itself runs. Changes are saved right away; most take effect the next time the server restarts." />
+      <PageHeader
+        title="System"
+        description="How the hortus server itself runs. Changes are saved right away; most take effect the next time the server restarts."
+      />
       <div className="mb-6">
         <Callout>
-          Settings marked <Restart /> take effect after the hortus server restarts. Network rules and the global daily budget are the exceptions: they apply live.
+          Settings marked <Restart /> take effect after the hortus server restarts. Network rules and the global daily budget are the exceptions: they apply
+          live.
         </Callout>
       </div>
       <Section title="Console" description="How this web interface is served.">
         <Rows>
-          <TextRow id="s-listen" label="Listen address" description="Keep it on localhost unless TLS or a trusted proxy is configured." value={c.console.listen} restart onSet={(x, v) => (x.console.listen = v)} />
-          <TextRow id="s-base" label="Public URL" description="Used in notification links and passkey registration." value={c.console.base_url} restart onSet={(x, v) => (x.console.base_url = v)} />
+          <TextRow
+            id="s-listen"
+            label="Listen address"
+            description="Keep it on localhost unless TLS or a trusted proxy is configured."
+            value={c.console.listen}
+            restart
+            onSet={(x, v) => (x.console.listen = v)}
+          />
+          <TextRow
+            id="s-base"
+            label="Public URL"
+            description="Used in notification links and passkey registration."
+            value={c.console.base_url}
+            restart
+            onSet={(x, v) => (x.console.base_url = v)}
+          />
           <Row
             label={
               <span className="flex flex-wrap items-center gap-2">
@@ -1815,28 +2348,149 @@ function System() {
         <Rows>
           <NumRow id="v-cpus" label="CPU cores per sandbox" value={c.vm.cpus} min={1} max={64} restart onSet={(x, n) => (x.vm.cpus = n)} />
           <NumRow id="v-mem" label="Memory per sandbox" suffix="MB" value={c.vm.mem_mb} min={512} restart onSet={(x, n) => (x.vm.mem_mb = n)} />
-          <NumRow id="v-scratch" label="Temporary disk per sandbox" suffix="MB" value={c.vm.scratch_mb} min={256} restart onSet={(x, n) => (x.vm.scratch_mb = n)} />
-          <NumRow id="v-conc" label="Sessions running at once" description="Further sessions wait in a queue for a free slot." value={c.vm.max_concurrent} min={1} max={256} restart onSet={(x, n) => (x.vm.max_concurrent = n)} />
-          <NumRow id="v-login" label="Secure browsers at once" description="Used when someone saves a browser login as a credential." value={c.vm.max_login} min={0} max={64} restart onSet={(x, n) => (x.vm.max_login = n)} />
-          <NumRow id="v-inspect" label="Diff viewers at once" description="Used by the Files → Changes tab." value={c.vm.max_inspect} min={0} max={64} restart onSet={(x, n) => (x.vm.max_inspect = n)} />
-          <NumRow id="v-inspect-idle" label="Diff viewer idle timeout" suffix="s" value={c.vm.inspect_idle_timeout_s} min={5} restart onSet={(x, n) => (x.vm.inspect_idle_timeout_s = n)} />
-          <NumRow id="v-shell" label="SSH sandboxes at once" description="One per person and workspace while connected. Idle ones are shut down first to make room." value={c.vm.max_shell} min={0} max={256} restart onSet={(x, n) => (x.vm.max_shell = n)} />
-          <NumRow id="v-shell-idle" label="Keep idle SSH sandboxes for" description="After the last SSH connection closes, so reconnecting is quick." suffix="min" value={c.vm.shell_idle_timeout_min} min={1} restart onSet={(x, n) => (x.vm.shell_idle_timeout_min = n)} />
-          <NumRow id="v-web" label="Web sandboxes at once" description="One per workspace that hosts web apps. When all are in use, other workspaces can't start apps; running ones are never stopped to make room." value={c.vm.max_web} min={0} max={256} restart onSet={(x, n) => (x.vm.max_web = n)} />
+          <NumRow
+            id="v-scratch"
+            label="Temporary disk per sandbox"
+            suffix="MB"
+            value={c.vm.scratch_mb}
+            min={256}
+            restart
+            onSet={(x, n) => (x.vm.scratch_mb = n)}
+          />
+          <NumRow
+            id="v-conc"
+            label="Sessions running at once"
+            description="Further sessions wait in a queue for a free slot."
+            value={c.vm.max_concurrent}
+            min={1}
+            max={256}
+            restart
+            onSet={(x, n) => (x.vm.max_concurrent = n)}
+          />
+          <NumRow
+            id="v-login"
+            label="Secure browsers at once"
+            description="Used when someone saves a browser login as a credential."
+            value={c.vm.max_login}
+            min={0}
+            max={64}
+            restart
+            onSet={(x, n) => (x.vm.max_login = n)}
+          />
+          <NumRow
+            id="v-inspect"
+            label="Diff viewers at once"
+            description="Used by the Files → Changes tab."
+            value={c.vm.max_inspect}
+            min={0}
+            max={64}
+            restart
+            onSet={(x, n) => (x.vm.max_inspect = n)}
+          />
+          <NumRow
+            id="v-inspect-idle"
+            label="Diff viewer idle timeout"
+            suffix="s"
+            value={c.vm.inspect_idle_timeout_s}
+            min={5}
+            restart
+            onSet={(x, n) => (x.vm.inspect_idle_timeout_s = n)}
+          />
+          <NumRow
+            id="v-shell"
+            label="SSH sandboxes at once"
+            description="One per person and workspace while connected. Idle ones are shut down first to make room."
+            value={c.vm.max_shell}
+            min={0}
+            max={256}
+            restart
+            onSet={(x, n) => (x.vm.max_shell = n)}
+          />
+          <NumRow
+            id="v-shell-idle"
+            label="Keep idle SSH sandboxes for"
+            description="After the last SSH connection closes, so reconnecting is quick."
+            suffix="min"
+            value={c.vm.shell_idle_timeout_min}
+            min={1}
+            restart
+            onSet={(x, n) => (x.vm.shell_idle_timeout_min = n)}
+          />
+          <NumRow
+            id="v-web"
+            label="Web sandboxes at once"
+            description="One per workspace that hosts web apps. When all are in use, other workspaces can't start apps; running ones are never stopped to make room."
+            value={c.vm.max_web}
+            min={0}
+            max={256}
+            restart
+            onSet={(x, n) => (x.vm.max_web = n)}
+          />
           <NumRow id="v-web-cpus" label="CPU cores per web sandbox" value={c.vm.web_cpus} min={1} max={64} restart onSet={(x, n) => (x.vm.web_cpus = n)} />
           <NumRow id="v-web-mem" label="Memory per web sandbox" suffix="MB" value={c.vm.web_mem_mb} min={256} restart onSet={(x, n) => (x.vm.web_mem_mb = n)} />
-          <NumRow id="v-web-scratch" label="Temporary disk per web sandbox" description="For files apps write outside /workspace. Cleared when the sandbox restarts." suffix="MB" value={c.vm.web_scratch_mb} min={256} restart onSet={(x, n) => (x.vm.web_scratch_mb = n)} />
-          <NumRow id="v-idle" label="Put idle sandboxes to sleep after" description="The session stays open; its sandbox wakes up again on the next message." suffix="min" value={c.vm.idle_timeout_min} min={1} restart onSet={(x, n) => (x.vm.idle_timeout_min = n)} />
+          <NumRow
+            id="v-web-scratch"
+            label="Temporary disk per web sandbox"
+            description="For files apps write outside /workspace. Cleared when the sandbox restarts."
+            suffix="MB"
+            value={c.vm.web_scratch_mb}
+            min={256}
+            restart
+            onSet={(x, n) => (x.vm.web_scratch_mb = n)}
+          />
+          <NumRow
+            id="v-idle"
+            label="Put idle sandboxes to sleep after"
+            description="The session stays open; its sandbox wakes up again on the next message."
+            suffix="min"
+            value={c.vm.idle_timeout_min}
+            min={1}
+            restart
+            onSet={(x, n) => (x.vm.idle_timeout_min = n)}
+          />
           <NumRow id="v-boot" label="Boot timeout" suffix="s" value={c.vm.boot_timeout_s} min={5} restart onSet={(x, n) => (x.vm.boot_timeout_s = n)} />
           <TextRow id="v-img" label="Sandbox image directory" value={c.vm.image_dir} restart onSet={(x, v) => (x.vm.image_dir = v)} />
         </Rows>
       </Section>
       <Section title="Workspace storage">
         <Rows>
-          <TextRow id="w-root" label="Workspaces directory" description="Where workspace files live on the host. Moving it requires moving the data yourself." value={c.workspaces.root_dir} restart onSet={(x, v) => (x.workspaces.root_dir = v)} />
-          <NumRow id="w-quota" label="Default disk quota" description="For newly created workspaces." suffix="MB" value={c.workspaces.default_quota_mb} min={64} restart onSet={(x, n) => (x.workspaces.default_quota_mb = n)} />
-          <NumRow id="w-free" label="Minimum free server disk" description={`No session starts when the server has less free space than this. Currently free: ${mb(db.hostFreeDiskMb)}.`} suffix="MB" value={c.workspaces.min_free_disk_mb} min={0} restart onSet={(x, n) => (x.workspaces.min_free_disk_mb = n)} />
-          <NumRow id="w-upload" label="Largest upload" suffix="MB" value={c.workspaces.max_upload_mb} min={1} restart onSet={(x, n) => (x.workspaces.max_upload_mb = n)} />
+          <TextRow
+            id="w-root"
+            label="Workspaces directory"
+            description="Where workspace files live on the host. Moving it requires moving the data yourself."
+            value={c.workspaces.root_dir}
+            restart
+            onSet={(x, v) => (x.workspaces.root_dir = v)}
+          />
+          <NumRow
+            id="w-quota"
+            label="Default disk quota"
+            description="For newly created workspaces."
+            suffix="MB"
+            value={c.workspaces.default_quota_mb}
+            min={64}
+            restart
+            onSet={(x, n) => (x.workspaces.default_quota_mb = n)}
+          />
+          <NumRow
+            id="w-free"
+            label="Minimum free server disk"
+            description={`No session starts when the server has less free space than this. Currently free: ${mb(db.hostFreeDiskMb)}.`}
+            suffix="MB"
+            value={c.workspaces.min_free_disk_mb}
+            min={0}
+            restart
+            onSet={(x, n) => (x.workspaces.min_free_disk_mb = n)}
+          />
+          <NumRow
+            id="w-upload"
+            label="Largest upload"
+            suffix="MB"
+            value={c.workspaces.max_upload_mb}
+            min={1}
+            restart
+            onSet={(x, n) => (x.workspaces.max_upload_mb = n)}
+          />
         </Rows>
       </Section>
     </>
@@ -1864,7 +2518,8 @@ function WebHosting() {
     if (/[:/]/.test(d)) return "Enter just the domain, without https://, a port or a path."
     if (/^\d+(\.\d+){3}$/.test(d) || d.includes("[")) return "Use a domain name, not an IP address."
     if (!d.split(".").every((label) => SUBDOMAIN_RE.test(label))) return "That isn't a valid domain name."
-    if (consoleHost.endsWith(`.${d}`)) return `The Console (${consoleHost}) can't be under this domain. Use a sibling domain such as apps.${consoleHost.split(".").slice(-2).join(".")}.`
+    if (consoleHost.endsWith(`.${d}`))
+      return `The Console (${consoleHost}) can't be under this domain. Use a sibling domain such as apps.${consoleHost.split(".").slice(-2).join(".")}.`
     return null
   }
   const draftError = draft.trim() ? domainError(draft) : null
@@ -1888,7 +2543,12 @@ function WebHosting() {
   }
   const nested = !!wcfg.base_domain && wcfg.base_domain.endsWith(`.${consoleHost}`)
   return (
-    <Section id="web-hosting" className="scroll-mt-4" title="Web hosting" description="Lets workspaces host web apps, APIs and dashboards at their own addresses. Each workspace's apps run in one sandbox with only that workspace's files.">
+    <Section
+      id="web-hosting"
+      className="scroll-mt-4"
+      title="Web hosting"
+      description="Lets workspaces host web apps, APIs and dashboards at their own addresses. Each workspace's apps run in one sandbox with only that workspace's files."
+    >
       <Rows>
         <Row
           label={
@@ -1897,9 +2557,18 @@ function WebHosting() {
             </span>
           }
           htmlFor="web-on"
-          description={wcfg.base_domain ? "When off, existing apps stop being reachable. Workspace Admins can still turn them off or delete them." : "Enter the domain for apps below first."}
+          description={
+            wcfg.base_domain
+              ? "When off, existing apps stop being reachable. Workspace Admins can still turn them off or delete them."
+              : "Enter the domain for apps below first."
+          }
         >
-          <Switch id="web-on" checked={!!wcfg.base_domain} disabled={!wcfg.base_domain && (!draft.trim() || !!draftError)} onCheckedChange={(v) => void setOn(v)} />
+          <Switch
+            id="web-on"
+            checked={!!wcfg.base_domain}
+            disabled={!wcfg.base_domain && (!draft.trim() || !!draftError)}
+            onCheckedChange={(v) => void setOn(v)}
+          />
         </Row>
         {!wcfg.base_domain && (
           <Row
@@ -1907,7 +2576,8 @@ function WebHosting() {
             htmlFor="web-domain-draft"
             description={
               <>
-                Each app gets an address under it, such as docs-a1b2.apps.example.com. You'll need a wildcard DNS record and TLS certificate for it pointing at this server. Use localhost to try it out on this machine.
+                Each app gets an address under it, such as docs-a1b2.apps.example.com. You'll need a wildcard DNS record and TLS certificate for it pointing at
+                this server. Use localhost to try it out on this machine.
                 {draftError && (
                   <span id="web-domain-error" role="alert" className="mt-1 block text-destructive">
                     {draftError}
@@ -1916,7 +2586,16 @@ function WebHosting() {
               </>
             }
           >
-            <Input id="web-domain-draft" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="apps.example.com" aria-invalid={!!draftError} aria-describedby={draftError ? "web-domain-error" : undefined} className="w-full font-mono text-[0.8125rem] sm:w-64" spellCheck={false} />
+            <Input
+              id="web-domain-draft"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder="apps.example.com"
+              aria-invalid={!!draftError}
+              aria-describedby={draftError ? "web-domain-error" : undefined}
+              className="w-full font-mono text-[0.8125rem] sm:w-64"
+              spellCheck={false}
+            />
           </Row>
         )}
         {wcfg.base_domain && (
@@ -1953,28 +2632,98 @@ function WebHosting() {
                 }}
               />
             </Row>
-            <NumRow id="web-max-sites" label="Apps per workspace" value={wcfg.max_sites_per_workspace} min={1} max={100} restart onSet={(x, n) => (x.web.max_sites_per_workspace = n)} />
-            <NumRow id="web-conns" label="Open connections per app" description="Visitors beyond this get a “try again later” page." value={wcfg.max_conns_per_site} min={1} restart onSet={(x, n) => (x.web.max_conns_per_site = n)} />
-            <NumRow id="web-body" label="Largest upload to an app" suffix="MB" value={wcfg.max_request_body_mb} min={1} restart onSet={(x, n) => (x.web.max_request_body_mb = n)} />
-            <NumRow id="web-timeout" label="Wait for an app to answer" description="If an app takes longer to start replying, the visitor gets a timeout error." suffix="s" value={wcfg.request_timeout_s} min={1} restart onSet={(x, n) => (x.web.request_timeout_s = n)} />
-            <NumRow id="web-idle" label="Close silent live connections after" description="Live updates and WebSockets with no traffic in either direction." suffix="s" value={wcfg.stream_idle_timeout_s} min={10} restart onSet={(x, n) => (x.web.stream_idle_timeout_s = n)} />
+            <NumRow
+              id="web-max-sites"
+              label="Apps per workspace"
+              value={wcfg.max_sites_per_workspace}
+              min={1}
+              max={100}
+              restart
+              onSet={(x, n) => (x.web.max_sites_per_workspace = n)}
+            />
+            <NumRow
+              id="web-conns"
+              label="Open connections per app"
+              description="Visitors beyond this get a “try again later” page."
+              value={wcfg.max_conns_per_site}
+              min={1}
+              restart
+              onSet={(x, n) => (x.web.max_conns_per_site = n)}
+            />
+            <NumRow
+              id="web-body"
+              label="Largest upload to an app"
+              suffix="MB"
+              value={wcfg.max_request_body_mb}
+              min={1}
+              restart
+              onSet={(x, n) => (x.web.max_request_body_mb = n)}
+            />
+            <NumRow
+              id="web-timeout"
+              label="Wait for an app to answer"
+              description="If an app takes longer to start replying, the visitor gets a timeout error."
+              suffix="s"
+              value={wcfg.request_timeout_s}
+              min={1}
+              restart
+              onSet={(x, n) => (x.web.request_timeout_s = n)}
+            />
+            <NumRow
+              id="web-idle"
+              label="Close silent live connections after"
+              description="Live updates and WebSockets with no traffic in either direction."
+              suffix="s"
+              value={wcfg.stream_idle_timeout_s}
+              min={10}
+              restart
+              onSet={(x, n) => (x.web.stream_idle_timeout_s = n)}
+            />
           </>
         )}
       </Rows>
       {wcfg.base_domain && (
         <>
           <h3 className="mt-5 mb-2 text-sm font-medium">Limits for public apps</h3>
-          <p className="mb-3 text-[0.8125rem] text-muted-foreground">Public apps can be opened without signing in, so each visitor's address is limited to protect the server.</p>
+          <p className="mb-3 text-[0.8125rem] text-muted-foreground">
+            Public apps can be opened without signing in, so each visitor's address is limited to protect the server.
+          </p>
           <Rows>
-            <NumRow id="web-rpm" label="Requests per minute per visitor" value={wcfg.public_rate_limit_rpm} min={1} restart onSet={(x, n) => (x.web.public_rate_limit_rpm = n)} />
-            <NumRow id="web-ipconns" label="Open connections per visitor" value={wcfg.public_max_conns_per_ip} min={1} restart onSet={(x, n) => (x.web.public_max_conns_per_ip = n)} />
-            <NumRow id="web-stream" label="Longest live connection" description="Live updates and WebSockets to public apps are closed after this long; visitors' pages usually reconnect by themselves." suffix="min" value={wcfg.public_max_stream_min} min={1} restart onSet={(x, n) => (x.web.public_max_stream_min = n)} />
+            <NumRow
+              id="web-rpm"
+              label="Requests per minute per visitor"
+              value={wcfg.public_rate_limit_rpm}
+              min={1}
+              restart
+              onSet={(x, n) => (x.web.public_rate_limit_rpm = n)}
+            />
+            <NumRow
+              id="web-ipconns"
+              label="Open connections per visitor"
+              value={wcfg.public_max_conns_per_ip}
+              min={1}
+              restart
+              onSet={(x, n) => (x.web.public_max_conns_per_ip = n)}
+            />
+            <NumRow
+              id="web-stream"
+              label="Longest live connection"
+              description="Live updates and WebSockets to public apps are closed after this long; visitors' pages usually reconnect by themselves."
+              suffix="min"
+              value={wcfg.public_max_stream_min}
+              min={1}
+              restart
+              onSet={(x, n) => (x.web.public_max_stream_min = n)}
+            />
           </Rows>
         </>
       )}
       {nested && (
         <div className="mt-3">
-          <Callout tone="amber">The app domain is inside the Console's domain. Apps could then show passkey prompts for the Console. A sibling domain (such as apps.example.net next to hortus.example.net) is safer.</Callout>
+          <Callout tone="amber">
+            The app domain is inside the Console's domain. Apps could then show passkey prompts for the Console. A sibling domain (such as apps.example.net next
+            to hortus.example.net) is safer.
+          </Callout>
         </div>
       )}
     </Section>
@@ -1999,7 +2748,10 @@ function SshServer() {
     saved()
   }
   return (
-    <Section title="SSH server" description="Lets members connect to their workspaces with SSH, SFTP and code editors. Each connection runs in a private sandbox with no hortus credentials.">
+    <Section
+      title="SSH server"
+      description="Lets members connect to their workspaces with SSH, SFTP and code editors. Each connection runs in a private sandbox with no hortus credentials."
+    >
       <Rows>
         <Row
           label={
@@ -2014,8 +2766,24 @@ function SshServer() {
         </Row>
         {s.listen && (
           <>
-            <TextRow id="ssh-listen" label="Listen address" description="Address and port the SSH server accepts connections on." value={s.listen} restart onSet={setListen} />
-            <TextRow id="ssh-public" label="Address shown to users" description="Leave empty to use the Console's host name with the port above. Set it when users reach SSH through another host or port." value={s.public_host ?? ""} allowEmpty placeholder="ssh.example.net:22" restart onSet={(x, v) => (x.ssh.public_host = v.trim() || null)} />
+            <TextRow
+              id="ssh-listen"
+              label="Listen address"
+              description="Address and port the SSH server accepts connections on."
+              value={s.listen}
+              restart
+              onSet={setListen}
+            />
+            <TextRow
+              id="ssh-public"
+              label="Address shown to users"
+              description="Leave empty to use the Console's host name with the port above. Set it when users reach SSH through another host or port."
+              value={s.public_host ?? ""}
+              allowEmpty
+              placeholder="ssh.example.net:22"
+              restart
+              onSet={(x, v) => (x.ssh.public_host = v.trim() || null)}
+            />
             <Row
               label={
                 <span className="flex flex-wrap items-center gap-2">
@@ -2023,11 +2791,29 @@ function SshServer() {
                 </span>
               }
               htmlFor="ssh-proxy"
-              description={isLoopback(s.listen) ? "Turn on when a load balancer forwards SSH with the PROXY protocol, so rate limits and the connection list see real client addresses." : "Only available when the listen address is on this machine (such as 127.0.0.1:2222), so outsiders can't fake their address."}
+              description={
+                isLoopback(s.listen)
+                  ? "Turn on when a load balancer forwards SSH with the PROXY protocol, so rate limits and the connection list see real client addresses."
+                  : "Only available when the listen address is on this machine (such as 127.0.0.1:2222), so outsiders can't fake their address."
+              }
             >
-              <Switch id="ssh-proxy" checked={s.proxy_protocol && isLoopback(s.listen)} disabled={!isLoopback(s.listen)} onCheckedChange={(on) => (updateConfig((x) => void (x.ssh.proxy_protocol = on)), saved())} />
+              <Switch
+                id="ssh-proxy"
+                checked={s.proxy_protocol && isLoopback(s.listen)}
+                disabled={!isLoopback(s.listen)}
+                onCheckedChange={(on) => (updateConfig((x) => void (x.ssh.proxy_protocol = on)), saved())}
+              />
             </Row>
-            <NumRow id="ssh-ka" label="Check that clients are alive every" description={`Connections from computers that went to sleep or lost network are closed after ${s.keepalive_count_max} missed checks.`} suffix="s" value={s.keepalive_interval_s} min={5} restart onSet={(x, n) => (x.ssh.keepalive_interval_s = n)} />
+            <NumRow
+              id="ssh-ka"
+              label="Check that clients are alive every"
+              description={`Connections from computers that went to sleep or lost network are closed after ${s.keepalive_count_max} missed checks.`}
+              suffix="s"
+              value={s.keepalive_interval_s}
+              min={5}
+              restart
+              onSet={(x, n) => (x.ssh.keepalive_interval_s = n)}
+            />
             <Row label="Server fingerprint" description="Users compare this with what their SSH client shows the first time they connect.">
               <span className="max-w-64 truncate font-mono text-xs text-muted-foreground" title={db.sshHostKeyFingerprint}>
                 {db.sshHostKeyFingerprint}
@@ -2039,7 +2825,10 @@ function SshServer() {
       </Rows>
       {s.listen && isLoopback(s.listen) && !s.public_host && !s.proxy_protocol && (
         <div className="mt-3">
-          <Callout tone="amber">The SSH server only listens on this machine, so the commands shown to users won't work from their computers. Set “Address shown to users”, put a TCP proxy in front, or listen on 0.0.0.0.</Callout>
+          <Callout tone="amber">
+            The SSH server only listens on this machine, so the commands shown to users won't work from their computers. Set “Address shown to users”, put a TCP
+            proxy in front, or listen on 0.0.0.0.
+          </Callout>
         </div>
       )}
     </Section>
@@ -2067,9 +2856,19 @@ export function AdminSection({ section }: { section: string }) {
     case "credentials":
       return (
         <>
-          <PageHeader title="Credentials" description="Global credentials can be enabled on any workspace whose members are all on the access list. As a System Admin you can also edit or delete credentials owned by groups and users." />
+          <PageHeader
+            title="Credentials"
+            description="Global credentials can be enabled on any workspace whose members are all on the access list. As a System Admin you can also edit or delete credentials owned by groups and users."
+          />
           <CredentialsManager filter={(c) => c.scope === "global"} defaultScope="global" title="Global credentials" />
-          <CredentialsManager filter={(c) => c.scope !== "global"} defaultScope="global" hideCreate title="Group and personal credentials" description="Owned by groups and individual users. Secret values are never displayed." emptyText="No group or personal credentials exist yet." />
+          <CredentialsManager
+            filter={(c) => c.scope !== "global"}
+            defaultScope="global"
+            hideCreate
+            title="Group and personal credentials"
+            description="Owned by groups and individual users. Secret values are never displayed."
+            emptyText="No group or personal credentials exist yet."
+          />
         </>
       )
     case "mcp":
@@ -2077,7 +2876,13 @@ export function AdminSection({ section }: { section: string }) {
         <>
           <PageHeader title="Connectors" description="Global connectors can be enabled on any workspace whose members are all on the access list." />
           <McpManager filter={(m) => m.scope === "global"} defaultScope="global" title="Global connectors" />
-          <McpManager filter={(m) => m.scope !== "global"} defaultScope="global" hideCreate title="Group and personal connectors" description="Owned by groups and individual users." />
+          <McpManager
+            filter={(m) => m.scope !== "global"}
+            defaultScope="global"
+            hideCreate
+            title="Group and personal connectors"
+            description="Owned by groups and individual users."
+          />
         </>
       )
     case "providers":

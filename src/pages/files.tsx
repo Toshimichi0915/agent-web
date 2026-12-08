@@ -1,21 +1,36 @@
+import {
+  ChevronRightIcon,
+  DownloadIcon,
+  FileIcon,
+  FileTextIcon,
+  FolderGit2Icon,
+  FolderIcon,
+  GitBranchIcon,
+  GitCompareIcon,
+  HardDriveIcon,
+  MoreHorizontalIcon,
+  RefreshCwIcon,
+  Trash2Icon,
+  UploadIcon,
+} from "lucide-react"
 import * as React from "react"
 import { Link, useNavigate, useParams, useSearchParams } from "react-router"
 import { toast } from "sonner"
-import { ChevronRightIcon, DownloadIcon, FileIcon, FileTextIcon, FolderGit2Icon, FolderIcon, GitBranchIcon, GitCompareIcon, HardDriveIcon, MoreHorizontalIcon, RefreshCwIcon, Trash2Icon, UploadIcon } from "lucide-react"
+
+import { TopBar } from "@/components/layout/app-shell"
+import { Callout, CopyButton, EmptyState, IconBtn, PiBadge, Pill, toastResult } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { TopBar } from "@/components/layout/app-shell"
-import { Callout, CopyButton, EmptyState, IconBtn, PiBadge, Pill, toastResult } from "@/components/shared"
 import { addUpload, clearCache, containsGit, deletePath, deleteUpload, nodeSize } from "@/lib/actions"
-import { bytes, mb, relTime, plural } from "@/lib/format"
+import { bytes, mb, plural, relTime } from "@/lib/format"
 import { isMember, userName } from "@/lib/perms"
+import { diskUsedMb, sshConnectedUsers, sshHomesTotal } from "@/lib/ssh"
 import { confirm, useDb, useMe } from "@/lib/store"
 import type { FsNode, GitFileChange, Workspace } from "@/lib/types"
-import { diskUsedMb, sshConnectedUsers, sshHomesTotal } from "@/lib/ssh"
 import { cn } from "@/lib/utils"
 import { WorkspaceMissing } from "@/pages/new-session"
 
@@ -55,9 +70,19 @@ export function DiskMeter({ workspace: w, showClear = true }: { workspace: Works
   ]
   const running = db.sessions.some((s) => s.workspaceId === w.id && s.status === "running")
   const sshUsers = sshConnectedUsers(db, w.id)
-  const clearBlocked = running ? "Caches can't be cleared while a session is running here." : sshUsers.length ? `Caches can't be cleared while someone is connected over SSH (${sshUsers.join(", ")}).` : null
+  const clearBlocked = running
+    ? "Caches can't be cleared while a session is running here."
+    : sshUsers.length
+      ? `Caches can't be cleared while someone is connected over SSH (${sshUsers.join(", ")}).`
+      : null
   const clear = async () => {
-    if (await confirm({ title: "Clear caches?", description: `Frees ${mb(w.usageMb.cache)} of package and build caches (npm, pip, cargo, Go modules). Idle sessions and SSH sandboxes on this workspace restart the next time they are used, and the first build afterwards is slower. Your files are not touched.`, confirmText: "Clear caches" }))
+    if (
+      await confirm({
+        title: "Clear caches?",
+        description: `Frees ${mb(w.usageMb.cache)} of package and build caches (npm, pip, cargo, Go modules). Idle sessions and SSH sandboxes on this workspace restart the next time they are used, and the first build afterwards is slower. Your files are not touched.`,
+        confirmText: "Clear caches",
+      })
+    )
       toastResult(clearCache(w.id), "Cache cleared")
   }
   return (
@@ -66,13 +91,25 @@ export function DiskMeter({ workspace: w, showClear = true }: { workspace: Works
         <div className="flex items-center gap-2 text-sm">
           <HardDriveIcon className="size-4 text-muted-foreground" />
           <span className="font-medium">Disk usage</span>
-          <span className={cn("tabular-nums text-muted-foreground", warn && "font-medium text-amber-700 dark:text-amber-400", over && "text-rose-700 dark:text-rose-400")}>
+          <span
+            className={cn(
+              "text-muted-foreground tabular-nums",
+              warn && "font-medium text-amber-700 dark:text-amber-400",
+              over && "text-rose-700 dark:text-rose-400",
+            )}
+          >
             {mb(used)} of {mb(w.quotaMb)} ({Math.round(pct)}%)
           </span>
           {warn && <Pill tone={over ? "rose" : "amber"}>{over ? "Over quota" : "Almost full"}</Pill>}
         </div>
         {showClear && (
-          <Button variant="outline" size="sm" onClick={() => void clear()} disabled={w.usageMb.cache === 0 || !!clearBlocked} aria-describedby={clearBlocked ? `clear-why-${w.id}` : undefined}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void clear()}
+            disabled={w.usageMb.cache === 0 || !!clearBlocked}
+            aria-describedby={clearBlocked ? `clear-why-${w.id}` : undefined}
+          >
             Clear caches
           </Button>
         )}
@@ -82,7 +119,11 @@ export function DiskMeter({ workspace: w, showClear = true }: { workspace: Works
           {clearBlocked}
         </p>
       )}
-      <div className="mt-3 flex h-2.5 w-full overflow-hidden rounded-full bg-muted" role="img" aria-label={`Disk usage ${Math.round(pct)}% of quota: ${buckets.map((b) => `${b.label} ${mb(b.v)}`).join(", ")}`}>
+      <div
+        className="mt-3 flex h-2.5 w-full overflow-hidden rounded-full bg-muted"
+        role="img"
+        aria-label={`Disk usage ${Math.round(pct)}% of quota: ${buckets.map((b) => `${b.label} ${mb(b.v)}`).join(", ")}`}
+      >
         {buckets.map((b) => (
           <span key={b.key} className={cn("h-full border-r border-background last:border-r-0", b.color)} style={{ width: seg(b.v) }} />
         ))}
@@ -92,14 +133,17 @@ export function DiskMeter({ workspace: w, showClear = true }: { workspace: Works
           <div key={b.key} className="flex items-center gap-2">
             <span className={cn("size-2.5 shrink-0 rounded-sm", b.color)} aria-hidden />
             <dt className="font-mono">{b.label}</dt>
-            <dd className="ml-auto tabular-nums text-muted-foreground sm:ml-0">{mb(b.v)}</dd>
+            <dd className="ml-auto text-muted-foreground tabular-nums sm:ml-0">{mb(b.v)}</dd>
             <span className="hidden text-xs text-muted-foreground lg:inline">· {b.hint}</span>
           </div>
         ))}
       </dl>
       {warn && (
         <p className="mt-3 text-[0.8125rem] text-amber-800 dark:text-amber-300">
-          {over ? "This workspace is over its quota. New turns are refused until you free up space." : "This workspace is at 85% or more of its quota. Sessions fail when it fills up."} Delete files or uploads, clear caches, or reset{" "}
+          {over
+            ? "This workspace is over its quota. New turns are refused until you free up space."
+            : "This workspace is at 85% or more of its quota. Sessions fail when it fills up."}{" "}
+          Delete files or uploads, clear caches, or reset{" "}
           <Link to={`/settings/workspace/${w.id}/ssh`} className="underline underline-offset-2">
             SSH home folders
           </Link>
@@ -125,7 +169,8 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
       description: (
         <>
           <p>
-            <span className="font-mono text-foreground">{targetPath}</span> ({bytes(nodeSize(target))}) is permanently deleted from the workspace. This cannot be undone.
+            <span className="font-mono text-foreground">{targetPath}</span> ({bytes(nodeSize(target))}) is permanently deleted from the workspace. This cannot
+            be undone.
           </p>
           {git && (
             <p className="rounded-lg border border-rose-600/30 bg-rose-500/10 px-3 py-2 text-rose-900 dark:text-rose-200">
@@ -139,7 +184,8 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
       requireText: git ? target.name : undefined,
     })
     if (!okd) return
-    if (toastResult(deletePath(w.id, targetPath), `Deleted ${target.name}`) && (targetPath === path || path.startsWith(`${targetPath}/`))) navigate(`${base}/${targetPath.split("/").slice(0, -1).join("/")}`)
+    if (toastResult(deletePath(w.id, targetPath), `Deleted ${target.name}`) && (targetPath === path || path.startsWith(`${targetPath}/`)))
+      navigate(`${base}/${targetPath.split("/").slice(0, -1).join("/")}`)
   }
 
   const crumbs = (
@@ -223,7 +269,9 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
     )
   }
 
-  const children = [...(node.children ?? [])].filter((c) => c.name !== ".git").sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1))
+  const children = [...(node.children ?? [])]
+    .filter((c) => c.name !== ".git")
+    .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1))
   return (
     <>
       {crumbs}
@@ -237,7 +285,11 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
         </div>
       )}
       {children.length === 0 ? (
-        <EmptyState icon={<FolderIcon />} title="This folder is empty" description={parts.length === 0 ? "Start a session and the agent's files will appear here." : undefined} />
+        <EmptyState
+          icon={<FolderIcon />}
+          title="This folder is empty"
+          description={parts.length === 0 ? "Start a session and the agent's files will appear here." : undefined}
+        />
       ) : (
         <div className="overflow-hidden rounded-xl border bg-card">
           <Table>
@@ -257,8 +309,19 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
                 return (
                   <TableRow key={c.name}>
                     <TableCell className="max-w-0">
-                      <Link to={`${base}/${cp}`} className="flex items-center gap-2 rounded outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring">
-                        {c.type === "dir" ? c.hasGit ? <FolderGit2Icon className="size-4 shrink-0 text-muted-foreground" /> : <FolderIcon className="size-4 shrink-0 text-muted-foreground" /> : <FileIcon className="size-4 shrink-0 text-muted-foreground" />}
+                      <Link
+                        to={`${base}/${cp}`}
+                        className="flex items-center gap-2 rounded outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        {c.type === "dir" ? (
+                          c.hasGit ? (
+                            <FolderGit2Icon className="size-4 shrink-0 text-muted-foreground" />
+                          ) : (
+                            <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
+                          )
+                        ) : (
+                          <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+                        )}
                         <span className="truncate font-mono text-[0.8125rem]">{c.name}</span>
                         {c.hasGit && <Pill icon={<GitBranchIcon />}>git repo</Pill>}
                       </Link>
@@ -299,7 +362,9 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
           </Table>
         </div>
       )}
-      <p className="mt-2 text-xs text-muted-foreground">Git's own folder (.git) is hidden and can't be opened or deleted here. Files are downloaded one at a time.</p>
+      <p className="mt-2 text-xs text-muted-foreground">
+        Git's own folder (.git) is hidden and can't be opened or deleted here. Files are downloaded one at a time.
+      </p>
     </>
   )
 }
@@ -317,16 +382,28 @@ const STATUS: Record<GitFileChange["status"], { label: string; tone: "amber" | "
 function Diff({ text }: { text: string }) {
   return (
     <pre tabIndex={0} className="max-h-[55svh] overflow-auto py-2 font-mono text-xs leading-relaxed">
-      {text.split("\n").filter((l) => !/^(diff --git |index [0-9a-f]+\.\.|--- |\+\+\+ |new file mode|deleted file mode)/.test(l)).map((l, i) => {
-        const add = l.startsWith("+") && !l.startsWith("+++")
-        const del = l.startsWith("-") && !l.startsWith("---")
-        const hunk = l.startsWith("@@")
-        return (
-          <div key={i} className={cn("px-3 whitespace-pre", add && "bg-emerald-500/12 text-emerald-900 dark:text-emerald-200", del && "bg-rose-500/12 text-rose-900 dark:text-rose-200", hunk && "bg-sky-500/10 text-sky-800 dark:text-sky-300", (l.startsWith("+++") || l.startsWith("---") || l.startsWith("diff ")) && "text-muted-foreground")}>
-            {l || " "}
-          </div>
-        )
-      })}
+      {text
+        .split("\n")
+        .filter((l) => !/^(diff --git |index [0-9a-f]+\.\.|--- |\+\+\+ |new file mode|deleted file mode)/.test(l))
+        .map((l, i) => {
+          const add = l.startsWith("+") && !l.startsWith("+++")
+          const del = l.startsWith("-") && !l.startsWith("---")
+          const hunk = l.startsWith("@@")
+          return (
+            <div
+              key={i}
+              className={cn(
+                "px-3 whitespace-pre",
+                add && "bg-emerald-500/12 text-emerald-900 dark:text-emerald-200",
+                del && "bg-rose-500/12 text-rose-900 dark:text-rose-200",
+                hunk && "bg-sky-500/10 text-sky-800 dark:text-sky-300",
+                (l.startsWith("+++") || l.startsWith("---") || l.startsWith("diff")) && "text-muted-foreground",
+              )}
+            >
+              {l || " "}
+            </div>
+          )
+        })}
     </pre>
   )
 }
@@ -347,7 +424,14 @@ function ChangesTab({ w }: { w: Workspace }) {
     return () => clearTimeout(t)
   }, [repoPath, w.id])
 
-  if (!w.repos.length) return <EmptyState icon={<GitCompareIcon />} title="No Git repositories found" description="Folders that contain a .git directory show up here so you can review what the agent changed." />
+  if (!w.repos.length)
+    return (
+      <EmptyState
+        icon={<GitCompareIcon />}
+        title="No Git repositories found"
+        description="Folders that contain a .git directory show up here so you can review what the agent changed."
+      />
+    )
   const change = repo?.changes[sel]
 
   return (
@@ -380,7 +464,9 @@ function ChangesTab({ w }: { w: Workspace }) {
             <Pill icon={<GitBranchIcon />}>{repo.branch}</Pill>
             {(repo.ahead > 0 || repo.behind > 0) && (
               <span className="text-xs text-muted-foreground">
-                {[repo.ahead > 0 && `${plural(repo.ahead, "commit")} not pushed yet`, repo.behind > 0 && `${plural(repo.behind, "commit")} behind the remote`].filter(Boolean).join(" · ")}
+                {[repo.ahead > 0 && `${plural(repo.ahead, "commit")} not pushed yet`, repo.behind > 0 && `${plural(repo.behind, "commit")} behind the remote`]
+                  .filter(Boolean)
+                  .join(" · ")}
               </span>
             )}
           </>
@@ -415,11 +501,23 @@ function ChangesTab({ w }: { w: Workspace }) {
           <ul className="h-fit divide-y overflow-hidden rounded-xl border bg-card" aria-label="Changed files">
             {repo.changes.map((c, i) => (
               <li key={c.path}>
-                <button type="button" aria-current={i === sel} onClick={() => setSel(i)} className={cn("flex w-full items-center gap-2 px-3 py-2 text-left text-[0.8125rem] outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset", i === sel && "bg-muted")}>
+                <button
+                  type="button"
+                  aria-current={i === sel}
+                  onClick={() => setSel(i)}
+                  className={cn(
+                    "flex w-full items-center gap-2 px-3 py-2 text-left text-[0.8125rem] outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                    i === sel && "bg-muted",
+                  )}
+                >
                   <span className="min-w-0 flex-1 truncate font-mono" title={c.path}>
                     {c.path}
                   </span>
-                  {c.staged && <span className="text-[0.6875rem] text-muted-foreground" title="Marked to be included in the next commit">Ready to commit</span>}
+                  {c.staged && (
+                    <span className="text-[0.6875rem] text-muted-foreground" title="Marked to be included in the next commit">
+                      Ready to commit
+                    </span>
+                  )}
                   <Pill tone={STATUS[c.status].tone}>{STATUS[c.status].label}</Pill>
                 </button>
               </li>
@@ -457,7 +555,10 @@ function UploadsTab({ w }: { w: Workspace }) {
   return (
     <>
       <div
-        className={cn("mb-4 flex flex-col items-center gap-2 rounded-xl border border-dashed px-4 py-7 text-center transition-colors", dragging && "border-brand bg-brand/5")}
+        className={cn(
+          "mb-4 flex flex-col items-center gap-2 rounded-xl border border-dashed px-4 py-7 text-center transition-colors",
+          dragging && "border-brand bg-brand/5",
+        )}
         onDragOver={(e) => {
           e.preventDefault()
           setDragging(true)
@@ -472,12 +573,17 @@ function UploadsTab({ w }: { w: Workspace }) {
         <UploadIcon className="size-5 text-muted-foreground" />
         <p className="text-sm">
           Drop files here or{" "}
-          <button type="button" className="rounded font-medium underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => input.current?.click()}>
+          <button
+            type="button"
+            className="rounded font-medium underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => input.current?.click()}
+          >
             choose files
           </button>
         </p>
         <p className="text-xs text-muted-foreground">
-          Up to {db.config.workspaces.max_upload_mb} MB each. The agent can read uploads but not change them. Every upload is checked for suspicious instructions.
+          Up to {db.config.workspaces.max_upload_mb} MB each. The agent can read uploads but not change them. Every upload is checked for suspicious
+          instructions.
         </p>
         <input
           ref={input}
@@ -522,14 +628,25 @@ function UploadsTab({ w }: { w: Workspace }) {
                   </TableCell>
                   <TableCell>
                     <div className="flex justify-end gap-0.5">
-                      <IconBtn label={`Download ${u.filename}`} size="icon-sm" onClick={() => download(u.filename, `(${u.filename} — simulated upload content)`)}>
+                      <IconBtn
+                        label={`Download ${u.filename}`}
+                        size="icon-sm"
+                        onClick={() => download(u.filename, `(${u.filename} — simulated upload content)`)}
+                      >
                         <DownloadIcon />
                       </IconBtn>
                       <IconBtn
                         label={`Delete ${u.filename}`}
                         size="icon-sm"
                         onClick={async () => {
-                          if (await confirm({ title: `Delete “${u.filename}”?`, description: "The file is removed from this workspace. Past messages keep its name, but the agent can no longer read it.", confirmText: "Delete", destructive: true })) {
+                          if (
+                            await confirm({
+                              title: `Delete “${u.filename}”?`,
+                              description: "The file is removed from this workspace. Past messages keep its name, but the agent can no longer read it.",
+                              confirmText: "Delete",
+                              destructive: true,
+                            })
+                          ) {
                             deleteUpload(u.id)
                             toast.success("Upload deleted")
                           }
@@ -584,8 +701,12 @@ export function FilesPage() {
           >
             <TabsList className="mb-4">
               <TabsTrigger value="files">Browse</TabsTrigger>
-              <TabsTrigger value="changes">Changes{changeCount > 0 && <span className="ml-1 rounded-full bg-muted-foreground/15 px-1.5 text-[0.6875rem] tabular-nums">{changeCount}</span>}</TabsTrigger>
-              <TabsTrigger value="uploads">Uploads{uploadCount > 0 && <span className="ml-1 rounded-full bg-muted-foreground/15 px-1.5 text-[0.6875rem] tabular-nums">{uploadCount}</span>}</TabsTrigger>
+              <TabsTrigger value="changes">
+                Changes{changeCount > 0 && <span className="ml-1 rounded-full bg-muted-foreground/15 px-1.5 text-[0.6875rem] tabular-nums">{changeCount}</span>}
+              </TabsTrigger>
+              <TabsTrigger value="uploads">
+                Uploads{uploadCount > 0 && <span className="ml-1 rounded-full bg-muted-foreground/15 px-1.5 text-[0.6875rem] tabular-nums">{uploadCount}</span>}
+              </TabsTrigger>
             </TabsList>
             <TabsContent value="files">
               <FilesTab w={w} parts={parts} />

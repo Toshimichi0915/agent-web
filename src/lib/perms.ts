@@ -1,18 +1,7 @@
 // Access-control helpers that mirror the v10 rules: workspace member sets V(W),
 // BLP inclusion V(W) ⊆ V(D), scope containment, and live scope-based authorization.
 import { plural } from "./format"
-import type {
-  Approval,
-  Credential,
-  Db,
-  ID,
-  McpServer,
-  Principal,
-  Scope,
-  Session,
-  User,
-  Workspace,
-} from "./types"
+import type { Approval, Credential, Db, ID, McpServer, Principal, Scope, Session, User, Workspace } from "./types"
 
 export const isSysAdmin = (u: User | undefined | null) => u?.role === "system_admin"
 
@@ -47,7 +36,12 @@ export function isWorkspaceAdmin(db: Db, u: User | undefined, w: Workspace | und
 
 export function workspaceAdmins(db: Db, w: Workspace): ID[] {
   if (w.ownerKind === "user") return [w.ownerId]
-  return db.groups.find((g) => g.id === w.ownerId)?.members.filter((m) => m.isAdmin).map((m) => m.userId) ?? []
+  return (
+    db.groups
+      .find((g) => g.id === w.ownerId)
+      ?.members.filter((m) => m.isAdmin)
+      .map((m) => m.userId) ?? []
+  )
 }
 
 export function ownerLabel(db: Db, w: Workspace): string {
@@ -95,14 +89,18 @@ export function resourceEligible(db: Db, w: Workspace, res: Credential | McpServ
 
 export function whyIneligible(db: Db, w: Workspace, res: Credential | McpServer): string | null {
   if (!scopeOk(w, res.scope)) return `${scopeOwner(db, res.scope, true)}, so it can't be used on this workspace`
-  if (!blpOk(db, w, { confidentiality: res.confidentiality, acl: effectiveAcl(res) }))
-    return "Not every workspace member is on its access list"
+  if (!blpOk(db, w, { confidentiality: res.confidentiality, acl: effectiveAcl(res) })) return "Not every workspace member is on its access list"
   return null
 }
 
 /** "owned by the growth group" style phrase for a scope. */
 export function scopeOwner(db: Db, scope: Scope, sentence = false): string {
-  const p = scope === "global" ? "shared with everyone" : scope.startsWith("group:") ? `owned by the ${groupName(db, scope.slice(6))} group` : `owned by ${userName(db, scope.slice(5))}`
+  const p =
+    scope === "global"
+      ? "shared with everyone"
+      : scope.startsWith("group:")
+        ? `owned by the ${groupName(db, scope.slice(6))} group`
+        : `owned by ${userName(db, scope.slice(5))}`
   return sentence ? `It is ${p}` : p
 }
 
@@ -148,12 +146,7 @@ export const gateCActive = (db: Db, s: Session) => gateCReasons(db, s).length > 
 
 /** Clean Plan fast-switch: waiting Plan session with zero PRIVATE and zero TAINTED sources. */
 export function isCleanPlan(s: Session): boolean {
-  return (
-    s.mode === "plan" &&
-    s.status === "waiting" &&
-    !s.isScheduled &&
-    s.accesses.every((a) => a.confidentiality === "PUBLIC" && a.integrity === "CLEAN")
-  )
+  return s.mode === "plan" && s.status === "waiting" && !s.isScheduled && s.accesses.every((a) => a.confidentiality === "PUBLIC" && a.integrity === "CLEAN")
 }
 
 export const TERMINAL = ["done", "failed", "aborted"] as const
@@ -178,7 +171,11 @@ export function canDecide(db: Db, u: User | undefined, s: Session, a: Approval):
     return {
       approve: admin,
       reject: admin || policyOk,
-      why: admin ? undefined : policyOk ? `Only a Workspace Admin can approve ${what}. You can still reject this request.` : `Only a Workspace Admin can approve ${what}.`,
+      why: admin
+        ? undefined
+        : policyOk
+          ? `Only a Workspace Admin can approve ${what}. You can still reject this request.`
+          : `Only a Workspace Admin can approve ${what}.`,
     }
   }
   return {
@@ -211,8 +208,7 @@ export function domainOverlaps(creds: Credential[]): { a: string; b: string; dom
   for (let i = 0; i < ss.length; i++)
     for (let j = i + 1; j < ss.length; j++)
       for (const da of ss[i].targetDomains)
-        for (const dbm of ss[j].targetDomains)
-          if (domainCovers(da, dbm)) out.push({ a: ss[i].name, b: ss[j].name, domain: da.length >= dbm.length ? da : dbm })
+        for (const dbm of ss[j].targetDomains) if (domainCovers(da, dbm)) out.push({ a: ss[i].name, b: ss[j].name, domain: da.length >= dbm.length ? da : dbm })
   return out
 }
 

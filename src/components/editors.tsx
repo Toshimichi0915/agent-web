@@ -1,5 +1,7 @@
-import * as React from "react"
 import { ChevronsUpDownIcon, KeyRoundIcon, PlugIcon, PlusIcon, Trash2Icon, UserIcon, UsersIcon, XIcon } from "lucide-react"
+import * as React from "react"
+
+import { Callout, IconBtn, Pill, SecretInput } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
@@ -7,7 +9,6 @@ import { Label } from "@/components/ui/label"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Switch } from "@/components/ui/switch"
-import { Callout, IconBtn, Pill, SecretInput } from "@/components/shared"
 import { ACTIONABLE_EVENTS } from "@/lib/actions"
 import { domainOverlaps, envCollisions, groupName, userName } from "@/lib/perms"
 import { useDb } from "@/lib/store"
@@ -16,7 +17,17 @@ import { cn } from "@/lib/utils"
 
 // ───────────────────────── ACL ─────────────────────────
 
-export function AclEditor({ value, onChange, groupIds, disabled }: { value: Principal[]; onChange: (v: Principal[]) => void; groupIds?: ID[]; disabled?: boolean }) {
+export function AclEditor({
+  value,
+  onChange,
+  groupIds,
+  disabled,
+}: {
+  value: Principal[]
+  onChange: (v: Principal[]) => void
+  groupIds?: ID[]
+  disabled?: boolean
+}) {
   const db = useDb()
   const has = (p: Principal) => value.some((x) => x.kind === p.kind && x.id === p.id)
   const toggle = (p: Principal) => onChange(has(p) ? value.filter((x) => !(x.kind === p.kind && x.id === p.id)) : [...value, p])
@@ -29,7 +40,13 @@ export function AclEditor({ value, onChange, groupIds, disabled }: { value: Prin
           <span key={`${p.kind}:${p.id}`} className="inline-flex h-6 items-center gap-1 rounded-md border bg-muted/60 pr-0.5 pl-1.5 text-xs">
             {p.kind === "group" ? <UsersIcon className="size-3" /> : <UserIcon className="size-3" />}
             {p.kind === "group" ? groupName(db, p.id) : userName(db, p.id)}
-            <button type="button" disabled={disabled} aria-label={`Remove ${p.kind === "group" ? groupName(db, p.id) : userName(db, p.id)}`} onClick={() => toggle(p)} className="flex size-5 items-center justify-center rounded text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+            <button
+              type="button"
+              disabled={disabled}
+              aria-label={`Remove ${p.kind === "group" ? groupName(db, p.id) : userName(db, p.id)}`}
+              onClick={() => toggle(p)}
+              className="flex size-5 items-center justify-center rounded text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            >
               <XIcon className="size-3" />
             </button>
           </span>
@@ -68,7 +85,17 @@ export function AclEditor({ value, onChange, groupIds, disabled }: { value: Prin
   )
 }
 
-export function ConfidentialityField({ value, onChange, publicDisabled, idPrefix }: { value: Confidentiality; onChange: (v: Confidentiality) => void; publicDisabled?: string | false; idPrefix: string }) {
+export function ConfidentialityField({
+  value,
+  onChange,
+  publicDisabled,
+  idPrefix,
+}: {
+  value: Confidentiality
+  onChange: (v: Confidentiality) => void
+  publicDisabled?: string | false
+  idPrefix: string
+}) {
   return (
     <RadioGroup value={value} onValueChange={(v) => onChange(v as Confidentiality)} className="grid gap-2 sm:grid-cols-2">
       {(
@@ -79,7 +106,14 @@ export function ConfidentialityField({ value, onChange, publicDisabled, idPrefix
       ).map(([v, label, desc]) => {
         const disabled = v === "PUBLIC" && !!publicDisabled
         return (
-          <label key={v} htmlFor={`${idPrefix}-${v}`} className={cn("flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50", disabled && "cursor-not-allowed opacity-60")}>
+          <label
+            key={v}
+            htmlFor={`${idPrefix}-${v}`}
+            className={cn(
+              "flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50",
+              disabled && "cursor-not-allowed opacity-60",
+            )}
+          >
             <RadioGroupItem id={`${idPrefix}-${v}`} value={v} disabled={disabled} className="mt-0.5" />
             <span>
               <span className="font-medium">{label}</span>
@@ -96,7 +130,21 @@ export function ConfidentialityField({ value, onChange, publicDisabled, idPrefix
 
 export type KV = { key: string; value: string; secret: boolean }
 
-export function KeyValueEditor({ value, onChange, keyLabel, keyPlaceholder, valuePlaceholder, addLabel }: { value: KV[]; onChange: (v: KV[]) => void; keyLabel: string; keyPlaceholder: string; valuePlaceholder: string; addLabel: string }) {
+export function KeyValueEditor({
+  value,
+  onChange,
+  keyLabel,
+  keyPlaceholder,
+  valuePlaceholder,
+  addLabel,
+}: {
+  value: KV[]
+  onChange: (v: KV[]) => void
+  keyLabel: string
+  keyPlaceholder: string
+  valuePlaceholder: string
+  addLabel: string
+}) {
   const set = (i: number, patch: Partial<KV>) => onChange(value.map((row, j) => (j === i ? { ...row, ...patch } : row)))
   return (
     <div className="space-y-2">
@@ -109,15 +157,44 @@ export function KeyValueEditor({ value, onChange, keyLabel, keyPlaceholder, valu
         </div>
       )}
       {value.map((row, i) => (
-        <div key={i} className="grid grid-cols-1 gap-2 rounded-lg border p-2 sm:grid-cols-[minmax(0,5fr)_minmax(0,7fr)_4.5rem_2rem] sm:items-center sm:rounded-none sm:border-0 sm:p-0">
-          <Input aria-label={`${keyLabel} ${i + 1}`} value={row.key} placeholder={keyPlaceholder} onChange={(e) => set(i, { key: e.target.value })} className="font-mono text-[0.8125rem]" autoComplete="off" spellCheck={false} />
+        <div
+          key={i}
+          className="grid grid-cols-1 gap-2 rounded-lg border p-2 sm:grid-cols-[minmax(0,5fr)_minmax(0,7fr)_4.5rem_2rem] sm:items-center sm:rounded-none sm:border-0 sm:p-0"
+        >
+          <Input
+            aria-label={`${keyLabel} ${i + 1}`}
+            value={row.key}
+            placeholder={keyPlaceholder}
+            onChange={(e) => set(i, { key: e.target.value })}
+            className="font-mono text-[0.8125rem]"
+            autoComplete="off"
+            spellCheck={false}
+          />
           {row.secret ? (
-            <SecretInput aria-label={`Value for ${row.key || `entry ${i + 1}`}`} value={row.value} placeholder={valuePlaceholder} onChange={(v) => set(i, { value: v })} />
+            <SecretInput
+              aria-label={`Value for ${row.key || `entry ${i + 1}`}`}
+              value={row.value}
+              placeholder={valuePlaceholder}
+              onChange={(v) => set(i, { value: v })}
+            />
           ) : (
-            <Input aria-label={`Value for ${row.key || `entry ${i + 1}`}`} value={row.value} placeholder={valuePlaceholder} onChange={(e) => set(i, { value: e.target.value })} className="font-mono text-[0.8125rem]" autoComplete="off" spellCheck={false} />
+            <Input
+              aria-label={`Value for ${row.key || `entry ${i + 1}`}`}
+              value={row.value}
+              placeholder={valuePlaceholder}
+              onChange={(e) => set(i, { value: e.target.value })}
+              className="font-mono text-[0.8125rem]"
+              autoComplete="off"
+              spellCheck={false}
+            />
           )}
           <label className="flex items-center gap-2 text-xs text-muted-foreground">
-            <Switch size="sm" checked={row.secret} onCheckedChange={(c) => set(i, { secret: c })} aria-label={`Treat ${row.key || `entry ${i + 1}`} as secret`} />
+            <Switch
+              size="sm"
+              checked={row.secret}
+              onCheckedChange={(c) => set(i, { secret: c })}
+              aria-label={`Treat ${row.key || `entry ${i + 1}`} as secret`}
+            />
             <span className="sm:hidden">Secret (hidden in output)</span>
           </label>
           <IconBtn label={`Remove ${row.key || `entry ${i + 1}`}`} size="icon-sm" onClick={() => onChange(value.filter((_, j) => j !== i))}>
@@ -134,7 +211,21 @@ export function KeyValueEditor({ value, onChange, keyLabel, keyPlaceholder, valu
 
 // ───────────────────────── list editors ─────────────────────────
 
-export function StringListEditor({ value, onChange, placeholder, label, validate, disabled }: { value: string[]; onChange: (v: string[]) => void; placeholder: string; label: string; validate?: (v: string) => string | null; disabled?: boolean }) {
+export function StringListEditor({
+  value,
+  onChange,
+  placeholder,
+  label,
+  validate,
+  disabled,
+}: {
+  value: string[]
+  onChange: (v: string[]) => void
+  placeholder: string
+  label: string
+  validate?: (v: string) => string | null
+  disabled?: boolean
+}) {
   const [draft, setDraft] = React.useState("")
   const [error, setError] = React.useState<string | null>(null)
   const add = () => {
@@ -153,7 +244,13 @@ export function StringListEditor({ value, onChange, placeholder, label, validate
           {value.map((v) => (
             <li key={v} className="inline-flex h-6 items-center gap-1 rounded-md border bg-muted/60 pr-0.5 pl-2 font-mono text-xs">
               {v}
-              <button type="button" disabled={disabled} aria-label={`Remove ${v}`} onClick={() => onChange(value.filter((x) => x !== v))} className="flex size-5 items-center justify-center rounded text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+              <button
+                type="button"
+                disabled={disabled}
+                aria-label={`Remove ${v}`}
+                onClick={() => onChange(value.filter((x) => x !== v))}
+                className="flex size-5 items-center justify-center rounded text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              >
                 <XIcon className="size-3" />
               </button>
             </li>
@@ -222,7 +319,13 @@ export function CidrEditor({ value, onChange, disabled }: { value: CidrRule[]; o
             <li key={r.cidr} className="flex items-center gap-3 px-3 py-1.5 text-sm">
               <span className="font-mono text-[0.8125rem]">{r.cidr}</span>
               <span className="text-xs text-muted-foreground">{r.ports.length ? `ports ${r.ports.join(", ")}` : "all ports except 53"}</span>
-              <IconBtn label={`Remove ${r.cidr}`} size="icon-sm" className="ml-auto" disabled={disabled} onClick={() => onChange(value.filter((x) => x.cidr !== r.cidr))}>
+              <IconBtn
+                label={`Remove ${r.cidr}`}
+                size="icon-sm"
+                className="ml-auto"
+                disabled={disabled}
+                onClick={() => onChange(value.filter((x) => x.cidr !== r.cidr))}
+              >
                 <Trash2Icon />
               </IconBtn>
             </li>
@@ -230,8 +333,24 @@ export function CidrEditor({ value, onChange, disabled }: { value: CidrRule[]; o
         </ul>
       )}
       <div className="flex flex-wrap gap-2">
-        <Input aria-label="IP range" aria-invalid={!!error} value={cidr} disabled={disabled} placeholder="10.20.30.0/24" onChange={(e) => (setCidr(e.target.value), setError(null))} className="w-44 font-mono text-[0.8125rem]" />
-        <Input aria-label="Ports (optional, comma separated)" value={ports} disabled={disabled} placeholder="Ports, e.g. 443, 22 (optional)" onChange={(e) => (setPorts(e.target.value), setError(null))} className="w-60 font-mono text-[0.8125rem]" onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), add())} />
+        <Input
+          aria-label="IP range"
+          aria-invalid={!!error}
+          value={cidr}
+          disabled={disabled}
+          placeholder="10.20.30.0/24"
+          onChange={(e) => (setCidr(e.target.value), setError(null))}
+          className="w-44 font-mono text-[0.8125rem]"
+        />
+        <Input
+          aria-label="Ports (optional, comma separated)"
+          value={ports}
+          disabled={disabled}
+          placeholder="Ports, e.g. 443, 22 (optional)"
+          onChange={(e) => (setPorts(e.target.value), setError(null))}
+          className="w-60 font-mono text-[0.8125rem]"
+          onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), add())}
+        />
         <Button type="button" variant="outline" onClick={add} disabled={disabled || !cidr.trim()}>
           Add
         </Button>
@@ -276,8 +395,21 @@ export function DnsZoneEditor({ value, onChange }: { value: DnsZone[]; onChange:
         </ul>
       )}
       <div className="flex flex-wrap gap-2">
-        <Input aria-label="DNS zone" value={zone} placeholder="internal.corp" onChange={(e) => (setZone(e.target.value), setError(null))} className="w-48 font-mono text-[0.8125rem]" />
-        <Input aria-label="Resolver address" value={resolver} placeholder="10.0.0.53:53" onChange={(e) => (setResolver(e.target.value), setError(null))} className="w-44 font-mono text-[0.8125rem]" onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), add())} />
+        <Input
+          aria-label="DNS zone"
+          value={zone}
+          placeholder="internal.corp"
+          onChange={(e) => (setZone(e.target.value), setError(null))}
+          className="w-48 font-mono text-[0.8125rem]"
+        />
+        <Input
+          aria-label="Resolver address"
+          value={resolver}
+          placeholder="10.0.0.53:53"
+          onChange={(e) => (setResolver(e.target.value), setError(null))}
+          className="w-44 font-mono text-[0.8125rem]"
+          onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), add())}
+        />
         <Button type="button" variant="outline" onClick={add} disabled={!zone.trim() || !resolver.trim()}>
           Add
         </Button>
@@ -404,7 +536,8 @@ export function ResourceChecklist({
   emptyHint?: string
 }) {
   const toggle = (list: ID[], id: ID) => (list.includes(id) ? list.filter((x) => x !== id) : [...list, id])
-  if (!credentials.length && !mcpServers.length) return <p className="text-sm text-muted-foreground">{emptyHint ?? "No credentials or connectors are enabled on this workspace."}</p>
+  if (!credentials.length && !mcpServers.length)
+    return <p className="text-sm text-muted-foreground">{emptyHint ?? "No credentials or connectors are enabled on this workspace."}</p>
   return (
     <div className="space-y-3">
       {credentials.length > 0 && (
@@ -413,14 +546,20 @@ export function ResourceChecklist({
           <div className="space-y-0.5">
             {credentials.map((c) => (
               <label key={c.id} className="flex cursor-pointer items-start gap-2.5 rounded-md px-1.5 py-1.5 hover:bg-muted">
-                <Checkbox className="mt-0.5" checked={credentialIds.includes(c.id)} onCheckedChange={() => onChange(toggle(credentialIds, c.id), mcpServerIds)} />
+                <Checkbox
+                  className="mt-0.5"
+                  checked={credentialIds.includes(c.id)}
+                  onCheckedChange={() => onChange(toggle(credentialIds, c.id), mcpServerIds)}
+                />
                 <span className="min-w-0 flex-1 text-sm">
                   <span className="flex flex-wrap items-center gap-1.5">
                     <KeyRoundIcon className="size-3.5 text-muted-foreground" />
                     <span className="font-mono text-[0.8125rem]">{c.name}</span>
                     <Pill>{c.kind === "env" ? "API keys" : "Browser login"}</Pill>
                   </span>
-                  <span className="block text-xs text-muted-foreground">{c.kind === "env" ? c.env.map((e) => e.key).join(", ") : c.targetDomains.join(", ")}</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {c.kind === "env" ? c.env.map((e) => e.key).join(", ") : c.targetDomains.join(", ")}
+                  </span>
                 </span>
               </label>
             ))}
@@ -433,7 +572,11 @@ export function ResourceChecklist({
           <div className="space-y-0.5">
             {mcpServers.map((m) => (
               <label key={m.id} className="flex cursor-pointer items-start gap-2.5 rounded-md px-1.5 py-1.5 hover:bg-muted">
-                <Checkbox className="mt-0.5" checked={mcpServerIds.includes(m.id)} onCheckedChange={() => onChange(credentialIds, toggle(mcpServerIds, m.id))} />
+                <Checkbox
+                  className="mt-0.5"
+                  checked={mcpServerIds.includes(m.id)}
+                  onCheckedChange={() => onChange(credentialIds, toggle(mcpServerIds, m.id))}
+                />
                 <span className="min-w-0 flex-1 text-sm">
                   <span className="flex flex-wrap items-center gap-1.5">
                     <PlugIcon className="size-3.5 text-muted-foreground" />
@@ -451,7 +594,21 @@ export function ResourceChecklist({
   )
 }
 
-export function FieldBlock({ label, htmlFor, hint, error, children, className }: { label: string; htmlFor?: string; hint?: React.ReactNode; error?: string | null; children: React.ReactNode; className?: string }) {
+export function FieldBlock({
+  label,
+  htmlFor,
+  hint,
+  error,
+  children,
+  className,
+}: {
+  label: string
+  htmlFor?: string
+  hint?: React.ReactNode
+  error?: string | null
+  children: React.ReactNode
+  className?: string
+}) {
   return (
     <div className={cn("space-y-1.5", className)}>
       <Label htmlFor={htmlFor}>{label}</Label>
@@ -466,12 +623,33 @@ export function FieldBlock({ label, htmlFor, hint, error, children, className }:
   )
 }
 
-export function MultiSelect({ label, options, value, onChange, placeholder }: { label: string; options: { id: string; label: string }[]; value: string[]; onChange: (v: string[]) => void; placeholder: string }) {
+export function MultiSelect({
+  label,
+  options,
+  value,
+  onChange,
+  placeholder,
+}: {
+  label: string
+  options: { id: string; label: string }[]
+  value: string[]
+  onChange: (v: string[]) => void
+  placeholder: string
+}) {
   return (
     <Popover>
       <PopoverTrigger asChild>
         <Button type="button" variant="outline" aria-label={label} className="w-full justify-between font-normal">
-          <span className="truncate">{value.length ? options.filter((o) => value.includes(o.id)).map((o) => o.label).join(", ") : <span className="text-muted-foreground">{placeholder}</span>}</span>
+          <span className="truncate">
+            {value.length ? (
+              options
+                .filter((o) => value.includes(o.id))
+                .map((o) => o.label)
+                .join(", ")
+            ) : (
+              <span className="text-muted-foreground">{placeholder}</span>
+            )}
+          </span>
           <ChevronsUpDownIcon className="text-muted-foreground" />
         </Button>
       </PopoverTrigger>

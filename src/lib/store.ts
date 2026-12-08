@@ -1,6 +1,7 @@
 import { produce, type Draft } from "immer"
 import type { ReactNode } from "react"
 import { create } from "zustand"
+
 import { DB_VERSION, seedDb } from "./seed"
 import type { Db, ID, User, Workspace } from "./types"
 

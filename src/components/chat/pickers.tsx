@@ -1,8 +1,16 @@
 import { ChevronDownIcon, KeyRoundIcon, MapIcon, ZapIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuTrigger, DropdownMenuRadioGroup, DropdownMenuRadioItem } from "@/components/ui/dropdown-menu"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+
 import { ResourceChecklist } from "@/components/editors"
+import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { useDb } from "@/lib/store"
 import type { ID, Workspace } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -11,7 +19,11 @@ export type Entry = "plan" | "direct_execution"
 
 const ENTRY: Record<Entry, { label: string; icon: typeof MapIcon; desc: string }> = {
   plan: { label: "Plan", icon: MapIcon, desc: "Read-only research first. Nothing changes until you approve a plan. Best for most tasks." },
-  direct_execution: { label: "Execute", icon: ZapIcon, desc: "The agent starts changing things right away, without a plan. Team data sources are not available." },
+  direct_execution: {
+    label: "Execute",
+    icon: ZapIcon,
+    desc: "The agent starts changing things right away, without a plan. Team data sources are not available.",
+  },
 }
 
 export function EntrySelect({ value, onChange, disabled }: { value: Entry; onChange: (v: Entry) => void; disabled?: boolean }) {
@@ -19,7 +31,12 @@ export function EntrySelect({ value, onChange, disabled }: { value: Entry; onCha
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" disabled={disabled} className="rounded-full px-2.5 text-muted-foreground hover:text-foreground" aria-label={`Start mode: ${cur.label}`}>
+        <Button
+          variant="ghost"
+          disabled={disabled}
+          className="rounded-full px-2.5 text-muted-foreground hover:text-foreground"
+          aria-label={`Start mode: ${cur.label}`}
+        >
           <cur.icon /> {cur.label} <ChevronDownIcon className="opacity-60" />
         </Button>
       </DropdownMenuTrigger>
@@ -44,7 +61,19 @@ export function EntrySelect({ value, onChange, disabled }: { value: Entry; onCha
   )
 }
 
-export function ResourcePicker({ workspace, credentialIds, mcpServerIds, onChange, disabled }: { workspace: Workspace; credentialIds: ID[]; mcpServerIds: ID[]; onChange: (c: ID[], m: ID[]) => void; disabled?: boolean }) {
+export function ResourcePicker({
+  workspace,
+  credentialIds,
+  mcpServerIds,
+  onChange,
+  disabled,
+}: {
+  workspace: Workspace
+  credentialIds: ID[]
+  mcpServerIds: ID[]
+  onChange: (c: ID[], m: ID[]) => void
+  disabled?: boolean
+}) {
   const db = useDb()
   const creds = db.credentials.filter((c) => workspace.enabledCredentialIds.includes(c.id))
   const mcp = db.mcpServers.filter((m) => workspace.enabledMcpServerIds.includes(m.id))
@@ -52,14 +81,28 @@ export function ResourcePicker({ workspace, credentialIds, mcpServerIds, onChang
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant="ghost" disabled={disabled} className={cn("rounded-full px-2.5 text-muted-foreground hover:text-foreground", n > 0 && "text-foreground")} aria-label={`Credentials and connectors: ${n} selected`}>
+        <Button
+          variant="ghost"
+          disabled={disabled}
+          className={cn("rounded-full px-2.5 text-muted-foreground hover:text-foreground", n > 0 && "text-foreground")}
+          aria-label={`Credentials and connectors: ${n} selected`}
+        >
           <KeyRoundIcon /> {n === 0 ? "No credentials" : `${n} selected`} <ChevronDownIcon className="opacity-60" />
         </Button>
       </PopoverTrigger>
       <PopoverContent align="start" className="max-h-[60svh] w-[min(24rem,calc(100vw-2rem))] overflow-y-auto">
         <p className="mb-0.5 text-sm font-medium">Give this session access to</p>
-        <p className="mb-3 text-xs text-muted-foreground">Nothing is selected by default. When a session has access to something, its risky actions are safety-checked before they run.</p>
-        <ResourceChecklist credentials={creds} mcpServers={mcp} credentialIds={credentialIds} mcpServerIds={mcpServerIds} onChange={onChange} emptyHint="No credentials or connectors are enabled on this workspace. A Workspace Admin can enable them in Workspace settings." />
+        <p className="mb-3 text-xs text-muted-foreground">
+          Nothing is selected by default. When a session has access to something, its risky actions are safety-checked before they run.
+        </p>
+        <ResourceChecklist
+          credentials={creds}
+          mcpServers={mcp}
+          credentialIds={credentialIds}
+          mcpServerIds={mcpServerIds}
+          onChange={onChange}
+          emptyHint="No credentials or connectors are enabled on this workspace. A Workspace Admin can enable them in Workspace settings."
+        />
       </PopoverContent>
     </Popover>
   )

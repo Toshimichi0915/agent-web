@@ -1,8 +1,9 @@
+import { ArrowUpIcon, FileIcon, PaperclipIcon, PlusIcon, SquareIcon, UploadIcon, XIcon } from "lucide-react"
 import * as React from "react"
 import { toast } from "sonner"
-import { ArrowUpIcon, FileIcon, PaperclipIcon, PlusIcon, SquareIcon, UploadIcon, XIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
+
 import { IconBtn, PiBadge } from "@/components/shared"
+import { Button } from "@/components/ui/button"
 import { addUpload } from "@/lib/actions"
 import { bytes } from "@/lib/format"
 import { useDb, useMe } from "@/lib/store"
@@ -62,7 +63,8 @@ export const Composer = React.forwardRef<
       if (!r.ok) toast.error(r.error)
       else {
         setAttached((a) => [...a, r.value.id])
-        if (r.value.piFlagged) toast.warning(`${f.name} looks like it may contain instructions aimed at the agent. It is still attached, but treated as information only.`)
+        if (r.value.piFlagged)
+          toast.warning(`${f.name} looks like it may contain instructions aimed at the agent. It is still attached, but treated as information only.`)
       }
     }
   }
@@ -166,7 +168,13 @@ export const Composer = React.forwardRef<
             e.target.value = ""
           }}
         />
-        <IconBtn label={`Attach files (up to ${db.config.workspaces.max_upload_mb} MB each)`} variant="ghost" className="rounded-full" disabled={disabled} onClick={() => fileInput.current?.click()}>
+        <IconBtn
+          label={`Attach files (up to ${db.config.workspaces.max_upload_mb} MB each)`}
+          variant="ghost"
+          className="rounded-full"
+          disabled={disabled}
+          onClick={() => fileInput.current?.click()}
+        >
           <PlusIcon className="hidden sm:block" />
           <PaperclipIcon className="sm:hidden" />
         </IconBtn>

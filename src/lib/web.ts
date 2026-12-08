@@ -97,7 +97,8 @@ const WEB_ERROR_TEXT: Record<string, string> = {
   quota_exceeded: "The workspace ran out of disk space. Free up space, then start the web sandbox again.",
   host_disk_low: "The hortus server is low on disk space. Ask a System Admin to free some up, then start the web sandbox again.",
   vm_crash_loop: "The web sandbox crashed several times in a row and was stopped. Check the app logs, then start it again.",
-  mux_protocol_violation: "The web sandbox sent unexpected data and was stopped as a precaution. Start it again; if it happens again, check what the apps are running.",
+  mux_protocol_violation:
+    "The web sandbox sent unexpected data and was stopped as a precaution. Start it again; if it happens again, check what the apps are running.",
   user_disabled: "The workspace owner's account was disabled.",
   no_active_admin: "This group has no active Workspace Admin, so apps can't run until a System Admin assigns one.",
   stopped_manually: "Stopped by a Workspace Admin.",

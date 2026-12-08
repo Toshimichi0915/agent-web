@@ -1,13 +1,14 @@
+import { CalendarClockIcon, KeyRoundIcon, MoreHorizontalIcon, PencilIcon, PlugIcon, PlusIcon, Trash2Icon, TriangleAlertIcon } from "lucide-react"
 import * as React from "react"
 import { Link, useParams } from "react-router"
 import { toast } from "sonner"
-import { CalendarClockIcon, KeyRoundIcon, MoreHorizontalIcon, PencilIcon, PlugIcon, PlusIcon, Trash2Icon, TriangleAlertIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { Switch } from "@/components/ui/switch"
+
 import { TopBar } from "@/components/layout/app-shell"
 import { ScheduleDialog } from "@/components/schedule-form"
 import { Callout, EmptyState, ModeBadge, Pill, STATUS_LABEL, StatusBadge, toastResult } from "@/components/shared"
+import { Button } from "@/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { Switch } from "@/components/ui/switch"
 import { deleteSchedule, setScheduleEnabled, validateSchedule } from "@/lib/actions"
 import { relTime } from "@/lib/format"
 import { isMember, isTerminal, isWorkspaceAdmin, userName } from "@/lib/perms"
@@ -49,14 +50,17 @@ export function SchedulesList({ workspaceId }: { workspaceId: ID }) {
     <>
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm text-muted-foreground">
-          {schedules.length === 0 ? "No schedules yet." : `${schedules.filter((s) => s.enabled).length} of ${schedules.length} enabled.`} Minimum interval: {db.config.limits.min_schedule_interval_min} minutes.
+          {schedules.length === 0 ? "No schedules yet." : `${schedules.filter((s) => s.enabled).length} of ${schedules.length} enabled.`} Minimum interval:{" "}
+          {db.config.limits.min_schedule_interval_min} minutes.
         </p>
         {admin ? (
           <Button onClick={() => setDlg({ open: true, schedule: null })} disabled={w.configInvalid}>
             <PlusIcon /> New schedule
           </Button>
         ) : (
-          <Pill title="Only Workspace Admins can create, edit or delete schedules. You can ask the agent to propose one; an admin then approves it.">View only</Pill>
+          <Pill title="Only Workspace Admins can create, edit or delete schedules. You can ask the agent to propose one; an admin then approves it.">
+            View only
+          </Pill>
         )}
       </div>
       {w.configInvalid && (
@@ -107,9 +111,7 @@ export function SchedulesList({ workspaceId }: { workspaceId: ID }) {
                     <dl className="mt-2.5 grid gap-x-6 gap-y-1 text-[0.8125rem] sm:grid-cols-2">
                       <div className="flex gap-2">
                         <dt className="shrink-0 text-muted-foreground">Repeats</dt>
-                        <dd className="min-w-0 truncate">
-                          {describeRule(sch.rrule)}
-                        </dd>
+                        <dd className="min-w-0 truncate">{describeRule(sch.rrule)}</dd>
                       </div>
                       <div className="flex gap-2">
                         <dt className="shrink-0 text-muted-foreground">Next run</dt>
@@ -205,7 +207,9 @@ export function SchedulesPage() {
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto w-full max-w-3xl px-4 pt-2 pb-12 sm:px-6">
           <h1 className="mb-1 text-xl font-semibold tracking-tight">Schedules</h1>
-          <p className="mb-5 text-sm text-muted-foreground">Recurring unattended runs in this workspace. Each run starts a fresh session from the schedule's prompt.</p>
+          <p className="mb-5 text-sm text-muted-foreground">
+            Recurring unattended runs in this workspace. Each run starts a fresh session from the schedule's prompt.
+          </p>
           <SchedulesList workspaceId={w.id} />
         </div>
       </div>

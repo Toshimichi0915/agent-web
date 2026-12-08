@@ -1,8 +1,9 @@
-import { Link, useParams } from "react-router"
 import { GlobeIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
+import { Link, useParams } from "react-router"
+
 import { TopBar } from "@/components/layout/app-shell"
 import { Callout, Mono, Section } from "@/components/shared"
+import { Button } from "@/components/ui/button"
 import { WebSandboxPanel, WebSitesList } from "@/components/web"
 import { isMember, isSysAdmin, isWorkspaceAdmin } from "@/lib/perms"
 import { useDb, useMe } from "@/lib/store"
@@ -43,7 +44,11 @@ export function WebAppsPage() {
                   ) : undefined
                 }
               >
-                {hasSites ? "Apps listed below aren't reachable. Workspace Admins can still turn them off or delete them." : isSysAdmin(me) ? "Set a domain for apps under Admin → System → Web hosting." : "Ask a System Admin if you need it."}
+                {hasSites
+                  ? "Apps listed below aren't reachable. Workspace Admins can still turn them off or delete them."
+                  : isSysAdmin(me)
+                    ? "Set a domain for apps under Admin → System → Web hosting."
+                    : "Ask a System Admin if you need it."}
               </Callout>
             </div>
           )}
@@ -65,19 +70,26 @@ export function WebAppsPage() {
             <Section title="Good to know">
               <ul className="list-disc space-y-1.5 rounded-xl border bg-card py-3 pr-4 pl-8 text-[0.8125rem]">
                 <li>
-                  Apps set to <strong>Workspace members</strong> ask visitors to sign in to hortus, then only let in members of this workspace. Apps set to <strong>Anyone with the link</strong> need no sign-in.
+                  Apps set to <strong>Workspace members</strong> ask visitors to sign in to hortus, then only let in members of this workspace. Apps set to{" "}
+                  <strong>Anyone with the link</strong> need no sign-in.
                 </li>
                 <li>
                   Apps run the files in <Mono>/workspace</Mono> directly. After you or the agent change an app's code, restart the app to load the change.
                 </li>
                 <li>Apps keep running after sessions end, and start again by themselves if the hortus server restarts.</li>
                 <li>
-                  Apps can reach the public internet{w.webAllowInternalEgress ? " and the internal networks this workspace is allowed to reach" : ", but not internal company networks"}. They can't reach other hortus apps.
+                  Apps can reach the public internet
+                  {w.webAllowInternalEgress ? " and the internal networks this workspace is allowed to reach" : ", but not internal company networks"}. They
+                  can't reach other hortus apps.
                 </li>
                 <li>
-                  If an app writes to a database file such as SQLite, don't change that file from a session or SSH at the same time. Stop the app first, or go through the app.
+                  If an app writes to a database file such as SQLite, don't change that file from a session or SSH at the same time. Stop the app first, or go
+                  through the app.
                 </li>
-                <li>Anything in this workspace, including other apps and agent sessions, can read files and secrets used by an app here. Keep sensitive apps in their own workspace.</li>
+                <li>
+                  Anything in this workspace, including other apps and agent sessions, can read files and secrets used by an app here. Keep sensitive apps in
+                  their own workspace.
+                </li>
               </ul>
               {admin && (
                 <p className="mt-2 text-xs text-muted-foreground">

@@ -161,6 +161,7 @@ export function formFromRule(rrule: string): RuleForm {
   if (kv.FREQ === "HOURLY" && !kv.BYHOUR && !kv.BYDAY) return { ...base, preset: "hourly", interval, time: `00:${pad(kv.BYMINUTE)}` }
   if (kv.FREQ === "DAILY" && !kv.BYDAY && kv.BYHOUR) return { ...base, preset: "daily", interval, time }
   if (kv.FREQ === "WEEKLY" && kv.BYDAY && kv.BYHOUR && interval === 1) return { ...base, preset: "weekly", days: kv.BYDAY.split(","), time }
-  if (kv.FREQ === "MONTHLY" && kv.BYMONTHDAY && /^\d+$/.test(kv.BYMONTHDAY) && kv.BYHOUR && interval === 1) return { ...base, preset: "monthly", monthDay: Number(kv.BYMONTHDAY), time }
+  if (kv.FREQ === "MONTHLY" && kv.BYMONTHDAY && /^\d+$/.test(kv.BYMONTHDAY) && kv.BYHOUR && interval === 1)
+    return { ...base, preset: "monthly", monthDay: Number(kv.BYMONTHDAY), time }
   return base
 }

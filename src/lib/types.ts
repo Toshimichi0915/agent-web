@@ -293,25 +293,9 @@ export type Schedule = {
   created: string
 }
 
-export type SessionStatus =
-  | "queued"
-  | "running"
-  | "awaiting_approval"
-  | "classifier_halted"
-  | "waiting"
-  | "done"
-  | "failed"
-  | "aborted"
+export type SessionStatus = "queued" | "running" | "awaiting_approval" | "classifier_halted" | "waiting" | "done" | "failed" | "aborted"
 
-export type AccessKind =
-  | "dof"
-  | "web"
-  | "web_logs"
-  | "trigger_channel"
-  | "rollback"
-  | "upload"
-  | "browser"
-  | "mcp"
+export type AccessKind = "dof" | "web" | "web_logs" | "trigger_channel" | "rollback" | "upload" | "browser" | "mcp"
 
 export type Access = {
   sourceKind: AccessKind
@@ -424,13 +408,7 @@ export type Session = {
 }
 
 export type ApprovalKind =
-  | "plan_to_execution"
-  | "add_credential"
-  | "add_mcp_server"
-  | "rollback_to_plan"
-  | "schedule_register"
-  | "web_site_register"
-  | "classifier_override"
+  "plan_to_execution" | "add_credential" | "add_mcp_server" | "rollback_to_plan" | "schedule_register" | "web_site_register" | "classifier_override"
 
 export type GateBFinding = { severity: "info" | "warn"; text: string; span?: string }
 

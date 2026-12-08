@@ -1,17 +1,18 @@
+import { FolderKanbanIcon, TriangleAlertIcon } from "lucide-react"
 import * as React from "react"
 import { Link, Navigate, useNavigate, useParams } from "react-router"
-import { FolderKanbanIcon, TriangleAlertIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select"
+
 import { TopBar } from "@/components/layout/app-shell"
 import { EmptyState } from "@/components/shared"
+import { Button } from "@/components/ui/button"
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { isMember, isSysAdmin, myWorkspaces } from "@/lib/perms"
 import { useDb, useMe } from "@/lib/store"
 import { lastWorkspaceId } from "@/lib/ui"
 import { cn } from "@/lib/utils"
 import { AccountSection } from "./account"
-import { ACCOUNT, ADMIN, MINE, type NavItem, WORKSPACE } from "./nav"
 import { AdminSection } from "./admin"
+import { ACCOUNT, ADMIN, MINE, WORKSPACE, type NavItem } from "./nav"
 import { WorkspaceSection } from "./workspace"
 
 export function SettingsPage({ group }: { group: "account" | "workspace" | "admin" }) {
@@ -22,7 +23,8 @@ export function SettingsPage({ group }: { group: "account" | "workspace" | "admi
   const sys = isSysAdmin(me)
   const mine = myWorkspaces(db, me)
   const urlWs = db.workspaces.find((w) => w.id === wid)
-  const navWs = (group === "workspace" && urlWs && (isMember(db, me, urlWs) || sys) ? urlWs : undefined) ?? mine.find((w) => w.id === lastWorkspaceId()) ?? mine[0]
+  const navWs =
+    (group === "workspace" && urlWs && (isMember(db, me, urlWs) || sys) ? urlWs : undefined) ?? mine.find((w) => w.id === lastWorkspaceId()) ?? mine[0]
   const wsOptions = navWs && !mine.some((w) => w.id === navWs.id) ? [...mine, navWs] : mine
   const wsItems = WORKSPACE.filter((i) => i.id !== "shared" || navWs?.ownerKind === "group")
 
@@ -44,7 +46,8 @@ export function SettingsPage({ group }: { group: "account" | "workspace" | "admi
 
   let body: React.ReactNode
   if (group === "workspace") {
-    if (!urlWs || !(isMember(db, me, urlWs) || sys)) body = <EmptyState icon={<FolderKanbanIcon />} title="Workspace not available" description="It may have been deleted, or you are not a member of it." />
+    if (!urlWs || !(isMember(db, me, urlWs) || sys))
+      body = <EmptyState icon={<FolderKanbanIcon />} title="Workspace not available" description="It may have been deleted, or you are not a member of it." />
     else if (!current) return <Navigate to={`/settings/workspace/${urlWs.id}/general`} replace />
     else body = <WorkspaceSection workspace={urlWs} section={section} />
   } else if (!current) {
@@ -52,7 +55,10 @@ export function SettingsPage({ group }: { group: "account" | "workspace" | "admi
   } else body = group === "admin" ? <AdminSection section={section} /> : <AccountSection section={section} />
 
   const wsSelect = navWs && (
-    <Select value={navWs.id} onValueChange={(v) => navigate(`/settings/workspace/${v}/${group === "workspace" && wsItems.some((i) => i.id === section) ? section : "general"}`)}>
+    <Select
+      value={navWs.id}
+      onValueChange={(v) => navigate(`/settings/workspace/${v}/${group === "workspace" && wsItems.some((i) => i.id === section) ? section : "general"}`)}
+    >
       <SelectTrigger size="sm" className="mb-1 w-full" aria-label="Workspace to configure">
         <SelectValue />
       </SelectTrigger>
@@ -95,7 +101,9 @@ export function SettingsPage({ group }: { group: "account" | "workspace" | "admi
                       >
                         <i.icon className="size-4 shrink-0" />
                         <span className="truncate">{i.label}</span>
-                        {g.key === "workspace" && i.id === "resources" && navWs?.configInvalid && <TriangleAlertIcon className="ml-auto size-3.5 text-amber-600" aria-label="Needs setup" />}
+                        {g.key === "workspace" && i.id === "resources" && navWs?.configInvalid && (
+                          <TriangleAlertIcon className="ml-auto size-3.5 text-amber-600" aria-label="Needs setup" />
+                        )}
                       </Link>
                     </li>
                   )
@@ -107,11 +115,14 @@ export function SettingsPage({ group }: { group: "account" | "workspace" | "admi
         <div ref={mainRef} className="min-w-0 flex-1 overflow-y-auto">
           <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-8">
             <div className="mb-5 space-y-2 md:hidden">
-              <Select value={`${activeGroup}:${section}`} onValueChange={(v) => {
-                const [gk, id] = v.split(":")
-                const g = groups.find((x) => x.key === gk)
-                if (g) navigate(`${g.base}/${id}`)
-              }}>
+              <Select
+                value={`${activeGroup}:${section}`}
+                onValueChange={(v) => {
+                  const [gk, id] = v.split(":")
+                  const g = groups.find((x) => x.key === gk)
+                  if (g) navigate(`${g.base}/${id}`)
+                }}
+              >
                 <SelectTrigger className="w-full" aria-label="Settings section">
                   <SelectValue />
                 </SelectTrigger>
