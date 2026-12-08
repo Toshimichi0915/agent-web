@@ -32,6 +32,7 @@ const PROBLEM_EVENTS: EventType[] = [
   "workspace_config_invalid",
   "resource_revoked",
   "credential_revoked",
+  "schedule_skill_changed",
   "web_site_crashed",
   "web_vm_stopped",
 ]
@@ -181,7 +182,9 @@ export function InboxPage() {
                       n.sessionId && w
                         ? `/w/${w.id}/s/${n.sessionId}`
                         : w
-                          ? `/settings/workspace/${w.id}/${n.eventType === "quota_exceeded" ? "storage" : "resources"}`
+                          ? n.eventType === "schedule_skill_changed"
+                            ? `/w/${w.id}/schedules`
+                            : `/settings/workspace/${w.id}/${n.eventType === "quota_exceeded" ? "storage" : "resources"}`
                           : "/inbox"
                     const tone = ACTION_EVENTS.includes(n.eventType) ? "amber" : PROBLEM_EVENTS.includes(n.eventType) ? "rose" : "neutral"
                     return (

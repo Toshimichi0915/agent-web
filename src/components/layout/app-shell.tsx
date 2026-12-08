@@ -20,6 +20,7 @@ import {
   SearchIcon,
   SettingsIcon,
   ShieldIcon,
+  SparklesIcon,
   SquarePenIcon,
   SquareTerminalIcon,
   SunIcon,
@@ -278,6 +279,9 @@ function UserMenu() {
             </SidebarMenuButton>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" side={isMobile ? "top" : "right"} sideOffset={4} className="w-64">
+            <DropdownMenuItem onSelect={() => navigate("/settings/instructions")}>
+              <SparklesIcon /> Personal instructions &amp; skills
+            </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => navigate("/settings/profile")}>
               <SettingsIcon /> Settings
             </DropdownMenuItem>
@@ -450,6 +454,14 @@ function AppSidebar({ current }: { current: Workspace | undefined }) {
                     </SidebarMenuButton>
                   </SidebarMenuItem>
                   <SidebarMenuItem>
+                    <SidebarMenuButton asChild tooltip="Instructions & skills" isActive={at(`${base}/instructions`)}>
+                      <Link to={`${base}/instructions`} onClick={close}>
+                        <SparklesIcon />
+                        <span>Instructions &amp; skills</span>
+                      </Link>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                  <SidebarMenuItem>
                     <SidebarMenuButton asChild tooltip="SSH & SFTP" isActive={at(`${base}/ssh`)}>
                       <Link to={`${base}/ssh`} onClick={close}>
                         <SquareTerminalIcon />
@@ -597,6 +609,9 @@ function CommandPalette({ current }: { current: Workspace | undefined }) {
                 <CommandItem onSelect={() => go(`/w/${current.id}/files`)}>
                   <FolderIcon /> Browse files
                 </CommandItem>
+                <CommandItem onSelect={() => go(`/w/${current.id}/instructions`)}>
+                  <SparklesIcon /> Workspace instructions &amp; skills
+                </CommandItem>
                 <CommandItem onSelect={() => go(`/w/${current.id}/ssh`)}>
                   <SquareTerminalIcon /> Connect with SSH or SFTP
                 </CommandItem>
@@ -613,6 +628,9 @@ function CommandPalette({ current }: { current: Workspace | undefined }) {
                 </CommandItem>
               </>
             )}
+            <CommandItem onSelect={() => go("/settings/instructions")}>
+              <SparklesIcon /> Personal instructions &amp; skills
+            </CommandItem>
             <CommandItem onSelect={() => go("/settings/profile")}>
               <UserIcon /> Account settings
             </CommandItem>
@@ -675,6 +693,7 @@ function ShortcutsDialog() {
     ["Toggle sidebar", [MOD, "B"]],
     ["Send message", ["Enter"]],
     ["New line", ["Shift", "Enter"]],
+    ["Open skills picker in chat", ["/"]],
     ["Interrupt the running turn", ["Esc"]],
     ["Show keyboard shortcuts", [MOD, "/"]],
   ]

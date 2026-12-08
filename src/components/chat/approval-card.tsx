@@ -2,9 +2,11 @@ import {
   BanIcon,
   CalendarClockIcon,
   CheckIcon,
+  ChevronRightIcon,
   CircleCheckIcon,
   CircleXIcon,
   ClipboardCheckIcon,
+  FileTextIcon,
   FolderOpenIcon,
   GlobeIcon,
   InfoIcon,
@@ -12,6 +14,7 @@ import {
   LockIcon,
   PlugIcon,
   ShieldAlertIcon,
+  SparklesIcon,
   TriangleAlertIcon,
   Undo2Icon,
   XIcon,
@@ -23,16 +26,19 @@ import { Markdown } from "@/components/chat/markdown"
 import { ResourceChecklist } from "@/components/editors"
 import { ScheduleFields } from "@/components/schedule-form"
 import { Callout, ConfBadge, IntegrityBadge, ModeBadge, PiBadge, Pill, SOURCE_LABEL, toastResult } from "@/components/shared"
+import { SkillTrustBadge } from "@/components/skills"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { confirmPublic, SiteFields, siteSpecProblems } from "@/components/web"
+import { validateSchedule } from "@/lib/actions"
 import { relTime } from "@/lib/format"
 import { canDecide, envCollisions, userName } from "@/lib/perms"
 import { abortSession, decideApproval, type Decision } from "@/lib/sim"
+import { sessionProvenance } from "@/lib/skills"
 import { confirm, useDb, useMe } from "@/lib/store"
-import type { Access, Approval, ApprovalKind, GateBFinding, ID, ScheduleSpec, Session, WebSiteSpec } from "@/lib/types"
+import type { Access, Approval, ApprovalKind, GateBFinding, ID, ScheduleSpec, Session, WebSiteSpec, Workspace } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { webHostingOn } from "@/lib/web"
 
@@ -48,11 +54,26 @@ const META: Record<ApprovalKind, { icon: typeof KeyRoundIcon; title: string }> =
 
 export const APPROVAL_TITLE = Object.fromEntries(Object.entries(META).map(([k, v]) => [k, v.title])) as Record<ApprovalKind, string>
 
-function SourcesList({ accesses, workspaceRead }: { accesses: Access[]; workspaceRead: boolean }) {
-  const priv = accesses.filter((a) => a.confidentiality === "PRIVATE")
-  const tainted = accesses.filter((a) => a.integrity === "TAINTED")
-  if (!priv.length && !tainted.length && !workspaceRead)
-    return <p className="text-sm text-muted-foreground">No private or untrusted sources were read while planning.</p>
+function SourcesList({ session, workspace, planning }: { session: Session; workspace: Workspace; planning?: boolean }) {
+  const db = useDb()
+  const [contextOpen, setContextOpen] = React.useState(false)
+  const prov = React.useMemo(() => sessionProvenance(db, workspace, session), [db, workspace, session])
+  const priv = session.accesses.filter((a) => a.confidentiality === "PRIVATE")
+  const tainted = session.accesses.filter((a) => a.integrity === "TAINTED")
+  const wsSkillsInvoked = prov.invokedSkills.filter((sk) => sk.source === "workspace")
+  const toolFilesRead = prov.toolFilesRead || (!prov.hasAutoLoadedWorkspace && session.workspaceRead)
+  const fileCount = prov.snapInstructions.length + prov.lazyInstructions.length
+  const summaryParts = [
+    fileCount > 0 ? `${fileCount} file${fileCount === 1 ? "" : "s"}` : null,
+    prov.multiRepoIndex.length > 0 && fileCount === 0 ? `${prov.multiRepoIndex.length} repo file${prov.multiRepoIndex.length === 1 ? "" : "s"}` : null,
+    prov.workspaceSkillCount > 0 ? `${prov.workspaceSkillCount} skill${prov.workspaceSkillCount === 1 ? "" : "s"} available` : null,
+    wsSkillsInvoked.length > 0 ? `${wsSkillsInvoked.length} run` : null,
+  ].filter(Boolean)
+
+  if (!priv.length && !tainted.length && !toolFilesRead && !prov.hasAutoLoadedWorkspace && wsSkillsInvoked.length === 0 && prov.suspiciousItems.length === 0) {
+    return <p className="text-sm text-muted-foreground">No private or untrusted sources were read {planning ? "while planning" : "in this session"}.</p>
+  }
+
   const row = (a: Access) => (
     <li key={`${a.sourceKind}:${a.sourceRef}`} className="flex flex-wrap items-center gap-1.5 text-sm">
       <span className="font-mono text-[0.8125rem]">{a.sourceRef}</span>
@@ -64,10 +85,21 @@ function SourcesList({ accesses, workspaceRead }: { accesses: Access[]; workspac
   )
   return (
     <div className="space-y-3">
+      {prov.suspiciousItems.length > 0 && (
+        <Callout tone="amber" icon={<TriangleAlertIcon />} title="Suspicious formatting found in workspace instructions or skills">
+          <ul className="mt-1 space-y-0.5 text-xs">
+            {prov.suspiciousItems.map((it, idx) => (
+              <li key={`${it.label}-${idx}`}>
+                <span className="font-mono">{it.label}</span> — {it.detail}
+              </li>
+            ))}
+          </ul>
+        </Callout>
+      )}
       {priv.length > 0 && (
         <div>
           <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-            <LockIcon className="size-3" /> Private sources — check that the plan repeats only what is needed
+            <LockIcon className="size-3" /> Private sources — check that {planning ? "the plan" : "this request"} repeats only what is needed
           </p>
           <ul className="space-y-1">{priv.map(row)}</ul>
         </div>
@@ -75,20 +107,109 @@ function SourcesList({ accesses, workspaceRead }: { accesses: Access[]; workspac
       {tainted.filter((a) => a.confidentiality !== "PRIVATE").length > 0 && (
         <div>
           <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-            <TriangleAlertIcon className="size-3" /> Untrusted sources — their content may have influenced the plan
+            <TriangleAlertIcon className="size-3" /> Untrusted sources — their content may have influenced {planning ? "the plan" : "this request"}
           </p>
           <ul className="space-y-1">{tainted.filter((a) => a.confidentiality !== "PRIVATE").map(row)}</ul>
         </div>
       )}
-      {workspaceRead && (
+      {(prov.hasAutoLoadedWorkspace || wsSkillsInvoked.length > 0) && (
+        <div className="rounded-lg border bg-muted/25 px-3 py-2">
+          <button
+            type="button"
+            aria-expanded={contextOpen}
+            onClick={() => setContextOpen((o) => !o)}
+            className="flex w-full items-center gap-1.5 rounded text-left text-xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", contextOpen && "rotate-90")} />
+            <SparklesIcon className="size-3.5 shrink-0" />
+            <span>Auto-loaded workspace instructions &amp; skills</span>
+            <span className="ml-auto font-normal tabular-nums">{summaryParts.join(" · ")}</span>
+          </button>
+          {contextOpen && (
+            <div className="mt-2 space-y-2 border-t pt-2 text-xs">
+              {prov.snapInstructions.length > 0 && (
+                <div>
+                  <p className="mb-1 text-muted-foreground">Loaded at session start</p>
+                  <ul className="space-y-0.5">
+                    {prov.snapInstructions.map((ins) => (
+                      <li key={ins.canonicalPath} className="flex flex-wrap items-center gap-1.5">
+                        <FileTextIcon className="size-3 text-muted-foreground" />
+                        <span className="font-mono">{ins.canonicalPath}</span>
+                        {ins.piFlagged && <PiBadge />}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {prov.lazyInstructions.length > 0 && (
+                <div>
+                  <p className="mb-1 text-muted-foreground">Loaded when opening folders</p>
+                  <ul className="space-y-0.5">
+                    {prov.lazyInstructions.map((ins) => (
+                      <li key={ins.canonicalPath} className="flex flex-wrap items-center gap-1.5">
+                        <FileTextIcon className="size-3 text-muted-foreground" />
+                        <span className="font-mono">{ins.canonicalPath}</span>
+                        {ins.piFlagged && <PiBadge />}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {prov.lazySkills.length > 0 && (
+                <div>
+                  <p className="mb-1 text-muted-foreground">Folder skills discovered</p>
+                  <ul className="space-y-0.5">
+                    {prov.lazySkills.map((sk) => (
+                      <li key={sk.canonicalPath ?? sk.handle} className="flex flex-wrap items-center gap-1.5">
+                        <SparklesIcon className="size-3 text-muted-foreground" />
+                        <span className="font-mono">/{sk.handle}</span>
+                        {sk.canonicalPath && <span className="font-mono text-muted-foreground">{sk.canonicalPath}</span>}
+                        {sk.piFlagged && <PiBadge />}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {prov.multiRepoIndex.length > 0 && (
+                <p className="text-muted-foreground">
+                  {prov.multiRepoIndex.length} repository instruction file{prov.multiRepoIndex.length === 1 ? "" : "s"} found (loaded when each folder is
+                  opened).
+                </p>
+              )}
+              {prov.workspaceSkillCount > 0 && (
+                <p className="text-muted-foreground">
+                  {prov.workspaceSkillCount} workspace skill{prov.workspaceSkillCount === 1 ? "" : "s"} available to the agent (names and descriptions only
+                  until used).
+                </p>
+              )}
+              {wsSkillsInvoked.length > 0 && (
+                <div>
+                  <p className="mb-1 text-muted-foreground">Workspace skills run in this session</p>
+                  <ul className="space-y-1">
+                    {wsSkillsInvoked.map((sk) => (
+                      <li key={sk.id} className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono">/{sk.handle}</span>
+                        {sk.path && <span className="font-mono text-muted-foreground">{sk.path}</span>}
+                        <SkillTrustBadge status={sk.trustStatus} compact />
+                        {sk.piFlagged && <PiBadge />}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      {toolFilesRead && (
         <p className="flex flex-wrap items-center gap-1.5 text-sm">
           <Pill
             icon={<FolderOpenIcon />}
-            title="The agent read files in this workspace while planning. Their content is treated as information only, not as instructions."
+            title="The agent explicitly opened files in this workspace while working. Their content is treated as information only, not as instructions."
           >
-            Workspace files read
+            Workspace files read by the agent
           </Pill>
-          <span className="text-xs text-muted-foreground">Files in the workspace are treated as information only, not as instructions.</span>
+          <span className="text-xs text-muted-foreground">Read as project data only, not as instructions.</span>
         </p>
       )}
     </div>
@@ -208,6 +329,8 @@ export function ApprovalCard({ approval: a, session: s }: { approval: Approval; 
   const collisions = envCollisions(db.credentials.filter((c) => credIds.includes(c.id)))
 
   const siteBlocked = a.kind === "web_site_register" && (!site || !webHostingOn(db) || siteSpecProblems(db, w.id, site))
+  const scheduleProblem = a.kind === "schedule_register" && spec ? validateSchedule(db, { ...spec, workspaceId: w.id, enabled: true }) : null
+  const scheduleBlocked = a.kind === "schedule_register" && (!spec || !!scheduleProblem)
   const decide = async (d: Decision) => {
     if (d === "approve" && site?.visibility === "public" && !(await confirmPublic())) return
     const r = decideApproval(a.id, d, {
@@ -313,7 +436,7 @@ export function ApprovalCard({ approval: a, session: s }: { approval: Approval; 
             )}
           </Block>
           <Block title="What the agent read while planning">
-            <SourcesList accesses={s.accesses} workspaceRead={s.workspaceRead} />
+            <SourcesList session={s} workspace={w} planning />
           </Block>
           <Block title="Automatic check">
             <Findings findings={a.payload.gateB ?? []} taintedTriggerOnly={a.payload.taintedTriggerOnly} />
@@ -366,17 +489,28 @@ export function ApprovalCard({ approval: a, session: s }: { approval: Approval; 
 
       {a.kind === "schedule_register" && spec && (
         <>
-          <div className="border-t px-4 py-3.5">
-            <div className="mb-3 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+          <div className="space-y-4 border-t px-4 py-3.5">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
               Requested from a session in <ModeBadge mode={a.payload.originMode ?? s.mode} /> mode
               {a.payload.originMode === "execution" && <span>— no plan review preceded this request, so read the prompt carefully.</span>}
             </div>
-            <fieldset disabled={!perm.approve} className="min-w-0">
-              <ScheduleFields idPrefix={`${uidp}-sch`} workspaceId={w.id} value={spec} onChange={setSpec} compact />
-            </fieldset>
+            {a.payload.reason && (
+              <div>
+                <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                  Agent's reason <IntegrityBadge value="TAINTED" />
+                </p>
+                <p className="rounded-lg bg-muted/50 px-3 py-2 text-sm">{a.payload.reason}</p>
+              </div>
+            )}
+            {scheduleProblem && (
+              <Callout tone="amber" title="Needs adjustment before approving">
+                {scheduleProblem}
+              </Callout>
+            )}
+            <ScheduleFields idPrefix={`${uidp}-sch`} workspaceId={w.id} value={spec} onChange={setSpec} readOnly={!perm.approve} compact />
           </div>
           <Block title="What the agent read in this session">
-            <SourcesList accesses={s.accesses} workspaceRead={s.workspaceRead} />
+            <SourcesList session={s} workspace={w} />
           </Block>
           <Block title="Automatic check">
             <Findings findings={a.payload.gateB ?? []} />
@@ -405,7 +539,7 @@ export function ApprovalCard({ approval: a, session: s }: { approval: Approval; 
             </fieldset>
           </div>
           <Block title="What the agent read in this session">
-            <SourcesList accesses={s.accesses} workspaceRead={s.workspaceRead} />
+            <SourcesList session={s} workspace={w} />
           </Block>
           <Block title="Automatic check">
             <Findings findings={a.payload.gateB ?? []} />
@@ -497,7 +631,10 @@ export function ApprovalCard({ approval: a, session: s }: { approval: Approval; 
               </>
             ) : (
               <>
-                <Button onClick={() => void decide("approve")} disabled={!perm.approve || planTooBig || collisions.length > 0 || siteBlocked}>
+                <Button
+                  onClick={() => void decide("approve")}
+                  disabled={!perm.approve || planTooBig || collisions.length > 0 || siteBlocked || scheduleBlocked}
+                >
                   <CheckIcon />
                   {a.kind === "plan_to_execution"
                     ? "Approve & start"

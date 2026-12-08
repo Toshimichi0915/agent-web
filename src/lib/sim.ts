@@ -16,7 +16,17 @@ import {
   type Result,
 } from "./actions"
 import { errorText, nowIso, resetTime, truncate, uid } from "./format"
-import { dailyHeadroom, eligibleApprovers, envCollisions, gateCActive, isTerminal, isWorkspaceAdmin, userName, workspaceAdmins } from "./perms"
+import { dailyHeadroom, eligibleApprovers, envCollisions, gateCActive, isMember, isTerminal, isWorkspaceAdmin, userName, workspaceAdmins } from "./perms"
+import {
+  ancestorInstructionsFor,
+  buildContextSnapshotPayload,
+  discoverWorkspaceContext,
+  latestPostPhaseResetSnapshot,
+  resolveSlashTurn,
+  seenInstructionsInSession,
+  seenSkillsInSession,
+  type ResolvedSkillInvocation,
+} from "./skills"
 import { diskUsedMb } from "./ssh"
 import { getDb, getMe, mutate, setActivity, setStream, useStream } from "./store"
 import type {
@@ -31,6 +41,8 @@ import type {
   McpServer,
   ScheduleSpec,
   Session,
+  SkillInvocationInput,
+  User,
   WebSiteSpec,
   Workspace,
 } from "./types"
@@ -83,7 +95,7 @@ function upsertAccess(s: Draft<Session>, a: Omit<Access, "firstSeen">) {
 }
 
 function activityLabel(name: string, args: Record<string, unknown>): string {
-  const target = (args.command ?? args.path ?? args.url ?? args.q ?? args.pattern ?? args.query ?? args.site ?? "") as string
+  const target = (args.command ?? args.path ?? args.url ?? args.q ?? args.pattern ?? args.query ?? args.site ?? args.name ?? "") as string
   const verb: Record<string, string> = {
     Bash: "Running",
     Read: "Reading",
@@ -100,6 +112,7 @@ function activityLabel(name: string, args: Record<string, unknown>): string {
     web_list: "Listing web apps",
     web_logs: "Reading logs of",
     web_restart: "Restarting web app",
+    personal_skill_read: "Loading personal skill",
   }
   return `${verb[name] ?? `Calling ${name}`} ${truncate(String(target), 60)}`.trim()
 }
@@ -333,10 +346,15 @@ function enabledMcp(db: Db, w: Workspace): McpServer[] {
   return db.mcpServers.filter((c) => w.enabledMcpServerIds.includes(c.id))
 }
 
-function scheduleSpec(text: string): ScheduleSpec {
+function scheduleSpec(db: Db, w: Workspace, text: string): ScheduleSpec {
   const weekly = /week|monday/i.test(text)
   const hourly = /hour/i.test(text)
   const next = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)
+  // Attach a matching workspace skill if the prompt mentions one and workspace files are enabled.
+  const wsSkills = w.loadWorkspaceInstructions
+    ? discoverWorkspaceContext(db, w, null).skills.filter((s) => s.source === "workspace" && s.scopeKind !== "nested")
+    : []
+  const matchedSkill = wsSkills.find((s) => new RegExp(`(?:/|\\b)${s.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text))
   return {
     name: truncate(
       topic(text)
@@ -346,6 +364,8 @@ function scheduleSpec(text: string): ScheduleSpec {
     ),
     prompt: text.trim(),
     mode: "plan",
+    skillPath: matchedSkill?.path ?? null,
+    skillSha256: matchedSkill?.sha256 ?? null,
     credentialIds: [],
     mcpServerIds: [],
     rrule: hourly ? "FREQ=HOURLY;INTERVAL=1;BYMINUTE=0" : weekly ? "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0" : "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
@@ -509,14 +529,111 @@ ${[...creds.map((c) => `- \`${c.name}\` — ${c.description || "requested for th
 `
 }
 
-function planScript(db: Db, s: Session, w: Workspace, text: string): Step[] {
+function autoPersonalSkillStep(db: Db, s: Session, user: User | undefined, text: string): Step | null {
+  if (s.isScheduled || !user) return null
+  const mine = db.userSkills.filter((sk) => sk.userId === user.id && !sk.disableModelInvocation)
+  const hit = mine.find((sk) => {
+    if (sk.name === "yomiyasu" && /\b(polish|clarity|rewrite|release notes|prose)\b/i.test(text)) return true
+    if (sk.name === "tdd" && /\b(tdd|test[- ]driven|failing test first)\b/i.test(text)) return true
+    if (sk.name === "commit-style" && /\b(commit message|conventional commit)\b/i.test(text)) return true
+    return new RegExp(`\\b${sk.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text)
+  })
+  if (!hit) return null
+  return {
+    t: "tool",
+    name: "personal_skill_read",
+    args: { name: hit.name },
+    output: hit.bodyMd,
+    ms: 450,
+  }
+}
+
+function billingLazyExtra(db: Db, s: Session, w: Workspace, targetPath: string): EventPayload {
+  if (!w.loadWorkspaceInstructions) return { resolvedTargetPath: targetPath }
+  const seen = seenInstructionsInSession(s)
+  const injected = ancestorInstructionsFor(db, w, targetPath, seen)
+  const seenSkills = seenSkillsInSession(s)
+  const ctx = discoverWorkspaceContext(db, w, null, { session: s })
+  const delta = targetPath.includes("billing")
+    ? ctx.skills
+        .filter((sk) => {
+          if (sk.source !== "workspace" || !sk.subdir?.includes("billing") || sk.disableModelInvocation) return false
+          const key = sk.canonicalPath ?? `${sk.source}:${sk.name}`
+          return !seenSkills.has(key)
+        })
+        .map((sk) => ({
+          source: "workspace" as const,
+          name: sk.name,
+          handle: sk.handle,
+          path: sk.path,
+          canonicalPath: sk.canonicalPath,
+          description: sk.description,
+          piFlagged: sk.metadataPiFlagged,
+        }))
+    : []
+  return {
+    resolvedTargetPath: targetPath,
+    ...(injected.length ? { injectedInstructions: injected } : {}),
+    ...(delta.length ? { availableSkillsDelta: delta } : {}),
+  }
+}
+
+function listAnd(items: string[]): string {
+  if (items.length <= 1) return items[0] ?? ""
+  if (items.length === 2) return `${items[0]} and ${items[1]}`
+  return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`
+}
+
+function skillTurnSteps(db: Db, s: Session, w: Workspace, text: string, invocations: ResolvedSkillInvocation[]): Step[] {
+  const root = repoPath(w)
+  const names = listAnd(invocations.map((i) => `\`/${i.handle}\``))
+  const steps: Step[] = []
+  const hasBilling = /\bbilling|invoice|reconcil/i.test(text) || invocations.some((i) => i.name.includes("reconcile") || i.canonicalPath?.includes("billing"))
+  const readTarget = hasBilling ? `${root}/src/billing/invoice.ts` : `${root}/src/sync/worker.ts`
+
+  steps.push({
+    t: "tool",
+    name: "Read",
+    args: { path: readTarget },
+    output: hasBilling
+      ? "export function totalCents(lines: { cents: number; qty: number }[]) {\n  return lines.reduce((sum, l) => sum + l.cents * l.qty, 0)\n}"
+      : 'import { withRetry } from "./retry"\nimport { dedupeKey, seen } from "./dedupe"\n\nexport async function handleEvent(evt: SyncEvent) { … }',
+    extra: billingLazyExtra(db, s, w, readTarget),
+  })
+
+  if (s.mode === "execution") {
+    steps.push({
+      t: "tool",
+      name: "Bash",
+      args: { command: `cd ${root} && npm test` },
+      output: " ✓ test/retry.test.ts (1 test) 4ms\n ✓ test/ratelimit.test.ts (3 tests) 6ms\n\n Test Files  2 passed (2)\n      Tests  4 passed (4)",
+      ms: 1400,
+    })
+  }
+
+  const trustNote = invocations.some((i) => i.source === "workspace" && i.trust === "unpinned_workspace")
+    ? "\n\n*Tip:* This workspace skill isn't trusted yet, so safety checks review its actions more closely. A Workspace Admin can trust this version directly from the skill card above."
+    : ""
+
+  steps.push({
+    t: "say",
+    text: `Ran ${names}${s.mode === "plan" ? " in read-only Plan mode" : ""}:\n\n- Followed the instructions from ${names}\n- Inspected \`${readTarget.replace("/workspace/", "")}\`${s.mode === "execution" ? "\n- Verified the test suite (**4 passed**)" : ""}\n\n${s.mode === "plan" ? "Everything checked out. Switch to Execution or ask me to apply changes when you're ready." : "All steps from the skill completed cleanly."}${trustNote}`,
+  })
+  return steps
+}
+
+function planScript(db: Db, s: Session, w: Workspace, text: string, invocations: ResolvedSkillInvocation[] = []): Step[] {
   const root = repoPath(w)
   const steps: Step[] = []
-  const me = getMe()
+  const actor = s.currentActorUserId ? db.users.find((u) => u.id === s.currentActorUserId) : undefined
   const facts: string[] = []
 
-  if (SCHEDULE_RE.test(text) && isWorkspaceAdmin(db, me, w)) {
-    const spec = scheduleSpec(text)
+  if (invocations.length > 0 && !SCHEDULE_RE.test(text)) {
+    return skillTurnSteps(db, s, w, text, invocations)
+  }
+
+  if (SCHEDULE_RE.test(text)) {
+    const spec = scheduleSpec(db, w, text)
     return [
       {
         t: "tool",
@@ -530,22 +647,36 @@ function planScript(db: Db, s: Session, w: Workspace, text: string): Step[] {
       },
       {
         t: "say",
-        text: "I can set this up as a recurring task. I've proposed a schedule below — review the prompt and timing, then approve it to register the schedule.",
+        text: `I can set this up as a recurring task${spec.skillPath ? ` using \`${spec.skillPath}\`` : ""}. I've proposed a schedule below — a Workspace Admin can review the prompt${spec.skillPath ? ", skill preview," : ""} and timing before approving.`,
       },
       {
         t: "approval",
         kind: "schedule_register",
         tool: "request_schedule",
-        args: { name: spec.name, mode: spec.mode, rrule: spec.rrule },
+        args: { name: spec.name, mode: spec.mode, rrule: spec.rrule, ...(spec.skillPath ? { skill_path: spec.skillPath } : {}) },
         event: "schedule_approval_needed",
         payload: {
           schedule: spec,
           originMode: "plan",
-          gateB: [{ severity: "info", text: "Schedule prompt matches the user's request. Plan-mode schedules mount no credentials." }],
+          reason: `Automate “${topic(text)}” on a recurring schedule as requested.`,
+          gateB: [
+            { severity: "info", text: "Schedule prompt matches the user's request. Plan-mode schedules use no credentials." },
+            ...(spec.skillPath
+              ? [
+                  {
+                    severity: "warn" as const,
+                    text: `Runs workspace skill ${spec.skillPath}. Preview the skill and choose whether to trust this exact version.`,
+                  },
+                ]
+              : []),
+          ],
         },
       },
     ]
   }
+
+  const personalStep = autoPersonalSkillStep(db, s, actor, text)
+  if (personalStep) steps.push(personalStep)
 
   const web = webSteps(db, s, w, text, "plan")
   if (web) return web
@@ -590,11 +721,15 @@ function planScript(db: Db, s: Session, w: Workspace, text: string): Step[] {
     },
     output: `${root}/src/sync/worker.ts:4:export async function handleEvent(evt: SyncEvent) {\n${root}/src/sync/retry.ts:10:export async function withRetry<T>(`,
   })
+  const readPath = /\bbilling|invoice\b/i.test(text) ? `${root}/src/billing/invoice.ts` : `${root}/src/sync/worker.ts`
   steps.push({
     t: "tool",
     name: "Read",
-    args: { path: `${root}/src/sync/worker.ts` },
-    output: 'import { withRetry } from "./retry"\nimport { dedupeKey, seen } from "./dedupe"\n\nexport async function handleEvent(evt: SyncEvent) { … }',
+    args: { path: readPath },
+    output: /\bbilling|invoice\b/i.test(text)
+      ? "export function totalCents(lines: { cents: number; qty: number }[]) {\n  return lines.reduce((sum, l) => sum + l.cents * l.qty, 0)\n}"
+      : 'import { withRetry } from "./retry"\nimport { dedupeKey, seen } from "./dedupe"\n\nexport async function handleEvent(evt: SyncEvent) { … }',
+    extra: billingLazyExtra(db, s, w, readPath),
   })
 
   if (ACTION_RE.test(text)) {
@@ -636,26 +771,45 @@ function planScript(db: Db, s: Session, w: Workspace, text: string): Step[] {
   return steps
 }
 
-function execScript(db: Db, s: Session, w: Workspace, text: string): Step[] {
+function execScript(db: Db, s: Session, w: Workspace, text: string, invocations: ResolvedSkillInvocation[] = []): Step[] {
   const root = repoPath(w)
-  const me = getMe()
+  const actor = s.currentActorUserId ? db.users.find((u) => u.id === s.currentActorUserId) : undefined
   const mountedCreds = db.credentials.filter((c) => s.approvedCredentialIds.includes(c.id))
   const mountedMcp = db.mcpServers.filter((c) => s.approvedMcpServerIds.includes(c.id))
   const freeCreds = enabledCreds(db, w).filter((c) => !s.approvedCredentialIds.includes(c.id))
   const freeMcp = enabledMcp(db, w).filter((c) => !s.approvedMcpServerIds.includes(c.id))
 
+  if (invocations.length > 0 && !SCHEDULE_RE.test(text) && !RISKY_RE.test(text)) {
+    return skillTurnSteps(db, s, w, text, invocations)
+  }
+
   if (!s.isScheduled) {
-    if (SCHEDULE_RE.test(text) && isWorkspaceAdmin(db, me, w)) {
-      const spec = { ...scheduleSpec(text), mode: "execution" as const }
+    if (SCHEDULE_RE.test(text)) {
+      const spec = { ...scheduleSpec(db, w, text), mode: "execution" as const }
       return [
         { t: "say", text: "I'll propose a recurring schedule for this. It needs a Workspace Admin's approval before it is registered." },
         {
           t: "approval",
           kind: "schedule_register",
           tool: "request_schedule",
-          args: { name: spec.name, mode: spec.mode, rrule: spec.rrule },
+          args: { name: spec.name, mode: spec.mode, rrule: spec.rrule, ...(spec.skillPath ? { skill_path: spec.skillPath } : {}) },
           event: "schedule_approval_needed",
-          payload: { schedule: spec, originMode: "execution", gateB: [{ severity: "info", text: "Schedule prompt matches the user's request." }] },
+          payload: {
+            schedule: spec,
+            originMode: "execution",
+            reason: `Automate “${topic(text)}” on a recurring schedule as requested.`,
+            gateB: [
+              { severity: "info", text: "Schedule prompt matches the user's request." },
+              ...(spec.skillPath
+                ? [
+                    {
+                      severity: "warn" as const,
+                      text: `Runs workspace skill ${spec.skillPath}. Preview the skill and choose whether to trust this exact version.`,
+                    },
+                  ]
+                : []),
+            ],
+          },
         },
       ]
     }
@@ -727,12 +881,18 @@ function execScript(db: Db, s: Session, w: Workspace, text: string): Step[] {
     }
   }
 
+  const personalStep = autoPersonalSkillStep(db, s, actor, text)
+  const targetFile = /\bbilling|invoice\b/i.test(text) ? `${root}/src/billing/invoice.ts` : `${root}/src/sync/retry.ts`
   const steps: Step[] = [
+    ...(personalStep ? [personalStep] : []),
     {
       t: "tool",
       name: "Read",
-      args: { path: `${root}/src/sync/retry.ts` },
-      output: "export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions): Promise<T> { … }",
+      args: { path: targetFile },
+      output: /\bbilling|invoice\b/i.test(text)
+        ? "export function totalCents(lines: { cents: number; qty: number }[]) {\n  return lines.reduce((sum, l) => sum + l.cents * l.qty, 0)\n}"
+        : "export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions): Promise<T> { … }",
+      extra: billingLazyExtra(db, s, w, targetFile),
     },
     {
       t: "tool",
@@ -779,11 +939,44 @@ function execScript(db: Db, s: Session, w: Workspace, text: string): Step[] {
   return steps
 }
 
-function turnScript(sid: ID, text: string): Step[] {
+function turnScript(sid: ID, text: string, invocations: ResolvedSkillInvocation[] = []): Step[] {
   const db = getDb()
   const s = db.sessions.find((x) => x.id === sid)!
   const w = db.workspaces.find((x) => x.id === s.workspaceId)!
-  return s.mode === "plan" ? planScript(db, s, w, text) : execScript(db, s, w, text)
+  return s.mode === "plan" ? planScript(db, s, w, text, invocations) : execScript(db, s, w, text, invocations)
+}
+
+function appendSnapshotDraft(d: D, s: Draft<Session>, w: Workspace, actor: User | null, trigger: "start" | "phase_reset" | "actor_handoff" | "reload") {
+  const snap = buildContextSnapshotPayload(d as Db, w, actor, trigger)
+  pushEvent(d, s, "workspace_context_snapshot", snap.payload)
+  if (s.mode === "plan" && snap.loadedWorkspaceFiles) s.workspaceRead = true
+}
+
+/** Unified pre-turn snapshot & group actor handoff invariant. */
+function ensurePreTurnSnapshotDraft(d: D, s: Draft<Session>, w: Workspace, actor: User) {
+  const latest = latestPostPhaseResetSnapshot(s as Session)
+  if (!latest) appendSnapshotDraft(d, s, w, actor, "start")
+  else if (latest.payload.actorUserId !== actor.id) appendSnapshotDraft(d, s, w, actor, "actor_handoff")
+}
+
+function appendSkillInvocationsDraft(d: D, s: Draft<Session>, invocations: ResolvedSkillInvocation[]) {
+  for (const inv of invocations) {
+    pushEvent(d, s, "skill_invocation", {
+      skillSource: inv.source,
+      skillTrust: inv.trust,
+      skillName: inv.name,
+      skillHandle: inv.handle,
+      skillPath: inv.path,
+      canonicalPath: inv.canonicalPath,
+      skillDir: inv.dir,
+      sha256: inv.sha256,
+      skillArgs: inv.args,
+      bodyMd: inv.bodyMd,
+      piFlagged: inv.piFlagged,
+      ...(inv.injectedInstructions.length ? { injectedInstructions: inv.injectedInstructions } : {}),
+    })
+    if (s.mode === "plan" && inv.source === "workspace") s.workspaceRead = true
+  }
 }
 
 // ───────────────────────── public API ─────────────────────────
@@ -821,6 +1014,7 @@ export function createSession(input: {
   attachmentIds: ID[]
   credentialIds: ID[]
   mcpServerIds: ID[]
+  skillInvocations?: SkillInvocationInput[]
 }): Result<ID> {
   const db = getDb()
   const w = db.workspaces.find((x) => x.id === input.workspaceId)
@@ -830,9 +1024,14 @@ export function createSession(input: {
   const col = envCollisions(creds)
   if (col.length) return { ok: false, error: `${col[0].key} is defined by both ${col[0].names.join(" and ")}. Use only one of them.` }
   const me = getMe()
+  const resolved = resolveSlashTurn(db, w, me, null, input.text, input.skillInvocations ?? [])
+  if (!resolved.ok) return { ok: false, error: resolved.error }
+  if (!resolved.text && resolved.invocations.length === 0) return { ok: false, error: "Enter a message or choose a skill." }
+
   const id = uid("s")
   const mode = input.entry === "plan" ? "plan" : "execution"
   mutate((d) => {
+    const dw = d.workspaces.find((x) => x.id === w.id)!
     const session: Session = {
       id,
       workspaceId: w.id,
@@ -845,7 +1044,7 @@ export function createSession(input: {
       entryMode: input.entry,
       mode,
       status: "running",
-      title: truncate(topic(input.text), 56) || "New session",
+      title: truncate(topic(resolved.text), 56) || "New session",
       workspaceRead: mode === "execution",
       approvedPlanMd: null,
       approvedCredentialIds: mode === "execution" ? input.credentialIds : [],
@@ -871,38 +1070,61 @@ export function createSession(input: {
     }
     d.sessions.unshift(session)
     const s = d.sessions[0]
-    pushEvent(d, s, "user_msg", { text: input.text, userId: me.id, attachmentIds: input.attachmentIds })
+    appendSnapshotDraft(d, s, dw as Workspace, me, "start")
+    pushEvent(d, s, "user_msg", { text: resolved.text, userId: me.id, attachmentIds: input.attachmentIds })
+    appendSkillInvocationsDraft(d, s, resolved.invocations)
     for (const upId of input.attachmentIds) {
       const up = d.uploads.find((u) => u.id === upId)
       if (up) upsertAccess(s, { sourceKind: "upload", sourceRef: up.filename, confidentiality: "PUBLIC", integrity: "TAINTED", piFlagged: up.piFlagged })
     }
   })
-  start(id, turnScript(id, input.text))
+  start(id, turnScript(id, resolved.text, resolved.invocations))
   return { ok: true, value: id }
 }
 
-export function sendMessage(sid: ID, text: string, attachmentIds: ID[] = []): Result {
+export function sendMessage(sid: ID, text: string, attachmentIds: ID[] = [], skillInvocations: SkillInvocationInput[] = []): Result {
   const db = getDb()
   const s = db.sessions.find((x) => x.id === sid)
-  if (!s) return fail("Session not found.")
+  const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
+  if (!s || !w) return fail("Session not found.")
   if (s.status !== "waiting") return fail("The session is not waiting for input.")
-  const blocked = blockedReason(
-    db,
-    db.workspaces.find((w) => w.id === s.workspaceId),
-  )
+  const blocked = blockedReason(db, w)
   if (blocked) return fail(blocked)
   if (capReached(db, s)) return fail("This session has reached a limit. Extend it to continue.")
   const me = getMe()
-  withSession(sid, (d, x) => {
+  const resolved = resolveSlashTurn(db, w, me, s, text, skillInvocations)
+  if (!resolved.ok) return fail(resolved.error)
+  if (!resolved.text && resolved.invocations.length === 0) return fail("Enter a message or choose a skill.")
+
+  withSession(sid, (d, x, dw) => {
     x.currentActorUserId = me.id
-    pushEvent(d, x, "user_msg", { text, userId: me.id, attachmentIds })
+    ensurePreTurnSnapshotDraft(d, x, dw as Workspace, me)
+    pushEvent(d, x, "user_msg", { text: resolved.text, userId: me.id, attachmentIds })
+    appendSkillInvocationsDraft(d, x, resolved.invocations)
     for (const upId of attachmentIds) {
       const up = d.uploads.find((u) => u.id === upId)
       if (up) upsertAccess(x, { sourceKind: "upload", sourceRef: up.filename, confidentiality: "PUBLIC", integrity: "TAINTED", piFlagged: up.piFlagged })
     }
-    if (x.title === "Follow-up" || x.title.startsWith("Follow-up: ")) x.title = truncate(topic(text), 56)
+    if (x.title === "Follow-up" || x.title.startsWith("Follow-up: ")) x.title = truncate(topic(resolved.text), 56)
   })
-  start(sid, turnScript(sid, text))
+  start(sid, turnScript(sid, resolved.text, resolved.invocations))
+  return ok()
+}
+
+/** Reloads instructions & skills into a waiting interactive session without cold-booting a sandbox. Works even while paused. */
+export function reloadSessionContext(sid: ID): Result {
+  const db = getDb()
+  const s = db.sessions.find((x) => x.id === sid)
+  const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
+  if (!s || !w) return fail("Session not found.")
+  const me = db.authUserId ? db.users.find((u) => u.id === db.authUserId) : undefined
+  if (!me || me.disabled || !isMember(db, me, w)) return fail("Only active workspace members can reload instructions and skills.")
+  if (s.isScheduled) return fail("Scheduled runs cannot reload instructions mid-run.")
+  if (s.status !== "waiting") return fail("You can reload instructions and skills only while the session is waiting for you.")
+  withSession(sid, (d, x, dw) => {
+    x.currentActorUserId = me.id
+    appendSnapshotDraft(d, x, dw as Workspace, me, "reload")
+  })
   return ok()
 }
 
@@ -956,21 +1178,20 @@ function checkMount(db: Db, s: Session, credentialIds: ID[]): string | null {
   return col.length ? `${col[0].key} is defined by both ${col[0].names.join(" and ")}. Use only one of them.` : s ? null : "Session not found."
 }
 
-export function enterExecution(sid: ID, credentialIds: ID[], mcpServerIds: ID[], prompt: string): Result {
+export function enterExecution(sid: ID, credentialIds: ID[], mcpServerIds: ID[], prompt: string, skillInvocations: SkillInvocationInput[] = []): Result {
   const db = getDb()
   const s = db.sessions.find((x) => x.id === sid)
-  if (!s) return fail("Session not found.")
+  const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
+  if (!s || !w) return fail("Session not found.")
   const err = checkMount(db, s, credentialIds)
   if (err) return fail(err)
-  const blocked = prompt.trim()
-    ? blockedReason(
-        db,
-        db.workspaces.find((w) => w.id === s.workspaceId),
-      )
-    : null
+  const hasTurn = !!prompt.trim() || skillInvocations.length > 0
+  const blocked = hasTurn ? blockedReason(db, w) : null
   if (blocked) return fail(blocked)
   const me = getMe()
-  withSession(sid, (d, x) => {
+  const resolved = hasTurn ? resolveSlashTurn(db, w, me, s, prompt, skillInvocations) : { ok: true as const, text: "", invocations: [] }
+  if (!resolved.ok) return fail(resolved.error)
+  withSession(sid, (d, x, dw) => {
     x.currentActorUserId = me.id
     pushEvent(d, x, "mode_transition", { from: "plan", to: "execution", phaseReset: false, reason: "Switched to Execution" })
     x.mode = "execution"
@@ -978,9 +1199,13 @@ export function enterExecution(sid: ID, credentialIds: ID[], mcpServerIds: ID[],
     x.approvedMcpServerIds = mcpServerIds
     x.classifierConsecutiveDenies = 0
     x.vmWarm = false
-    if (prompt.trim()) pushEvent(d, x, "user_msg", { text: prompt.trim(), userId: me.id })
+    if (hasTurn) {
+      ensurePreTurnSnapshotDraft(d, x, dw as Workspace, me)
+      pushEvent(d, x, "user_msg", { text: resolved.text, userId: me.id })
+      appendSkillInvocationsDraft(d, x, resolved.invocations)
+    }
   })
-  if (prompt.trim()) start(sid, turnScript(sid, prompt))
+  if (hasTurn) start(sid, turnScript(sid, resolved.text, resolved.invocations))
   return ok()
 }
 
@@ -1188,7 +1413,7 @@ export function decideApproval(
         if (err) return fail(err)
         const planMd = extra.planMd ?? a.payload.planMd ?? ""
         if (new Blob([planMd]).size > 32 * 1024) return fail("The plan must be 32 KB or smaller.")
-        withSession(sid, (d, x) => {
+        withSession(sid, (d, x, dw) => {
           mark(d, "approved")
           pushEvent(d, x, "tool_result", { callId, name: "submit_plan", output: `Plan approved by ${me.username}` })
           pushEvent(d, x, "mode_transition", { from: "plan", to: "execution", phaseReset: true, reason: "Plan approved" })
@@ -1197,13 +1422,16 @@ export function decideApproval(
           x.approvedCredentialIds = credIds
           x.approvedMcpServerIds = mcpIds
           x.classifierConsecutiveDenies = 0
+          const actor = x.isScheduled ? null : (d.users.find((u) => u.id === (x.currentActorUserId ?? me.id)) ?? me)
+          appendSnapshotDraft(d, x, dw as Workspace, actor as User | null, "phase_reset")
         })
         start(sid, execScript(getDb(), find(sid)!, w, `${s.title}${credIds.length ? " and push" : ""}`))
       } else {
         const reason = extra.reason?.trim() || "Please revise the plan."
-        withSession(sid, (d, x) => {
+        withSession(sid, (d, x, dw) => {
           mark(d, "rejected")
           x.currentActorUserId = me.id
+          ensurePreTurnSnapshotDraft(d, x, dw as Workspace, me)
           pushEvent(d, x, "tool_result", { callId, name: "submit_plan", output: "Plan rejected by user", isError: true })
           pushEvent(d, x, "user_msg", { text: reason, userId: me.id })
         })
@@ -1308,10 +1536,12 @@ export function decideApproval(
     }
     case "rollback_to_plan": {
       if (decision === "approve") {
-        withSession(sid, (d, x) => {
+        withSession(sid, (d, x, dw) => {
           mark(d, "approved")
           pushEvent(d, x, "tool_result", { callId, name: "request_plan_rollback", output: `Rollback approved by ${me.username}` })
           doRollback(d, x, "Returned to Plan mode (agent request approved)")
+          const actor = x.isScheduled ? null : (d.users.find((u) => u.id === (x.currentActorUserId ?? me.id)) ?? me)
+          appendSnapshotDraft(d, x, dw as Workspace, actor as User | null, "phase_reset")
           upsertAccess(x, { sourceKind: "rollback", sourceRef: "rollback reason", confidentiality: "PUBLIC", integrity: "TAINTED", piFlagged: false })
         })
         start(sid, [
@@ -1345,6 +1575,7 @@ export function decideApproval(
     }
     case "schedule_register": {
       if (decision === "approve") {
+        if (!isWorkspaceAdmin(db, me, w)) return fail("Only a Workspace Admin can approve schedules.")
         const spec = extra.schedule ?? a.payload.schedule!
         const err = validateSchedule(db, { ...spec, workspaceId: w.id })
         if (err) return fail(err)
@@ -1352,12 +1583,15 @@ export function decideApproval(
           mark(d, "approved")
           d.schedules.push({
             ...spec,
+            skillPath: spec.skillPath || null,
+            skillSha256: spec.skillPath ? spec.skillSha256 || null : null,
             id: uid("sch"),
             workspaceId: w.id,
             createdBy: me.id,
             enabled: true,
             activeSessionId: null,
             lastFireAt: null,
+            lastError: null,
             created: nowIso(),
           })
           pushEvent(d, x, "tool_result", { callId, name: "request_schedule", output: `Schedule “${spec.name}” registered by ${me.username}` })

@@ -20,7 +20,7 @@ export type Entry = "plan" | "direct_execution"
 const ENTRY: Record<Entry, { label: string; icon: typeof MapIcon; desc: string }> = {
   plan: { label: "Plan", icon: MapIcon, desc: "Read-only research first. Nothing changes until you approve a plan. Best for most tasks." },
   direct_execution: {
-    label: "Execute",
+    label: "Execution",
     icon: ZapIcon,
     desc: "The agent starts changing things right away, without a plan. Team data sources are not available.",
   },

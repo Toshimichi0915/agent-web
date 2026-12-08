@@ -19,6 +19,7 @@ import {
   ServerCogIcon,
   SettingsIcon,
   ShieldCheckIcon,
+  SparklesIcon,
   SquareTerminalIcon,
   TicketIcon,
   ToggleRightIcon,
@@ -38,12 +39,14 @@ export const ACCOUNT: NavItem[] = [
   { id: "appearance", label: "Appearance", icon: PaletteIcon },
 ]
 export const MINE: NavItem[] = [
+  { id: "instructions", label: "Instructions & skills", icon: SparklesIcon },
   { id: "credentials", label: "Credentials", icon: KeyRoundIcon },
   { id: "mcp", label: "Connectors", icon: PlugIcon },
   { id: "workspaces", label: "Workspaces", icon: FolderKanbanIcon },
 ]
 export const WORKSPACE: NavItem[] = [
   { id: "general", label: "General", icon: SettingsIcon },
+  { id: "instructions", label: "Instructions & skills", icon: SparklesIcon },
   { id: "models", label: "AI models", icon: CpuIcon },
   { id: "resources", label: "Data & access", icon: ToggleRightIcon },
   { id: "shared", label: "Team credentials & connectors", icon: KeyRoundIcon },

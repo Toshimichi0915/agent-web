@@ -441,6 +441,7 @@ export const EVENT_LABEL: Record<string, string> = {
   session_failed: "Session failed",
   budget_or_timeout_reached: "Budget or timeout reached",
   quota_exceeded: "Disk quota exceeded",
+  schedule_skill_changed: "Schedule paused (skill changed)",
   web_site_crashed: "Web app keeps crashing",
   web_vm_stopped: "Web apps stopped",
 }
@@ -548,6 +549,7 @@ export function ResourceChecklist({
               <label key={c.id} className="flex cursor-pointer items-start gap-2.5 rounded-md px-1.5 py-1.5 hover:bg-muted">
                 <Checkbox
                   className="mt-0.5"
+                  disabled={disabled}
                   checked={credentialIds.includes(c.id)}
                   onCheckedChange={() => onChange(toggle(credentialIds, c.id), mcpServerIds)}
                 />
@@ -574,6 +576,7 @@ export function ResourceChecklist({
               <label key={m.id} className="flex cursor-pointer items-start gap-2.5 rounded-md px-1.5 py-1.5 hover:bg-muted">
                 <Checkbox
                   className="mt-0.5"
+                  disabled={disabled}
                   checked={mcpServerIds.includes(m.id)}
                   onCheckedChange={() => onChange(credentialIds, toggle(mcpServerIds, m.id))}
                 />

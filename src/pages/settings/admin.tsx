@@ -80,6 +80,7 @@ import {
   setWebHosting,
   syncDof,
   updateConfig,
+  validateInstructionsConfig,
   workspaceModelPreset,
   type Result,
 } from "@/lib/actions"
@@ -2493,7 +2494,133 @@ function System() {
           />
         </Rows>
       </Section>
+      <InstructionsConfigSection />
     </>
+  )
+}
+
+function InstructionsConfigSection() {
+  const db = useDb()
+  const ins = db.config.instructions
+
+  const commitField =
+    (key: keyof HortusConfig["instructions"], label: string, min: number, max?: number) =>
+    (raw: string): Result => {
+      const n = Number(raw)
+      if (!raw.trim() || !Number.isInteger(n) || n < min || (max !== undefined && n > max)) {
+        return bad(`${label}: enter a whole number ${max !== undefined ? `between ${min} and ${max}` : `of at least ${min}`}.`)
+      }
+      const next = { ...ins, [key]: n }
+      const err = validateInstructionsConfig(next)
+      if (err) return bad(err)
+      updateConfig((c) => {
+        c.instructions[key] = n
+      })
+      return okResult
+    }
+
+  const fields: {
+    id: string
+    key: keyof HortusConfig["instructions"]
+    label: string
+    description: string
+    suffix?: string
+    min: number
+    max?: number
+  }[] = [
+    {
+      id: "ins-read",
+      key: "max_read_kb",
+      label: "Largest instruction or skill file to read",
+      description: "Files larger than this are skipped before reading. Must be at least the per-file and skill caps below.",
+      suffix: "KB",
+      min: 1,
+    },
+    {
+      id: "ins-file",
+      key: "max_file_kb",
+      label: "Max size per instruction file",
+      description: "Each AGENTS.md, CLAUDE.md, or rule file is shortened beyond this size.",
+      suffix: "KB",
+      min: 1,
+    },
+    {
+      id: "ins-total",
+      key: "max_total_kb",
+      label: "Total workspace instructions per session",
+      description: "Combined limit across all auto-loaded workspace instruction files in one session.",
+      suffix: "KB",
+      min: 1,
+    },
+    {
+      id: "ins-skill-count",
+      key: "skill_max_count",
+      label: "Max skills listed in a session",
+      description: "How many skill names and descriptions are shared with the agent.",
+      min: 1,
+    },
+    {
+      id: "ins-skill-cat",
+      key: "skill_catalog_kb",
+      label: "Total skill descriptions budget",
+      description: "Combined size limit for all skill names and short descriptions sent to the agent.",
+      suffix: "KB",
+      min: 1,
+    },
+    {
+      id: "ins-skill-body",
+      key: "skill_body_kb",
+      label: "Max size per skill when run",
+      description: "Instructions loaded when someone runs a /skill command.",
+      suffix: "KB",
+      min: 1,
+    },
+    {
+      id: "ins-depth1",
+      key: "max_depth1_dirs",
+      label: "Top-level folders scanned",
+      description: "How many top-level folders in a workspace are scanned for instructions and skills.",
+      min: 1,
+    },
+    {
+      id: "ins-entries",
+      key: "max_entries_per_skill_dir",
+      label: "Entries scanned per skills or rules folder",
+      description: "Maximum skills, commands, or .claude/rules/ files scanned in a single directory.",
+      min: 1,
+    },
+    {
+      id: "ins-personal",
+      key: "max_personal_skills_per_user",
+      label: "Personal skills per user",
+      description: "Maximum number of reusable personal skills each person can save in their account.",
+      min: 1,
+      max: 500,
+    },
+  ]
+
+  return (
+    <Section
+      title="Instructions & skills"
+      description="Size and scanning limits for personal skills, workspace instruction files (AGENTS.md / CLAUDE.md), and workspace skills."
+    >
+      <Rows>
+        {fields.map((f) => (
+          <Row
+            key={f.key}
+            label={
+              <span className="flex flex-wrap items-center gap-2">
+                {f.label} <Restart />
+              </span>
+            }
+            htmlFor={f.id}
+            description={f.description}
+          >
+            <CommitInput id={f.id} type="number" suffix={f.suffix} value={ins[f.key]} onCommit={commitField(f.key, f.label, f.min, f.max)} />
+          </Row>
+        ))}
+      </Rows>
+    </Section>
   )
 }
 

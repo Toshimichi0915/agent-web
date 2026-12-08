@@ -1,4 +1,5 @@
 import {
+  CheckIcon,
   ChevronRightIcon,
   DownloadIcon,
   FileIcon,
@@ -9,9 +10,11 @@ import {
   GitCompareIcon,
   HardDriveIcon,
   MoreHorizontalIcon,
+  PencilIcon,
   RefreshCwIcon,
   Trash2Icon,
   UploadIcon,
+  XIcon,
 } from "lucide-react"
 import * as React from "react"
 import { Link, useNavigate, useParams, useSearchParams } from "react-router"
@@ -25,9 +28,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { addUpload, clearCache, containsGit, deletePath, deleteUpload, nodeSize } from "@/lib/actions"
+import { Textarea } from "@/components/ui/textarea"
+import { addUpload, clearCache, containsGit, deletePath, deleteUpload, editWorkspaceFile, nodeSize } from "@/lib/actions"
 import { bytes, mb, plural, relTime } from "@/lib/format"
 import { isMember, userName } from "@/lib/perms"
+import { workspaceFileUrl } from "@/lib/skills"
 import { diskUsedMb, sshConnectedUsers, sshHomesTotal } from "@/lib/ssh"
 import { confirm, useDb, useMe } from "@/lib/store"
 import type { FsNode, GitFileChange, Workspace } from "@/lib/types"
@@ -161,6 +166,12 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
   const base = `/w/${w.id}/files`
   const node = resolve(w.files, parts)
   const path = parts.join("/")
+  const [editing, setEditing] = React.useState(false)
+  const [draft, setDraft] = React.useState("")
+
+  React.useEffect(() => {
+    setEditing(false)
+  }, [w.id, path])
 
   const remove = async (target: FsNode, targetPath: string) => {
     const git = containsGit(target)
@@ -185,7 +196,7 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
     })
     if (!okd) return
     if (toastResult(deletePath(w.id, targetPath), `Deleted ${target.name}`) && (targetPath === path || path.startsWith(`${targetPath}/`)))
-      navigate(`${base}/${targetPath.split("/").slice(0, -1).join("/")}`)
+      navigate(workspaceFileUrl(w.id, targetPath.split("/").slice(0, -1).join("/")))
   }
 
   const crumbs = (
@@ -201,7 +212,10 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
               {p}
             </span>
           ) : (
-            <Link to={`${base}/${parts.slice(0, i + 1).join("/")}`} className="rounded px-1 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground">
+            <Link
+              to={workspaceFileUrl(w.id, parts.slice(0, i + 1).join("/"))}
+              className="rounded px-1 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
               {p}
             </Link>
           )}
@@ -229,6 +243,29 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
 
   if (node.type === "file") {
     const lines = (node.content ?? "").split("\n")
+    const dirty = editing && draft !== (node.content ?? "")
+    const startEdit = () => {
+      setDraft(node.content ?? "")
+      setEditing(true)
+    }
+    const cancelEdit = async () => {
+      if (
+        dirty &&
+        !(await confirm({
+          title: `Discard unsaved changes to ${node.name}?`,
+          description: "Your edits haven't been saved yet.",
+          confirmText: "Discard changes",
+          destructive: true,
+        }))
+      )
+        return
+      setEditing(false)
+    }
+    const saveEdit = () => {
+      if (toastResult(editWorkspaceFile(w.id, path, draft), `Saved ${node.name}`)) {
+        setEditing(false)
+      }
+    }
     return (
       <>
         {crumbs}
@@ -240,18 +277,51 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
               {bytes(nodeSize(node))}
               {node.modified ? ` · modified ${relTime(node.modified)}` : ""}
             </span>
-            <div className="ml-auto flex items-center gap-1">
-              {!node.binary && <CopyButton text={node.content ?? ""} label="Copy file contents" />}
-              <Button variant="outline" size="sm" onClick={() => download(node.name, node.content ?? "")}>
-                <DownloadIcon /> Download
-              </Button>
-              <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={() => void remove(node, path)}>
-                <Trash2Icon /> Delete
-              </Button>
+            {dirty && <Pill tone="amber">Unsaved changes</Pill>}
+            <div className="ml-auto flex flex-wrap items-center gap-1">
+              {!node.binary && !editing && (
+                <>
+                  <CopyButton text={node.content ?? ""} label="Copy file contents" />
+                  <Button variant="outline" size="sm" onClick={startEdit}>
+                    <PencilIcon /> Edit
+                  </Button>
+                </>
+              )}
+              {editing ? (
+                <>
+                  <Button variant="outline" size="sm" onClick={() => void cancelEdit()}>
+                    <XIcon /> Cancel
+                  </Button>
+                  <Button size="sm" disabled={!dirty} onClick={saveEdit}>
+                    <CheckIcon /> Save file
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button variant="outline" size="sm" onClick={() => download(node.name, node.content ?? "")}>
+                    <DownloadIcon /> Download
+                  </Button>
+                  <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={() => void remove(node, path)}>
+                    <Trash2Icon /> Delete
+                  </Button>
+                </>
+              )}
             </div>
           </div>
           {node.binary ? (
             <p className="px-4 py-10 text-center text-sm text-muted-foreground">Binary file — download it to view.</p>
+          ) : editing ? (
+            <div className="p-3">
+              <Textarea
+                aria-label={`Edit ${node.name}`}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                rows={18}
+                className="font-mono text-xs leading-relaxed"
+                spellCheck={false}
+                autoFocus
+              />
+            </div>
           ) : (
             <pre tabIndex={0} aria-label={`Contents of ${node.name}`} className="max-h-[65svh] overflow-auto py-2 font-mono text-xs leading-relaxed">
               {lines.map((l, i) => (
@@ -310,7 +380,7 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
                   <TableRow key={c.name}>
                     <TableCell className="max-w-0">
                       <Link
-                        to={`${base}/${cp}`}
+                        to={workspaceFileUrl(w.id, cp)}
                         className="flex items-center gap-2 rounded outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         {c.type === "dir" ? (
@@ -675,7 +745,7 @@ export function FilesPage() {
   const [search, setSearch] = useSearchParams()
   const w = db.workspaces.find((x) => x.id === params.wid)
   if (!w || !isMember(db, me, w)) return <WorkspaceMissing />
-  const parts = (params["*"] ?? "").split("/").filter(Boolean).map(decodeURIComponent)
+  const parts = (params["*"] ?? "").split("/").filter(Boolean)
   const tab = search.get("tab") === "changes" ? "changes" : search.get("tab") === "uploads" ? "uploads" : "files"
   const changeCount = w.repos.reduce((n, r) => n + r.changes.length, 0)
   const uploadCount = db.uploads.filter((u) => u.workspaceId === w.id).length

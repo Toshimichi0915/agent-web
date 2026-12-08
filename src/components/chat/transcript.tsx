@@ -1,28 +1,38 @@
 import {
   ArrowRightIcon,
+  BookOpenIcon,
   ChevronRightIcon,
   CircleAlertIcon,
   FileIcon,
+  FileTextIcon,
   HashIcon,
   InfoIcon,
   LockIcon,
   MinimizeIcon,
+  RefreshCwIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
+  SparklesIcon,
   TerminalIcon,
+  UserIcon,
   WrenchIcon,
 } from "lucide-react"
 import * as React from "react"
+import { Link } from "react-router"
 
 import { ApprovalCard } from "@/components/chat/approval-card"
 import { Markdown } from "@/components/chat/markdown"
-import { ConfBadge, CopyButton, IntegrityBadge, ModeBadge, PiBadge, Pill, PLATFORM_NAME } from "@/components/shared"
+import { ConfBadge, CopyButton, IntegrityBadge, ModeBadge, PiBadge, Pill, PLATFORM_NAME, toastResult } from "@/components/shared"
+import { SkillTrustBadge } from "@/components/skills"
+import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Spinner } from "@/components/ui/spinner"
-import { bytes, clockTime, fullTime, truncate } from "@/lib/format"
-import { userName } from "@/lib/perms"
+import { pinWorkspaceSkill } from "@/lib/actions"
+import { bytes, clockTime, fullTime, plural, truncate } from "@/lib/format"
+import { isTerminal, isWorkspaceAdmin, userName } from "@/lib/perms"
+import { findLastPhaseResetIndex, isSkillInvocationTrusted, readWorkspaceSkillFile, shortHash, workspaceFileUrl, type SkillTrustStatus } from "@/lib/skills"
 import { useDb, useMe, useStream } from "@/lib/store"
-import type { Approval, Session, SessionEvent } from "@/lib/types"
+import type { Approval, Session, SessionEvent, Workspace } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
 type Item = { t: "event"; e: SessionEvent } | { t: "tool"; call: SessionEvent; result?: SessionEvent; decision?: SessionEvent; approval?: Approval }
@@ -103,17 +113,33 @@ function toolSummary(name: string, args: Record<string, unknown> = {}): { verb: 
   if (name === "web_list") return { verb: "Listed web apps", target: "" }
   if (name === "web_logs") return { verb: "Read logs of web app", target: a("site") }
   if (name === "web_restart") return { verb: "Restarted web app", target: a("site") }
+  if (name === "personal_skill_read") return { verb: "Loaded personal skill", target: a("name") }
   return { verb: `Used ${name.replace(/_/g, " ")}`, target: "" }
 }
 
-function ToolRow({ call, result, decision, live }: { call: SessionEvent; result?: SessionEvent; decision?: SessionEvent; live: boolean }) {
+function ToolRow({
+  call,
+  result,
+  decision,
+  live,
+  workspace,
+}: {
+  call: SessionEvent
+  result?: SessionEvent
+  decision?: SessionEvent
+  live: boolean
+  workspace?: Workspace
+}) {
   const name = call.payload.name ?? "tool"
   const { verb, target } = toolSummary(name, call.payload.args)
   const denied = decision?.payload.decision === "deny"
   const error = !!result?.payload.isError
   const pending = !result && live
   const shot = result?.payload.screenshot
-  const Icon = name === "Bash" ? TerminalIcon : WrenchIcon
+  const wsAllowed = workspace?.loadWorkspaceInstructions !== false
+  const injected = wsAllowed ? (result?.payload.injectedInstructions ?? []) : []
+  const skillDelta = wsAllowed ? (result?.payload.availableSkillsDelta ?? []) : []
+  const Icon = name === "Bash" ? TerminalIcon : name === "personal_skill_read" ? SparklesIcon : WrenchIcon
   return (
     <Collapsible className="group/tool">
       <CollapsibleTrigger className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[0.8125rem] text-muted-foreground outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
@@ -131,6 +157,22 @@ function ToolRow({ call, result, decision, live }: { call: SessionEvent; result?
           {pending ? verb.replace(/^Ran$/, "Running").replace(/^Read$/, "Reading") : verb}{" "}
           {target && <span className="font-mono text-[0.75rem] text-foreground/80">{truncate(target, 90)}</span>}
         </span>
+        {injected.length > 0 && (
+          <span
+            className="flex shrink-0 items-center gap-1 rounded-md border bg-muted/60 px-1.5 py-0.5 text-[0.6875rem] text-muted-foreground"
+            title={`Folder instructions loaded: ${injected.map((i) => i.canonicalPath).join(", ")}`}
+          >
+            <BookOpenIcon className="size-3" /> +{plural(injected.length, "instruction")}
+          </span>
+        )}
+        {skillDelta.length > 0 && (
+          <span
+            className="flex shrink-0 items-center gap-1 rounded-md border bg-muted/60 px-1.5 py-0.5 text-[0.6875rem] text-muted-foreground"
+            title={`Folder skills discovered: ${skillDelta.map((s) => `/${s.handle}`).join(", ")}`}
+          >
+            <SparklesIcon className="size-3" /> +{plural(skillDelta.length, "skill")}
+          </span>
+        )}
         {decision && !denied && (
           <span className="hidden shrink-0 items-center gap-1 text-[0.6875rem] sm:flex" title="Allowed by the automatic safety check">
             <ShieldCheckIcon className="size-3 text-emerald-600 dark:text-emerald-400" /> Safety-checked
@@ -176,6 +218,45 @@ function ToolRow({ call, result, decision, live }: { call: SessionEvent; result?
               >
                 {result.payload.output || "(no output)"}
               </pre>
+              {injected.length > 0 && (
+                <div className="mt-2 rounded-lg border bg-muted/30 px-3 py-2">
+                  <p className="mb-1 flex items-center gap-1.5 font-medium text-muted-foreground">
+                    <BookOpenIcon className="size-3.5" /> Folder instructions loaded automatically
+                  </p>
+                  <ul className="space-y-1">
+                    {injected.map((ins) => (
+                      <li key={`${ins.canonicalPath}:${ins.sha256}`} className="flex flex-wrap items-center gap-1.5">
+                        <FileTextIcon className="size-3 text-muted-foreground" />
+                        {workspace ? (
+                          <Link to={workspaceFileUrl(workspace.id, ins.canonicalPath)} className="font-mono underline-offset-2 hover:underline">
+                            {ins.canonicalPath}
+                          </Link>
+                        ) : (
+                          <span className="font-mono">{ins.canonicalPath}</span>
+                        )}
+                        <span className="text-muted-foreground">{bytes(ins.bytes)}</span>
+                        {ins.piFlagged && <PiBadge />}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {skillDelta.length > 0 && (
+                <div className="mt-2 rounded-lg border bg-muted/30 px-3 py-2">
+                  <p className="mb-1 flex items-center gap-1.5 font-medium text-muted-foreground">
+                    <SparklesIcon className="size-3.5" /> Folder skills now available in /
+                  </p>
+                  <ul className="space-y-1">
+                    {skillDelta.map((sk) => (
+                      <li key={sk.canonicalPath ?? sk.name} className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-medium">/{sk.handle}</span>
+                        <span className="text-muted-foreground">{sk.description}</span>
+                        {sk.piFlagged && <PiBadge />}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {shot && (
                 <figure className="mt-2 overflow-hidden rounded-lg border">
                   <div className="flex items-center gap-2 border-b bg-muted/60 px-2.5 py-1.5 font-mono text-[0.6875rem] text-muted-foreground">
@@ -209,11 +290,165 @@ function Divider({ children }: { children: React.ReactNode }) {
   )
 }
 
-function EventRow({ e, session }: { e: SessionEvent; session: Session }) {
+function SkillInvocationCard({ e, session, workspace }: { e: SessionEvent; session: Session; workspace?: Workspace }) {
+  const db = useDb()
+  const me = useMe()
+  const p = e.payload
+  const admin = !!workspace && isWorkspaceAdmin(db, me, workspace)
+  const resetIdx = findLastPhaseResetIndex(session.events)
+  const eventIdx = session.events.findIndex((x) => x.id === e.id)
+  const inCurrentPhase = eventIdx > resetIdx
+  const activeInteractive = inCurrentPhase && !isTerminal(session) && !session.isScheduled
+
+  const liveTrusted = isSkillInvocationTrusted(db, session.workspaceId, p)
+  const trustedAtRun = p.skillTrust === "personal" || p.skillTrust === "pinned_workspace" || p.skillTrust === "pinned_schedule"
+  const trustedForCard = activeInteractive ? liveTrusted : trustedAtRun
+  const existingPin = p.canonicalPath ? db.skillTrustPins.find((x) => x.workspaceId === session.workspaceId && x.canonicalPath === p.canonicalPath) : undefined
+  const pinStale = activeInteractive && !!existingPin && !!p.sha256 && existingPin.contentSha256 !== p.sha256
+
+  const status: SkillTrustStatus = p.skillSource === "personal" ? "personal" : trustedForCard ? "pinned" : pinStale ? "pin_stale" : "unpinned"
+
+  const promotedMidSession = activeInteractive && p.skillTrust === "unpinned_workspace" && liveTrusted
+  const liveFile = workspace && p.skillSource === "workspace" && p.skillPath ? readWorkspaceSkillFile(workspace, p.skillPath) : null
+  const matchesDisk = !!liveFile && liveFile.ok && !!p.sha256 && liveFile.sha256 === p.sha256
+  const eligibleForPinAction =
+    admin && !session.isScheduled && p.skillSource === "workspace" && p.skillTrust === "unpinned_workspace" && !liveTrusted && !!p.skillPath && !!p.sha256
+  const canPinHere = eligibleForPinAction && matchesDisk
+  const fileChangedSinceRun = eligibleForPinAction && !matchesDisk
+  const wsAllowed = workspace?.loadWorkspaceInstructions !== false
+  const ancestorIns = wsAllowed ? (p.injectedInstructions ?? []) : []
+
+  return (
+    <Collapsible className="group/sk rounded-xl border bg-muted/25">
+      <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+        <CollapsibleTrigger className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          {p.skillSource === "personal" ? (
+            <UserIcon className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+          ) : (
+            <SparklesIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          )}
+          <span className="truncate font-mono font-semibold text-foreground">/{p.skillHandle ?? p.skillName}</span>
+          {p.skillArgs && <span className="hidden truncate text-muted-foreground sm:inline">{truncate(p.skillArgs, 48)}</span>}
+          {promotedMidSession ? (
+            <Pill
+              tone="emerald"
+              icon={<ShieldCheckIcon />}
+              noTooltip
+              title="Trusted during this session — safety checks now treat this skill as trusted without re-running it."
+            >
+              Trusted · active now
+            </Pill>
+          ) : (
+            <SkillTrustBadge status={status} compact noTooltip />
+          )}
+          {p.piFlagged && <PiBadge noTooltip />}
+          <ChevronRightIcon className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-transform group-data-[state=open]/sk:rotate-90" />
+        </CollapsibleTrigger>
+        {canPinHere && workspace && (
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={() =>
+              toastResult(
+                pinWorkspaceSkill(workspace.id, p.skillPath!, p.sha256!, me.id),
+                activeInteractive
+                  ? `Trusted /${p.skillHandle ?? p.skillName} — applies immediately in this session`
+                  : `Trusted /${p.skillHandle ?? p.skillName} for safety checks`,
+              )
+            }
+          >
+            <ShieldCheckIcon className="size-3" /> Trust this version
+          </Button>
+        )}
+        {fileChangedSinceRun && workspace && (
+          <Button asChild variant="ghost" size="xs" className="text-muted-foreground">
+            <Link to={`/w/${workspace.id}/instructions`}>Review latest</Link>
+          </Button>
+        )}
+      </div>
+      <CollapsibleContent>
+        <div className="space-y-2.5 border-t px-3.5 py-3 text-xs">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+            <span>
+              Source:{" "}
+              {p.skillSource === "personal" ? (
+                "Personal library"
+              ) : workspace && p.skillPath ? (
+                <Link to={workspaceFileUrl(workspace.id, p.skillPath)} className="font-mono underline-offset-2 hover:underline">
+                  {p.skillPath}
+                </Link>
+              ) : (
+                <span className="font-mono">{p.skillPath}</span>
+              )}
+            </span>
+            {p.sha256 && <span className="font-mono">Fingerprint: {shortHash(p.sha256)}</span>}
+          </div>
+          {p.skillArgs && (
+            <p className="rounded-lg bg-muted/60 px-2.5 py-1.5">
+              <span className="font-medium text-muted-foreground">Arguments: </span>
+              <span className="font-mono">{p.skillArgs}</span>
+            </p>
+          )}
+          {ancestorIns.length > 0 && (
+            <div className="rounded-lg border bg-muted/30 px-2.5 py-2">
+              <p className="mb-1 flex items-center gap-1.5 font-medium text-muted-foreground">
+                <BookOpenIcon className="size-3.5" /> Folder instructions loaded alongside this skill
+              </p>
+              <ul className="space-y-0.5">
+                {ancestorIns.map((ins) => (
+                  <li key={`${ins.canonicalPath}:${ins.sha256}`} className="flex items-center gap-1.5 font-mono">
+                    {workspace ? (
+                      <Link to={workspaceFileUrl(workspace.id, ins.canonicalPath)} className="underline-offset-2 hover:underline">
+                        {ins.canonicalPath}
+                      </Link>
+                    ) : (
+                      ins.canonicalPath
+                    )}
+                    {ins.piFlagged && <PiBadge />}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {p.bodyMd && (
+            <div className="max-h-64 overflow-y-auto rounded-lg border bg-background px-3 py-2">
+              <Markdown className="!text-xs" headingBase={4}>
+                {p.bodyMd}
+              </Markdown>
+            </div>
+          )}
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
+function EventRow({ e, session, workspace }: { e: SessionEvent; session: Session; workspace?: Workspace }) {
   const db = useDb()
   const me = useMe()
   const p = e.payload
   switch (e.kind) {
+    case "workspace_context_snapshot":
+      if (p.snapshotTrigger === "reload") {
+        return (
+          <Divider>
+            <RefreshCwIcon className="size-3" />
+            Instructions &amp; skills reloaded{p.actorUserId ? ` by ${userName(db, p.actorUserId)}` : ""}
+          </Divider>
+        )
+      }
+      if (p.snapshotTrigger === "actor_handoff") {
+        return (
+          <Divider>
+            <UserIcon className="size-3" />
+            Personal instructions &amp; skills switched to {userName(db, p.actorUserId)}
+          </Divider>
+        )
+      }
+      return null
+    case "skill_invocation":
+      return <SkillInvocationCard e={e} session={session} workspace={workspace} />
     case "user_msg": {
       const mine = p.userId === me.id
       const ups = db.uploads.filter((u) => p.attachmentIds?.includes(u.id))
@@ -328,9 +563,9 @@ function EventRow({ e, session }: { e: SessionEvent; session: Session }) {
       return (
         <div className="flex items-start justify-center gap-1.5 px-4 text-center text-xs text-muted-foreground">
           <InfoIcon className="mt-px size-3.5 shrink-0" />
-          <span>
+          <div>
             <Markdown className="!text-xs [&_p]:m-0">{p.text ?? ""}</Markdown>
-          </span>
+          </div>
         </div>
       )
     default:
@@ -339,6 +574,8 @@ function EventRow({ e, session }: { e: SessionEvent; session: Session }) {
 }
 
 export function Transcript({ session, approvals }: { session: Session; approvals: Approval[] }) {
+  const db = useDb()
+  const workspace = db.workspaces.find((w) => w.id === session.workspaceId)
   const items = React.useMemo(() => buildItems(session, approvals), [session, approvals])
   const stream = useStream((s) => s.text[session.id])
   const activity = useStream((s) => s.activity[session.id])
@@ -368,11 +605,14 @@ export function Transcript({ session, approvals }: { session: Session; approvals
         if (Array.isArray(b))
           return (
             <div key={`g${i}`} className="-mx-2">
-              {b.map((it) => it.t === "tool" && <ToolRow key={it.call.id} call={it.call} result={it.result} decision={it.decision} live={live} />)}
+              {b.map(
+                (it) =>
+                  it.t === "tool" && <ToolRow key={it.call.id} call={it.call} result={it.result} decision={it.decision} live={live} workspace={workspace} />,
+              )}
             </div>
           )
         if (b.t === "tool") return <ApprovalCard key={b.call.id} approval={b.approval!} session={session} />
-        return <EventRow key={b.e.id} e={b.e} session={session} />
+        return <EventRow key={b.e.id} e={b.e} session={session} workspace={workspace} />
       })}
       {stream && (
         <div>

@@ -97,6 +97,8 @@ const ERROR_TEXT: Record<string, string> = {
   classifier_halted: "the safety check blocked it repeatedly",
   quota_exceeded: "the workspace ran out of disk space",
   vm_crash: "its sandbox stopped unexpectedly",
+  skill_hash_mismatch: "its trusted skill file changed",
+  skill_unavailable: "its skill file could not be loaded",
 }
 /** Plain-language reason for a session's error code. */
 export function errorText(code: string | null | undefined): string {

@@ -1,4 +1,4 @@
-import { BugIcon, CalendarClockIcon, CpuIcon, FileSearchIcon, FolderXIcon, MessagesSquareIcon, RocketIcon } from "lucide-react"
+import { BugIcon, CalendarClockIcon, CpuIcon, FileSearchIcon, FolderXIcon, MessagesSquareIcon, RocketIcon, SparklesIcon } from "lucide-react"
 import * as React from "react"
 import { Link, useNavigate, useParams } from "react-router"
 import { toast } from "sonner"
@@ -13,8 +13,9 @@ import { workspaceModelPreset } from "@/lib/actions"
 import { LLM_ROLE_LABELS, LLM_ROLES, modelDisplayName } from "@/lib/llm"
 import { isMember, isWorkspaceAdmin } from "@/lib/perms"
 import { blockedReason, createSession } from "@/lib/sim"
+import { discoverWorkspaceContext } from "@/lib/skills"
 import { useDb, useMe } from "@/lib/store"
-import type { ID } from "@/lib/types"
+import type { ID, SkillInvocationInput } from "@/lib/types"
 
 const SUGGESTIONS: { icon: typeof BugIcon; label: string; prompt: string; entry?: Entry }[] = [
   { icon: FileSearchIcon, label: "Explain how this code works", prompt: "Explain how the sync worker retries failed events" },
@@ -66,19 +67,41 @@ export function NewSessionPage() {
     setEntry("plan")
     setCreds([])
     setMcp([])
-  }, [wid])
+  }, [wid, me.id])
+
+  const firstSkill = React.useMemo(() => {
+    if (!w) return null
+    const ctx = discoverWorkspaceContext(db, w, me)
+    return ctx.skills.find((s) => s.userInvocable && s.scopeKind !== "nested") ?? null
+  }, [db, w, me])
+
+  const suggestions = React.useMemo(
+    () =>
+      firstSkill
+        ? [
+            ...SUGGESTIONS,
+            {
+              icon: SparklesIcon,
+              label: `Run /${firstSkill.handle}`,
+              prompt: `/${firstSkill.handle} `,
+            },
+          ]
+        : SUGGESTIONS,
+    [firstSkill],
+  )
 
   if (!w || !isMember(db, me, w)) return <WorkspaceMissing />
   const blocked = blockedReason(db, w)
   const admin = isWorkspaceAdmin(db, me, w)
   const preset = workspaceModelPreset(db, w)
 
-  const submit = (text: string, attachmentIds: ID[]) => {
+  const submit = (text: string, attachmentIds: ID[], skillInvocations: SkillInvocationInput[]) => {
     const r = createSession({
       workspaceId: w.id,
       entry,
       text,
       attachmentIds,
+      skillInvocations,
       credentialIds: entry === "direct_execution" ? creds : [],
       mcpServerIds: entry === "direct_execution" ? mcp : [],
     })
@@ -121,7 +144,13 @@ export function NewSessionPage() {
             workspace={w}
             autoFocus
             disabled={!!blocked}
-            placeholder={entry === "plan" ? "What should we work on?" : "What should the agent do right now?"}
+            placeholder={entry === "plan" ? "What should we work on? Type / for skills…" : "What should the agent do right now? Type / for skills…"}
+            planModeHint={entry === "plan"}
+            onSwitchToExecute={() => {
+              setEntry("direct_execution")
+              toast.message("Switched start mode to Execution")
+            }}
+            switchToExecuteLabel="Switch to Execution"
             onSubmit={submit}
             toolbar={
               <>
@@ -181,7 +210,7 @@ export function NewSessionPage() {
               : "The agent starts working right away and can change files and use the internet. Team data sources are not available in this mode."}
           </ComposerNote>
           <ul className="mt-6 flex flex-wrap justify-center gap-2" aria-label="Suggestions">
-            {SUGGESTIONS.map((s) => (
+            {suggestions.map((s) => (
               <li key={s.label}>
                 <Button
                   variant="outline"

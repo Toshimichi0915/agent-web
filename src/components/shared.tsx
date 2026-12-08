@@ -73,15 +73,18 @@ export function Pill({
   children,
   className,
   title,
+  noTooltip,
 }: {
   tone?: Tone
   icon?: React.ReactNode
   children: React.ReactNode
   className?: string
   title?: string
+  noTooltip?: boolean
 }) {
   const el = (
     <span
+      title={noTooltip ? title : undefined}
       className={cn(
         "inline-flex h-5 shrink-0 items-center gap-1 rounded-md border px-1.5 text-[0.6875rem] leading-none font-medium whitespace-nowrap [&_svg]:size-3",
         tone[t],
@@ -92,7 +95,7 @@ export function Pill({
       {children}
     </span>
   )
-  if (!title) return el
+  if (!title || noTooltip) return el
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -133,11 +136,12 @@ export function IntegrityBadge({ value }: { value: Integrity }) {
   )
 }
 
-export function PiBadge() {
+export function PiBadge({ noTooltip }: { noTooltip?: boolean } = {}) {
   return (
     <Pill
       tone="amber"
       icon={<ShieldAlertIcon />}
+      noTooltip={noTooltip}
       title="This content looks like it may be trying to give the agent instructions. hortus treats it as information only."
     >
       Suspicious content
@@ -227,11 +231,11 @@ export function ScopeBadge({ scope }: { scope: Scope }) {
 }
 
 export const IconBtn = React.forwardRef<HTMLButtonElement, React.ComponentProps<typeof Button> & { label: string; side?: "top" | "bottom" | "left" | "right" }>(
-  function IconBtn({ label, side = "top", children, size = "icon", variant = "ghost", ...props }, ref) {
+  function IconBtn({ label, side = "top", children, size = "icon", variant = "ghost", type, asChild, ...props }, ref) {
     return (
       <Tooltip>
         <TooltipTrigger asChild>
-          <Button ref={ref} aria-label={label} size={size} variant={variant} {...props}>
+          <Button ref={ref} aria-label={label} size={size} variant={variant} asChild={asChild} type={asChild ? type : (type ?? "button")} {...props}>
             {children}
           </Button>
         </TooltipTrigger>

@@ -21,6 +21,7 @@ import { ChannelsManager } from "@/components/channels"
 import { FieldBlock } from "@/components/editors"
 import { CredentialsManager, McpManager } from "@/components/resources"
 import { Callout, EmptyState, IconBtn, PageHeader, Pill, PLATFORM_NAME, Row, Rows, Section, toastResult } from "@/components/shared"
+import { PersonalLibrarySection } from "@/components/skills"
 import { SshKeysList } from "@/components/ssh"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -609,6 +610,8 @@ export function AccountSection({ section }: { section: string }) {
       return <Notifications />
     case "appearance":
       return <Appearance />
+    case "instructions":
+      return <PersonalLibrarySection />
     case "credentials":
       return (
         <>

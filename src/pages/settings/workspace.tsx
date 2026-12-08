@@ -22,6 +22,7 @@ import {
   Section,
   toastResult,
 } from "@/components/shared"
+import { WorkspaceInstructionsSettings } from "@/components/skills"
 import { SshHomesList, SshSandboxesList } from "@/components/ssh"
 import { Button } from "@/components/ui/button"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
@@ -1140,6 +1141,15 @@ export function WorkspaceSection({ workspace: w, section }: { workspace: Workspa
     switch (section) {
       case "general":
         return <General w={w} admin={admin} />
+      case "instructions":
+        return member ? (
+          <WorkspaceInstructionsSettings w={w} admin={admin} />
+        ) : (
+          <>
+            <PageHeader title="Instructions & skills" description="Workspace-wide guidance and automatic loading of instruction and skill files." />
+            <Callout>Instructions and skills are visible to workspace members only.</Callout>
+          </>
+        )
       case "models":
         return <Models w={w} admin={admin} sys={sys} />
       case "resources":

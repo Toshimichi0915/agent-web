@@ -18,9 +18,33 @@ export type User = {
   id: ID
   username: string
   role: Role
+  customInstructions: string // <= 16 KB personal cross-workspace instructions
   disabled: boolean
   hasPassword: boolean
   externalIds: Partial<Record<Platform, string>>
+  created: string
+}
+
+/** A personal skill owned by one user (user_skills). Available across all workspaces they belong to. */
+export type UserSkill = {
+  id: ID
+  userId: ID
+  name: string // [a-z0-9][a-z0-9._-]{0,63}
+  description: string // <= 1024 B
+  bodyMd: string // non-blank, <= 32 KB
+  disableModelInvocation: boolean // when true, only runs when invoked with /
+  userInvocable: boolean // when false, hidden from / menu
+  argumentHint: string // <= 256 B
+  created: string
+  updated: string
+}
+
+/** SHA-256 trust pin for a specific version of a workspace skill (workspace_skill_trust_pins). */
+export type SkillTrustPin = {
+  workspaceId: ID
+  canonicalPath: string // workspace-relative canonical path
+  contentSha256: string // 64-char lowercase hex SHA-256 of the complete file
+  pinnedBy: ID | null
   created: string
 }
 
@@ -170,6 +194,8 @@ export type Workspace = {
   quotaMb: number
   egressAllowCidrs: CidrRule[]
   alwaysEnableGateC: boolean
+  loadWorkspaceInstructions: boolean // Workspace Admin toggle: load AGENTS.md/CLAUDE.md/skills from /workspace
+  customInstructions: string // <= 16 KB Workspace Admin-managed workspace instructions
   approvalPolicy: "actor_or_admin" | "any_member"
   sshEnabled: boolean // set by Workspace Admins
   sshAllowInternalEgress: boolean // set by System Admins only
@@ -281,6 +307,8 @@ export type Schedule = {
   name: string
   mode: Mode
   prompt: string
+  skillPath: string | null // optional discovered workspace skill/command root-relative path
+  skillSha256: string | null // non-null = fixed version (trusted); null with skillPath = always latest file
   credentialIds: ID[]
   mcpServerIds: ID[]
   rrule: string
@@ -290,6 +318,7 @@ export type Schedule = {
   enabled: boolean
   activeSessionId: ID | null
   lastFireAt: string | null
+  lastError: string | null // e.g. skill_hash_mismatch | skill_unavailable
   created: string
 }
 
@@ -306,9 +335,36 @@ export type Access = {
   firstSeen: string
 }
 
+export type LoadedInstruction = {
+  path: string // e.g. /workspace/api/AGENTS.md
+  canonicalPath: string // e.g. api/AGENTS.md
+  sha256: string
+  bytes: number
+  piFlagged: boolean
+  truncated?: boolean
+  truncatedByBudget?: boolean
+  kind: "primary" | "companion" | "rules"
+}
+
+export type AvailableSkillSummary = {
+  source: "personal" | "workspace"
+  name: string
+  handle: string
+  path?: string
+  canonicalPath?: string
+  description: string
+  piFlagged: boolean
+}
+
+export type SkillTrust = "personal" | "pinned_workspace" | "unpinned_workspace" | "pinned_schedule" | "unpinned_schedule"
+
+export type SkillInvocationInput = { source: "personal"; id: ID; args?: string } | { source: "workspace"; path: string; args?: string }
+
 export type EventKind =
   | "user_msg"
   | "trigger_msg"
+  | "workspace_context_snapshot"
+  | "skill_invocation"
   | "assistant_msg"
   | "tool_call"
   | "tool_result"
@@ -328,6 +384,28 @@ export type EventPayload = {
   confidentiality?: Confidentiality
   integrity?: Integrity
   piFlagged?: boolean
+  // workspace_context_snapshot
+  actorUserId?: ID | null
+  snapshotTrigger?: "start" | "phase_reset" | "actor_handoff" | "reload"
+  userCustomInstructions?: string
+  workspaceCustomInstructions?: string
+  loadedInstructions?: LoadedInstruction[]
+  multiRepoIndex?: string[]
+  availableSkills?: AvailableSkillSummary[]
+  personalSkillCatalogHash?: string
+  workspaceFileHashes?: Record<string, string>
+  workspaceInstructionsEnabled?: boolean
+  // skill_invocation
+  skillSource?: "personal" | "workspace"
+  skillTrust?: SkillTrust
+  skillName?: string
+  skillHandle?: string
+  skillPath?: string
+  canonicalPath?: string
+  skillDir?: string
+  sha256?: string
+  skillArgs?: string
+  bodyMd?: string
   // tool_call / tool_result
   callId?: string
   name?: string
@@ -336,6 +414,9 @@ export type EventPayload = {
   isError?: boolean
   synthetic?: boolean
   screenshot?: { title: string; url: string }
+  resolvedTargetPath?: string
+  injectedInstructions?: LoadedInstruction[]
+  availableSkillsDelta?: AvailableSkillSummary[]
   // classifier_decision
   gate?: "A" | "B" | "C"
   decision?: "allow" | "deny"
@@ -416,6 +497,8 @@ export type ScheduleSpec = {
   name: string
   prompt: string
   mode: Mode
+  skillPath: string | null
+  skillSha256: string | null
   credentialIds: ID[]
   mcpServerIds: ID[]
   rrule: string
@@ -479,6 +562,7 @@ export const EVENT_TYPES = [
   "quota_exceeded",
   "web_site_crashed",
   "web_vm_stopped",
+  "schedule_skill_changed",
 ] as const
 export type EventType = (typeof EVENT_TYPES)[number]
 
@@ -562,6 +646,17 @@ export type HortusConfig = {
     image_dir: string
   }
   workspaces: { root_dir: string; default_quota_mb: number; min_free_disk_mb: number; max_upload_mb: number }
+  instructions: {
+    max_read_kb: number
+    max_file_kb: number
+    max_total_kb: number
+    skill_max_count: number
+    skill_catalog_kb: number
+    skill_body_kb: number
+    max_depth1_dirs: number
+    max_entries_per_skill_dir: number
+    max_personal_skills_per_user: number
+  }
   network: {
     dns_resolvers: string[]
     internal_dns_zones: DnsZone[]
@@ -585,6 +680,8 @@ export type Db = {
   version: number
   authUserId: ID | null // logged-in Console user (null = signed out)
   users: User[]
+  userSkills: UserSkill[]
+  skillTrustPins: SkillTrustPin[]
   passkeys: Passkey[]
   sshKeys: SshKey[]
   lastAuthAt: Record<ID, string> // when each user last signed in or confirmed their password/passkey
