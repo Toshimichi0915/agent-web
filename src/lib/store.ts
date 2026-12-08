@@ -46,10 +46,25 @@ export function mutate(fn: (db: Draft<Db>) => void) {
 export function resetDb() {
   localStorage.removeItem(STORAGE_KEY)
   useStore.setState({ db: seedDb() })
+  clearDrafts()
   schedulePersist()
 }
 
 export const useDb = () => useStore((s) => s.db)
+
+const useDrafts = create<{ drafts: Record<string, unknown> }>(() => ({ drafts: {} }))
+
+export function setDraft(key: string, value?: unknown) {
+  if (useDrafts.getState().drafts[key] !== value) useDrafts.setState((s) => ({ drafts: { ...s.drafts, [key]: value } }))
+}
+
+export function useDraft<T>(key: string, initial: T) {
+  const value = useDrafts((s) => s.drafts[key] as T | undefined) ?? initial
+  return [value, (next: T) => setDraft(key, next)] as const
+}
+
+export const clearDrafts = () => useDrafts.setState({ drafts: {} })
+export const getDraft = (key: string): unknown => useDrafts.getState().drafts[key]
 
 export function useMe(): User {
   const db = useDb()
@@ -64,29 +79,6 @@ export function getMe(): User {
 export function useWorkspace(id: ID | undefined): Workspace | undefined {
   const db = useDb()
   return db.workspaces.find((w) => w.id === id)
-}
-
-// Streaming assistant text lives outside the persisted db so token-by-token
-// updates do not re-render (or re-serialize) the whole app.
-type StreamState = { text: Record<ID, string>; activity: Record<ID, string> }
-export const useStream = create<StreamState>(() => ({ text: {}, activity: {} }))
-
-export function setStream(sessionId: ID, text: string | null) {
-  useStream.setState((s) => {
-    const next = { ...s.text }
-    if (text === null) delete next[sessionId]
-    else next[sessionId] = text
-    return { text: next }
-  })
-}
-
-export function setActivity(sessionId: ID, label: string | null) {
-  useStream.setState((s) => {
-    const next = { ...s.activity }
-    if (label === null) delete next[sessionId]
-    else next[sessionId] = label
-    return { activity: next }
-  })
 }
 
 // Promise-based confirmation dialog (rendered once by <ConfirmHost />).

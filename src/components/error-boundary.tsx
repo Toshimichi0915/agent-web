@@ -3,7 +3,6 @@ import * as React from "react"
 import { Button } from "@/components/ui/button"
 import { resetDb } from "@/lib/store"
 
-/** Last-resort fallback so a rendering bug never leaves a blank page. */
 export class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
   state = { error: null as Error | null }
   static getDerivedStateFromError(error: Error) {

@@ -1,7 +1,7 @@
 // Access-control helpers that mirror the spec rules: workspace member sets V(W),
 // BLP inclusion V(W) ⊆ V(D), scope containment, and live scope-based authorization.
 import { plural } from "./format"
-import type { Approval, Credential, Db, ID, McpServer, Principal, Scope, Session, User, Workspace } from "./types"
+import type { Approval, Credential, Db, ID, McpServer, Principal, SafetyReason, Scope, Session, User, Workspace } from "./types"
 
 export const isSysAdmin = (u: User | undefined | null) => u?.role === "system_admin"
 
@@ -42,6 +42,32 @@ export function workspaceAdmins(db: Db, w: Workspace): ID[] {
       ?.members.filter((m) => m.isAdmin)
       .map((m) => m.userId) ?? []
   )
+}
+
+export const workspaceAdminNames = (db: Db, w: Workspace): string[] =>
+  workspaceAdmins(db, w)
+    .filter((id) => !db.users.find((u) => u.id === id)?.disabled)
+    .map((id) => userName(db, id))
+
+export function activeAdmins(db: Db, groupId: ID): ID[] {
+  const members = db.groups.find((g) => g.id === groupId)?.members ?? []
+  return members.filter((m) => m.isAdmin && !db.users.find((u) => u.id === m.userId)?.disabled).map((m) => m.userId)
+}
+
+export function isOnlyAdmin(db: Db, groupId: ID, userId: ID): boolean {
+  const admins = activeAdmins(db, groupId)
+  return admins.length === 1 && admins[0] === userId
+}
+
+export function uncoveredFor(db: Db, w: Workspace, userId: ID): string[] {
+  return [
+    ...db.dofs.filter((d) => d.ownerWorkspaceId === null && w.enabledDofIds.includes(d.id)),
+    ...db.credentials.filter((c) => w.enabledCredentialIds.includes(c.id)),
+    ...db.mcpServers.filter((m) => w.enabledMcpServerIds.includes(m.id)),
+    ...db.triggerChannels.filter((t) => t.workspaceId === w.id),
+  ]
+    .filter((r) => r.confidentiality === "PRIVATE" && !r.acl.some((p) => p.kind === "group" && p.id === w.ownerId) && !aclUsers(db, r.acl).has(userId))
+    .map((r) => r.name)
 }
 
 export function ownerLabel(db: Db, w: Workspace): string {
@@ -87,9 +113,10 @@ export function resourceEligible(db: Db, w: Workspace, res: Credential | McpServ
   return scopeOk(w, res.scope) && blpOk(db, w, { confidentiality: res.confidentiality, acl: effectiveAcl(res) })
 }
 
-export function whyIneligible(db: Db, w: Workspace, res: Credential | McpServer): string | null {
-  if (!scopeOk(w, res.scope)) return `${scopeOwner(db, res.scope, true)}, so it can't be used on this workspace`
-  if (!blpOk(db, w, { confidentiality: res.confidentiality, acl: effectiveAcl(res) })) return "Not every workspace member is on its access list"
+export function whyIneligible(db: Db, w: Workspace, res: { scope?: Scope; confidentiality: "PUBLIC" | "PRIVATE"; acl: Principal[] }): string | null {
+  if (res.scope && !scopeOk(w, res.scope)) return `it is ${scopeOwner(db, res.scope)}, so it can't be used on this workspace`
+  const acl = res.scope ? effectiveAcl({ scope: res.scope, acl: res.acl }) : res.acl
+  if (!blpOk(db, w, { confidentiality: res.confidentiality, acl })) return "not every workspace member is on its access list"
   return null
 }
 
@@ -110,14 +137,18 @@ export function scopeLabel(db: Db, scope: Scope): string {
   return `Personal · ${userName(db, scope.slice(5))}`
 }
 
+export const principalName = (db: Db, p: Principal) => (p.kind === "group" ? groupName(db, p.id) : userName(db, p.id))
+
+const isGroupAdmin = (db: Db, u: User, groupId: ID) => !!db.groups.find((g) => g.id === groupId)?.members.some((m) => m.userId === u.id && m.isAdmin)
+
 /** Live scope-based edit/refresh/delete authorization for credentials & connectors. */
-export function canEditScoped(db: Db, u: User | undefined, res: { scope: Scope; confidentiality: string; acl: Principal[] }): boolean {
+export function canWriteScoped(db: Db, u: User | undefined, res: { scope: Scope; confidentiality: string; acl: Principal[] }): boolean {
   if (!u || u.disabled) return false
   if (isSysAdmin(u)) return true
   if (res.scope === "global" || res.confidentiality === "PUBLIC") return false
   if (res.scope.startsWith("user:")) return res.scope === `user:${u.id}`
-  const gid = res.scope.slice(6)
-  return !!db.groups.find((g) => g.id === gid)?.members.find((m) => m.userId === u.id && m.isAdmin)
+  const acl = effectiveAcl(res)
+  return isGroupAdmin(db, u, res.scope.slice(6)) && acl.length > 0 && acl.every((p) => p.kind === "group" && isGroupAdmin(db, u, p.id))
 }
 
 /** Scopes this user may create credentials / connectors in. */
@@ -138,7 +169,7 @@ export function gateCReasons(db: Db, s: Session): string[] {
   if (s.approvedMcpServerIds.length) reasons.push(`${plural(s.approvedMcpServerIds.length, "connector")} in use`)
   if (s.accesses.some((a) => a.confidentiality === "PRIVATE")) reasons.push("private data was read")
   if (w && (w.egressAllowCidrs.length || db.config.network.egress_allow_cidrs.length)) reasons.push("this workspace can reach internal networks")
-  if (w?.alwaysEnableGateC) reasons.push("this workspace always uses safety checks")
+  if (w?.alwaysEnableSafetyChecks) reasons.push("this workspace always uses safety checks")
   return reasons
 }
 
@@ -221,4 +252,53 @@ export function dailyHeadroom(db: Db, w: Workspace): number {
   const ws = w.dailyUsd - dailyUsage(db, `workspace:${w.id}`)
   const gl = db.config.limits.global_daily_usd - dailyUsage(db, "global")
   return Math.max(0, Math.min(ws, gl))
+}
+
+export const personalWorkspaces = (db: Db, u: User) => db.workspaces.filter((w) => w.ownerKind === "user" && w.ownerId === u.id)
+export const personalWorkspaceLimit = (db: Db, u: User) => (isSysAdmin(u) ? Infinity : db.config.limits.max_personal_workspaces_per_user)
+export const atWorkspaceLimit = (db: Db, u: User) => personalWorkspaces(db, u).length >= personalWorkspaceLimit(db, u)
+
+export const usableCredentials = (db: Db, w: Workspace): Credential[] =>
+  db.credentials.filter((c) => w.enabledCredentialIds.includes(c.id) && resourceEligible(db, w, c))
+export const usableConnectors = (db: Db, w: Workspace): McpServer[] =>
+  db.mcpServers.filter((m) => w.enabledMcpServerIds.includes(m.id) && resourceEligible(db, w, m))
+
+export function unavailableAccess(db: Db, w: Workspace, credentialIds: ID[], mcpServerIds: ID[]): { id: ID; name: string }[] {
+  const known = [...db.credentials, ...db.mcpServers]
+  const off = (ids: ID[], enabled: ID[]) =>
+    ids.filter((id) => {
+      const r = known.find((x) => x.id === id)
+      return !enabled.includes(id) || !r || !resourceEligible(db, w, r)
+    })
+  return [...off(credentialIds, w.enabledCredentialIds), ...off(mcpServerIds, w.enabledMcpServerIds)].map((id) => ({
+    id,
+    name: known.find((r) => r.id === id)?.name ?? "A credential or connector you can't see",
+  }))
+}
+
+export function workspaceSafetyReasons(db: Db, w: Workspace): SafetyReason[] {
+  const reasons: [SafetyReason, unknown][] = [
+    ["always", w.alwaysEnableSafetyChecks],
+    ["workspace_network", w.egressAllowCidrs.length],
+    ["server_network", db.config.network.egress_allow_cidrs.length],
+  ]
+  return reasons.flatMap(([reason, applies]) => (applies ? [reason] : []))
+}
+
+export function sessionSafety(db: Db, s: Session): { safety: "on" | "off" | "web_restricted"; safetyReasons: SafetyReason[] } {
+  if (s.safety) return { safety: s.safety, safetyReasons: s.safetyReasons ?? [] }
+  const intent = !!s.schedulePrompt || s.events.some((e) => e.kind === "user_msg" || (e.kind === "trigger_msg" && e.payload.integrity === "CLEAN"))
+  if (s.mode === "plan" && !intent && s.events.some((e) => e.kind === "trigger_msg")) return { safety: "web_restricted", safetyReasons: [] }
+  const w = db.workspaces.find((x) => x.id === s.workspaceId)
+  const reasons: [SafetyReason, unknown][] = [
+    ["always", w?.alwaysEnableSafetyChecks],
+    ["workspace_network", w?.egressAllowCidrs.length],
+    ["server_network", db.config.network.egress_allow_cidrs.length],
+    ["credentials", s.approvedCredentialIds.length],
+    ["connectors", s.approvedMcpServerIds.length],
+    ["private_data", s.accesses.some((a) => a.confidentiality === "PRIVATE" && a.sourceKind !== "rollback")],
+    ["earlier_access", s.accesses.some((a) => a.confidentiality === "PRIVATE" && a.sourceKind === "rollback")],
+  ]
+  const safetyReasons = reasons.flatMap(([reason, applies]) => (applies ? [reason] : []))
+  return { safety: safetyReasons.length ? "on" : "off", safetyReasons }
 }

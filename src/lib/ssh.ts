@@ -1,7 +1,7 @@
 // SSH & SFTP helpers: public-key validation, fingerprints, the endpoint shown in
 // copyable snippets, and which SSH sandboxes are still alive.
 import { isSysAdmin, isWorkspaceAdmin } from "./perms"
-import type { Db, ID, SshSandbox, User, Workspace } from "./types"
+import type { Db, ID, ShellSandbox, SshSandbox, SshServer, User, Workspace } from "./types"
 
 export const MAX_SSH_KEYS = 25
 export const REAUTH_WINDOW_MS = 10 * 60_000
@@ -110,27 +110,30 @@ export function sshEndpoint(db: Db): { host: string; port: number } | null {
   return { host, port: splitHostPort(listen).port ?? 22 }
 }
 
-/** A readable, collision-free ~/.ssh/config alias for a workspace. */
+/** The SSH server as the Console shows it, or null when it is off. */
+export function sshServer(db: Db): SshServer | null {
+  const ep = sshEndpoint(db)
+  return ep && { ...ep, hostKeyFingerprint: db.sshHostKeyFingerprint || null }
+}
+
 export function sshAlias(w: Workspace): string {
   const slug = w.name
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "")
-  return slug ? `hortus-${slug}-${w.id.slice(-6)}` : `hortus-${w.id}`
+  return slug ? `hortus-${slug}-${w.id.slice(-6).toLowerCase()}` : `hortus-${w.id}`
 }
 
-export function sshSnippets(db: Db, w: Workspace) {
-  const ep = sshEndpoint(db)
-  if (!ep) return null
-  const bracketed = ep.host.includes(":") ? `[${ep.host}]` : ep.host // sftp needs [ ] around IPv6; ssh doesn't accept them
-  const portFlag = (flag: string) => (ep.port === 22 ? "" : ` ${flag} ${ep.port}`)
+export function sshSnippets(server: SshServer, w: Workspace) {
+  const { host, port } = server
+  const portFlag = (flag: string) => (port === 22 ? "" : ` ${flag} ${port}`)
   const alias = sshAlias(w)
   return {
     alias,
-    ssh: `ssh${portFlag("-p")} ${w.id}@${ep.host}`,
-    sftp: `sftp${portFlag("-P")} ${w.id}@${bracketed}`,
+    ssh: `ssh${portFlag("-p")} ${w.id}@${host}`,
+    sftp: `sftp${portFlag("-P")} ${w.id}@${host.includes(":") ? `[${host}]` : host}`,
     rsync: `rsync -av ./my-folder/ ${alias}:/workspace/my-folder/`,
-    config: [`Host ${alias}`, `  HostName ${ep.host}`, ...(ep.port === 22 ? [] : [`  Port ${ep.port}`]), `  User ${w.id}`].join("\n"),
+    config: [`Host ${alias}`, `  HostName ${host}`, ...(port === 22 ? [] : [`  Port ${port}`]), `  User ${w.id}`].join("\n"),
     vscode: `vscode://vscode-remote/ssh-remote+${alias}/workspace`,
   }
 }
@@ -142,12 +145,34 @@ function idleMsLeft(db: Db, v: SshSandbox): number {
   return Math.max(0, keepMs - (Date.now() - new Date(v.idleSince).getTime()))
 }
 
-export const idleMinutesLeft = (db: Db, v: SshSandbox) => Math.max(1, Math.ceil(idleMsLeft(db, v) / 60_000))
-
 /** SSH sandboxes still running: connected, or idle within the keep-alive window. */
 export function liveSshSandboxes(db: Db, filter?: (v: SshSandbox) => boolean): SshSandbox[] {
   return db.sshSandboxes.filter((v) => (v.connections > 0 || idleMsLeft(db, v) > 0) && (!filter || filter(v)))
 }
+
+/** Live SSH sandboxes as the Console shows them (state, open connections, when an idle one stops). */
+export function shellsOf(db: Db, filter?: (v: SshSandbox) => boolean): ShellSandbox[] {
+  const keepMs = db.config.vm.shell_idle_timeout_min * 60_000
+  return liveSshSandboxes(db, filter).map((v) => {
+    const keys = v.keyIds.map((id) => db.sshKeys.find((k) => k.id === id)?.name ?? "deleted key")
+    return {
+      workspaceId: v.workspaceId,
+      userId: v.userId,
+      state: v.connections > 0 ? "connected" : "idle",
+      keyIds: v.keyIds,
+      connections: Array.from({ length: v.connections }, (_, i) => ({
+        id: i + 1,
+        keyName: keys[Math.min(i, keys.length - 1)] ?? "unknown key",
+        address: v.remoteIp,
+        since: v.connectedAt,
+      })),
+      stopsAt: v.connections > 0 || !v.idleSince ? null : new Date(new Date(v.idleSince).getTime() + keepMs).toISOString(),
+    }
+  })
+}
+
+export const shellOf = (db: Db, workspaceId: ID, userId: ID): ShellSandbox | undefined =>
+  shellsOf(db, (v) => v.workspaceId === workspaceId && v.userId === userId)[0]
 
 /** Usernames ("you" for the signed-in user) with an open SSH connection to a workspace. */
 export function sshConnectedUsers(db: Db, wid: ID): string[] {

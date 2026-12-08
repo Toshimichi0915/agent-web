@@ -1,3 +1,5 @@
+import { errorText as wordingErrorText } from "./wording"
+
 let counter = 0
 export function uid(prefix = "id"): string {
   counter += 1
@@ -25,28 +27,48 @@ export function relTime(iso: string | null | undefined): string {
 
 export function fullTime(iso: string | null | undefined): string {
   if (!iso) return "—"
-  return new Date(iso).toLocaleString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  })
+  return new Date(iso).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
 }
 
 export function clockTime(iso: string): string {
   return new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
 }
 
-export function usd(n: number, digits = 2): string {
-  return `$${n.toFixed(digits)}`
+export function dayLabel(iso: string): string {
+  const date = new Date(iso)
+  const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(iso).setHours(0, 0, 0, 0)) / DAY)
+  if (days === 0) return "Today"
+  if (days === 1) return "Yesterday"
+  return date.toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: date.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
+  })
 }
 
-export function bytes(n: number): string {
-  if (n < 1024) return `${n} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
-  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
+export function shortTime(iso: string): string {
+  return dayLabel(iso) === "Today"
+    ? clockTime(iso)
+    : new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+}
+
+export function dayBucket(iso: string): string {
+  const start = new Date().setHours(0, 0, 0, 0)
+  const time = Date.parse(iso)
+  return time >= start ? "Today" : time >= start - DAY ? "Yesterday" : time >= start - 7 * DAY ? "Previous 7 days" : "Older"
+}
+
+export function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
+export function elapsed(ms: number): string {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`
+}
+
+export function usd(n: number, digits = 2): string {
+  return `$${n.toFixed(digits)}`
 }
 
 export function mb(n: number): string {
@@ -54,30 +76,49 @@ export function mb(n: number): string {
   return `${Math.round(n)} MB`
 }
 
+export function bytes(n: number): string {
+  const units = ["B", "KB", "MB", "GB", "TB"]
+  let unit = 0
+  for (; n >= 1024 && unit < units.length - 1; unit++) n /= 1024
+  return `${Number(n.toFixed(1))} ${units[unit]}`
+}
+
 export function initials(name: string): string {
   return name.slice(0, 2).toUpperCase()
 }
 
+export function duration(minutes: number): string {
+  const h = Math.floor(minutes / 60)
+  const m = minutes % 60
+  return h ? `${h} h${m ? ` ${m} min` : ""}` : `${m} min`
+}
+
+export const listAnd = (xs: string[]) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`)
+
+export function plural(n: number, word: string, many = `${word}s`): string {
+  return `${n} ${n === 1 ? word : many}`
+}
+
+export const ACCESS_NOUN: [string, string] = ["credential or connector", "credentials or connectors"]
+export const CREDENTIAL_NOUN: [string, string] = ["credential", "credentials"]
+
+export function namesYouSee(names: string[], total: number, none: string, noun: [string, string]): string {
+  const hidden = total - names.length
+  if (!hidden) return names.join(", ") || none
+  return names.length ? `${names.join(", ")}, ${hidden} more you can't see` : `${plural(hidden, ...noun)} you can't see`
+}
+
+export function resetTime(): string {
+  const next = new Date(new Date().setUTCHours(24, 0, 0, 0))
+  return next.getTimezoneOffset() === 0 ? "00:00 UTC" : `00:00 UTC (${next.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} your time)`
+}
+
+export function isPast(iso: string): boolean {
+  return Date.parse(iso) <= Date.now()
+}
+
 export function todayUtc(): string {
   return new Date().toISOString().slice(0, 10)
-}
-
-export function dayBucket(iso: string): "Today" | "Yesterday" | "Previous 7 days" | "Older" {
-  const d = new Date(iso)
-  const start = new Date()
-  start.setHours(0, 0, 0, 0)
-  if (d.getTime() >= start.getTime()) return "Today"
-  if (d.getTime() >= start.getTime() - DAY) return "Yesterday"
-  if (d.getTime() >= start.getTime() - 7 * DAY) return "Previous 7 days"
-  return "Older"
-}
-
-export function truncate(s: string, n: number): string {
-  return s.length > n ? `${s.slice(0, n - 1)}…` : s
-}
-
-export function plural(n: number, word: string, pluralWord?: string): string {
-  return `${n} ${n === 1 ? word : (pluralWord ?? `${word}s`)}`
 }
 
 export function maskSecret(v: string): string {
@@ -85,29 +126,4 @@ export function maskSecret(v: string): string {
   return "•".repeat(Math.min(Math.max(v.length, 8), 16))
 }
 
-const ERROR_TEXT: Record<string, string> = {
-  credential_revoked: "a credential it used was removed",
-  resource_revoked: "a connector it used was removed",
-  max_runtime_exceeded: "it reached its time limit",
-  budget_exceeded: "its budget was used up",
-  max_turns_exceeded: "it reached its turn limit",
-  daily_budget_exceeded: "the workspace's daily budget was used up",
-  schedule_unauthorized: "its schedule is no longer allowed to run",
-  user_disabled: "the user's account was disabled",
-  classifier_halted: "the safety check blocked it repeatedly",
-  quota_exceeded: "the workspace ran out of disk space",
-  vm_crash: "its sandbox stopped unexpectedly",
-  skill_hash_mismatch: "its trusted skill file changed",
-  skill_unavailable: "its skill file could not be loaded",
-}
-/** Plain-language reason for a session's error code. */
-export function errorText(code: string | null | undefined): string {
-  if (!code) return ""
-  return ERROR_TEXT[code] ?? code.replace(/_/g, " ")
-}
-
-/** "00:00 UTC (9:00 AM your time)" — when daily budgets reset. */
-export function resetTime(): string {
-  const local = new Date(Date.UTC(2026, 0, 1, 0, 0)).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-  return new Date().getTimezoneOffset() === 0 ? "00:00 UTC" : `00:00 UTC (${local} your time)`
-}
+export const errorText = (code: string | null | undefined) => (code ? wordingErrorText(code) : "")

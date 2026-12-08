@@ -7,7 +7,6 @@ import {
   CpuIcon,
   DatabaseIcon,
   FolderKanbanIcon,
-  GaugeIcon,
   GlobeIcon,
   HardDriveIcon,
   HashIcon,
@@ -29,6 +28,8 @@ import {
   type LucideIcon,
 } from "lucide-react"
 
+import type { Workspace } from "@/lib/types"
+
 export type NavItem = { id: string; label: string; icon: LucideIcon }
 
 export const ACCOUNT: NavItem[] = [
@@ -44,12 +45,12 @@ export const MINE: NavItem[] = [
   { id: "mcp", label: "Connectors", icon: PlugIcon },
   { id: "workspaces", label: "Workspaces", icon: FolderKanbanIcon },
 ]
-export const WORKSPACE: NavItem[] = [
+const WORKSPACE: NavItem[] = [
   { id: "general", label: "General", icon: SettingsIcon },
   { id: "instructions", label: "Instructions & skills", icon: SparklesIcon },
   { id: "models", label: "AI models", icon: CpuIcon },
   { id: "resources", label: "Data & access", icon: ToggleRightIcon },
-  { id: "shared", label: "Team credentials & connectors", icon: KeyRoundIcon },
+  { id: "shared", label: "Group credentials & connectors", icon: KeyRoundIcon },
   { id: "schedules", label: "Schedules", icon: CalendarClockIcon },
   { id: "safety", label: "Safety & approvals", icon: ShieldCheckIcon },
   { id: "budgets", label: "Budgets & limits", icon: CircleDollarSignIcon },
@@ -61,6 +62,8 @@ export const WORKSPACE: NavItem[] = [
   { id: "members", label: "Members", icon: UsersIcon },
   { id: "danger", label: "Delete workspace", icon: TriangleAlertIcon },
 ]
+export const workspaceNav = (w: Workspace) => WORKSPACE.filter((i) => i.id !== "shared" || w.ownerKind === "group")
+
 export const ADMIN: NavItem[] = [
   { id: "overview", label: "Overview", icon: ActivityIcon },
   { id: "users", label: "Users", icon: UserIcon },
@@ -73,7 +76,7 @@ export const ADMIN: NavItem[] = [
   { id: "triggers", label: "Chat triggers", icon: HashIcon },
   { id: "credentials", label: "Credentials", icon: KeyRoundIcon },
   { id: "mcp", label: "Connectors", icon: PlugIcon },
+  { id: "spending", label: "Spending & pause", icon: CircleDollarSignIcon },
   { id: "network", label: "Network", icon: NetworkIcon },
-  { id: "limits", label: "Budgets & limits", icon: GaugeIcon },
   { id: "system", label: "System", icon: ServerCogIcon },
 ]

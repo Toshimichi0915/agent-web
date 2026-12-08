@@ -13,51 +13,44 @@ function read(): Theme {
   }
 }
 
-const media = typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)") : null
-const resolve = (t: Theme): "light" | "dark" => (t === "system" ? (media?.matches ? "dark" : "light") : t)
+function persist(theme: Theme) {
+  try {
+    localStorage.setItem(KEY, theme)
+  } catch {
+    return
+  }
+}
+
+const media = window.matchMedia("(prefers-color-scheme: dark)")
+const resolve = (t: Theme): "light" | "dark" => (t === "system" ? (media.matches ? "dark" : "light") : t)
 
 function apply(t: Theme) {
   const dark = resolve(t) === "dark"
   const root = document.documentElement
-  // Avoid animating every element when the palette flips.
   root.classList.add("[&_*]:!transition-none")
   root.classList.toggle("dark", dark)
   root.style.colorScheme = dark ? "dark" : "light"
   requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove("[&_*]:!transition-none")))
 }
 
-const useThemeStore = create<{ theme: Theme; resolved: "light" | "dark" }>(() => {
-  const theme = read()
-  return { theme, resolved: resolve(theme) }
-})
+const useThemeStore = create<{ theme: Theme }>(() => ({ theme: read() }))
 
-export function setTheme(theme: string) {
+function setTheme(theme: string) {
   const t: Theme = theme === "light" || theme === "dark" ? theme : "system"
-  try {
-    localStorage.setItem(KEY, t)
-  } catch {
-    // ignore
-  }
-  useThemeStore.setState({ theme: t, resolved: resolve(t) })
+  persist(t)
+  useThemeStore.setState({ theme: t })
   apply(t)
 }
 
-/** Drop-in replacement for the subset of next-themes used by the app. */
 export function useTheme() {
-  const { theme, resolved } = useThemeStore()
-  return { theme, resolvedTheme: resolved, setTheme }
+  return { theme: useThemeStore((s) => s.theme), setTheme }
 }
 
-/** Keeps the document class in sync with the stored preference and the OS setting. */
 export function useThemeSync() {
   React.useEffect(() => {
-    apply(useThemeStore.getState().theme)
-    const on = () => {
-      const { theme } = useThemeStore.getState()
-      useThemeStore.setState({ resolved: resolve(theme) })
-      apply(theme)
-    }
-    media?.addEventListener("change", on)
-    return () => media?.removeEventListener("change", on)
+    const sync = () => apply(useThemeStore.getState().theme)
+    sync()
+    media.addEventListener("change", sync)
+    return () => media.removeEventListener("change", sync)
   }, [])
 }

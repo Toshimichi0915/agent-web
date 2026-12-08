@@ -1,28 +1,21 @@
+import { cn } from "cn"
 import {
-  BanIcon,
   CheckIcon,
   CircleAlertIcon,
-  CircleCheckIcon,
-  CircleDashedIcon,
-  CircleXIcon,
-  ClockIcon,
   CopyIcon,
   EyeIcon,
   EyeOffIcon,
   GlobeIcon,
-  HandIcon,
   InfoIcon,
   LockIcon,
   MoreHorizontalIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
-  ShieldOffIcon,
   TriangleAlertIcon,
   UserIcon,
   UsersIcon,
 } from "lucide-react"
 import * as React from "react"
-import { toast } from "sonner"
 
 import {
   AlertDialog,
@@ -36,17 +29,18 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Spinner } from "@/components/ui/spinner"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { useBusy } from "@/hooks/use-busy"
 import type { Result } from "@/lib/actions"
-import { errorText } from "@/lib/format"
+import { useRowAction } from "@/lib/focus"
 import { scopeLabel } from "@/lib/perms"
 import { useConfirm, useDb } from "@/lib/store"
-import type { Confidentiality, Integrity, Mode, Scope, SessionStatus } from "@/lib/types"
-import { cn } from "@/lib/utils"
+import { toast } from "@/lib/toast"
+import type { Confidentiality, Credential, Dof, Integrity, Platform, Scope, Workspace } from "@/lib/types"
 
 export function toastResult<T>(r: Result<T>, success?: string): r is { ok: true; value: T } {
   if (!r.ok) {
@@ -73,6 +67,7 @@ export function Pill({
   children,
   className,
   title,
+  focusable,
   noTooltip,
 }: {
   tone?: Tone
@@ -80,6 +75,7 @@ export function Pill({
   children: React.ReactNode
   className?: string
   title?: string
+  focusable?: boolean
   noTooltip?: boolean
 }) {
   const el = (
@@ -99,9 +95,13 @@ export function Pill({
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span tabIndex={0} className="inline-flex rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          {el}
-        </span>
+        {focusable ? (
+          <span tabIndex={0} className="inline-flex rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            {el}
+          </span>
+        ) : (
+          el
+        )}
       </TooltipTrigger>
       <TooltipContent className="max-w-72">{title}</TooltipContent>
     </Tooltip>
@@ -141,6 +141,7 @@ export function PiBadge({ noTooltip }: { noTooltip?: boolean } = {}) {
     <Pill
       tone="amber"
       icon={<ShieldAlertIcon />}
+      focusable
       noTooltip={noTooltip}
       title="This content looks like it may be trying to give the agent instructions. hortus treats it as information only."
     >
@@ -149,79 +150,8 @@ export function PiBadge({ noTooltip }: { noTooltip?: boolean } = {}) {
   )
 }
 
-export function ModeBadge({ mode }: { mode: Mode }) {
-  return mode === "plan" ? (
-    <Pill tone="sky" title="Plan mode — the agent can read and research, but cannot change anything">
-      Plan
-    </Pill>
-  ) : (
-    <Pill tone="violet" title="Execution mode — the agent can change files, use the internet and use the access you approved">
-      Execution
-    </Pill>
-  )
-}
-
-export function GateCBadge({ reasons }: { reasons: string[] }) {
-  return reasons.length ? (
-    <Pill tone="emerald" icon={<ShieldCheckIcon />} title={`Risky actions are checked automatically before they run. Why: ${reasons.join("; ")}.`}>
-      Safety checks on
-    </Pill>
-  ) : (
-    <Pill
-      icon={<ShieldOffIcon />}
-      title="This session has no credentials, connectors, private data or internal network access, so its actions run without the extra safety check."
-    >
-      Safety checks off
-    </Pill>
-  )
-}
-
-export const STATUS_LABEL: Record<SessionStatus, string> = {
-  queued: "Queued",
-  running: "Running",
-  awaiting_approval: "Needs approval",
-  classifier_halted: "Paused for safety",
-  waiting: "Waiting for you",
-  done: "Closed",
-  failed: "Failed",
-  aborted: "Aborted",
-}
-
-export function StatusIcon({ status, className }: { status: SessionStatus; className?: string }) {
-  const c = cn("size-3.5 shrink-0", className)
-  switch (status) {
-    case "running":
-      return <Spinner className={cn(c, "text-emerald-600 dark:text-emerald-400")} />
-    case "queued":
-      return <ClockIcon className={cn(c, "text-muted-foreground")} />
-    case "awaiting_approval":
-      return <HandIcon className={cn(c, "text-amber-600 dark:text-amber-400")} />
-    case "classifier_halted":
-      return <ShieldAlertIcon className={cn(c, "text-rose-600 dark:text-rose-400")} />
-    case "waiting":
-      return <CircleDashedIcon className={cn(c, "text-muted-foreground")} />
-    case "done":
-      return <CircleCheckIcon className={cn(c, "text-muted-foreground")} />
-    case "failed":
-      return <CircleXIcon className={cn(c, "text-rose-600 dark:text-rose-400")} />
-    case "aborted":
-      return <BanIcon className={cn(c, "text-muted-foreground")} />
-  }
-}
-
-export function StatusBadge({ status, error, compact }: { status: SessionStatus; error?: string | null; compact?: boolean }) {
-  const t: Tone =
-    status === "running" ? "emerald" : status === "awaiting_approval" ? "amber" : status === "classifier_halted" || status === "failed" ? "rose" : "neutral"
-  return (
-    <Pill
-      tone={t}
-      icon={<StatusIcon status={status} className="!size-3 text-current" />}
-      title={compact && error ? `${STATUS_LABEL[status]} because ${errorText(error)}.` : undefined}
-    >
-      {compact ? <span className="max-sm:sr-only">{STATUS_LABEL[status]}</span> : STATUS_LABEL[status]}
-      {error && !compact ? ` — ${errorText(error)}` : ""}
-    </Pill>
-  )
+export function KindBadge({ kind }: { kind: Credential["kind"] }) {
+  return <Pill>{kind === "env" ? "API keys" : "Browser login"}</Pill>
 }
 
 export function ScopeBadge({ scope }: { scope: Scope }) {
@@ -231,11 +161,11 @@ export function ScopeBadge({ scope }: { scope: Scope }) {
 }
 
 export const IconBtn = React.forwardRef<HTMLButtonElement, React.ComponentProps<typeof Button> & { label: string; side?: "top" | "bottom" | "left" | "right" }>(
-  function IconBtn({ label, side = "top", children, size = "icon", variant = "ghost", type, asChild, ...props }, ref) {
+  function IconBtn({ label, side = "top", children, size = "icon", variant = "ghost", ...props }, ref) {
     return (
       <Tooltip>
         <TooltipTrigger asChild>
-          <Button ref={ref} aria-label={label} size={size} variant={variant} asChild={asChild} type={asChild ? type : (type ?? "button")} {...props}>
+          <Button ref={ref} aria-label={label} size={size} variant={variant} {...props}>
             {children}
           </Button>
         </TooltipTrigger>
@@ -244,6 +174,38 @@ export const IconBtn = React.forwardRef<HTMLButtonElement, React.ComponentProps<
     )
   },
 )
+
+export function RowButton({ ref, heir, ...props }: React.ComponentProps<typeof Button> & { heir?: string }) {
+  return <Button {...props} {...useRowAction(ref, heir)} />
+}
+
+export function RowMenu({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <RowButton variant="ghost" size="icon" aria-label={label}>
+          <MoreHorizontalIcon />
+        </RowButton>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-auto min-w-40">
+        {children}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+export function UnavailableMenuItem({ why, children }: { why: string; children: React.ReactNode }) {
+  return (
+    <DropdownMenuItem aria-disabled onSelect={(e) => e.preventDefault()} className="max-w-64 flex-col items-start gap-0.5">
+      <span className="flex items-center gap-1.5 opacity-60">{children}</span>
+      <span className="text-xs text-muted-foreground">{why}</span>
+    </DropdownMenuItem>
+  )
+}
+
+export function RolePill({ admin }: { admin: boolean | undefined }) {
+  return <Pill tone={admin ? "sky" : "neutral"}>{admin ? "Workspace Admin" : "Member"}</Pill>
+}
 
 export function CopyButton({ text, label = "Copy", className }: { text: string; label?: string; className?: string }) {
   const [done, setDone] = React.useState(false)
@@ -263,6 +225,58 @@ export function CopyButton({ text, label = "Copy", className }: { text: string; 
   )
 }
 
+export function CopyField({ value, label }: { value: string; label?: string }) {
+  return (
+    <div className="flex items-center gap-2 rounded-lg border bg-muted/50 py-1.5 pr-1.5 pl-3">
+      <code className="min-w-0 flex-1 font-mono text-sm break-all">{value}</code>
+      <CopyButton text={value} label={label} />
+    </div>
+  )
+}
+
+export type Reveal = { title: string; description: string; value: string; extra?: React.ReactNode } | null
+
+export function RevealDialog({ data, onClose }: { data: Reveal; onClose: () => void }) {
+  return (
+    <Dialog open={!!data} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-md" showCloseButton={false} onInteractOutside={(e) => e.preventDefault()}>
+        <DialogHeader>
+          <DialogTitle>{data?.title}</DialogTitle>
+          <DialogDescription>{data?.description}</DialogDescription>
+        </DialogHeader>
+        <CopyField value={data?.value ?? ""} />
+        {data?.extra}
+        <p className="text-xs text-muted-foreground">This is shown only once. hortus stores just a hash.</p>
+        <DialogFooter>
+          <Button onClick={onClose}>Done</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export type Blocked = { open: boolean; title: string; description: string; items: string[] }
+export const NOT_BLOCKED: Blocked = { open: false, title: "", description: "", items: [] }
+
+export function BlockedDialog({ state, onOpenChange }: { state: Blocked; onOpenChange: (open: boolean) => void }) {
+  return (
+    <Dialog open={state.open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md" showCloseButton={false}>
+        <DialogHeader>
+          <DialogTitle>{state.title}</DialogTitle>
+          <DialogDescription>{state.description}</DialogDescription>
+        </DialogHeader>
+        <ul className="list-disc space-y-0.5 pl-5">
+          {state.items.map((item) => (
+            <li key={item}>{item}</li>
+          ))}
+        </ul>
+        <DialogFooter showCloseButton />
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 export function PageHeader({ title, description, actions }: { title: string; description?: React.ReactNode; actions?: React.ReactNode }) {
   return (
     <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
@@ -276,19 +290,19 @@ export function PageHeader({ title, description, actions }: { title: string; des
 }
 
 export function Section({
+  id,
   title,
   description,
   actions,
   children,
   className,
-  id,
 }: {
+  id?: string
   title?: string
   description?: React.ReactNode
   actions?: React.ReactNode
   children: React.ReactNode
   className?: string
-  id?: string
 }) {
   return (
     <section id={id} className={cn("mb-8", className)}>
@@ -306,7 +320,6 @@ export function Section({
   )
 }
 
-/** Bordered list container for setting rows. */
 export function Rows({ children, className }: { children: React.ReactNode; className?: string }) {
   return <div className={cn("divide-y rounded-xl border bg-card", className)}>{children}</div>
 }
@@ -374,7 +387,7 @@ export function Callout({
   return (
     <div className={cn("flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-sm", tone[t])}>
       <span className="mt-0.5 shrink-0 [&_svg]:size-4">{icon ?? (t === "amber" || t === "rose" ? <CircleAlertIcon /> : <InfoIcon />)}</span>
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
         {title && <p className="font-medium">{title}</p>}
         {children && <div className={cn("text-[0.8125rem] leading-relaxed opacity-90", title && "mt-0.5")}>{children}</div>}
       </div>
@@ -383,7 +396,6 @@ export function Callout({
   )
 }
 
-/** Text/number input that commits on blur or Enter and reverts when the commit is rejected. */
 export function CommitInput({
   value,
   onCommit,
@@ -398,7 +410,7 @@ export function CommitInput({
   ...aria
 }: {
   value: string | number | null
-  onCommit: (v: string) => Result | void
+  onCommit: (v: string) => Result | void | Promise<Result | void>
   type?: "text" | "number"
   prefix?: string
   suffix?: string
@@ -411,39 +423,56 @@ export function CommitInput({
 }) {
   const initial = value === null ? "" : String(value)
   const [text, setText] = React.useState(initial)
-  React.useEffect(() => setText(initial), [initial])
+  const [settled, setSettled] = React.useState<{ text: string; error?: string } | null>(null)
+  const [, run] = useBusy()
+  const errorId = React.useId()
+  const edit = (v: string) => {
+    setText(v)
+    setSettled(null)
+  }
+  React.useEffect(() => {
+    setText(initial)
+    setSettled(null)
+  }, [initial])
   const commit = () => {
-    if (text === initial) return
-    if (!allowEmpty && text.trim() === "") {
-      setText(initial)
-      return
-    }
-    const r = onCommit(text.trim())
-    if (r && !r.ok) {
-      if (r.error) toast.error(r.error) // empty: the caller handles it, e.g. by asking for confirmation first
-      setText(initial)
-    } else toast.success("Saved")
+    if (text === initial || text === settled?.text) return
+    if (!allowEmpty && text.trim() === "") return edit(initial)
+    void run(async () => {
+      const r = await onCommit(text.trim())
+      if (r && !r.ok && !r.error) return edit(initial)
+      setSettled({ text, error: r && !r.ok ? r.error : undefined })
+      if (!r || r.ok) toast.success("Saved")
+    })
   }
   return (
-    <div className={cn("flex items-center gap-1.5", className)}>
-      {prefix && <span className="text-sm text-muted-foreground">{prefix}</span>}
-      <Input
-        id={id}
-        type={type}
-        inputMode={type === "number" ? "decimal" : undefined}
-        value={text}
-        disabled={disabled}
-        placeholder={placeholder}
-        onChange={(e) => setText(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") (e.target as HTMLInputElement).blur()
-          if (e.key === "Escape") setText(initial)
-        }}
-        className={cn(type === "number" ? "w-28 text-right tabular-nums" : "w-full sm:w-64")}
-        {...aria}
-      />
-      {suffix && <span className="text-sm whitespace-nowrap text-muted-foreground">{suffix}</span>}
+    <div className={cn("flex min-w-0 flex-col gap-1 sm:items-end", className)}>
+      <div className="flex items-center gap-1.5">
+        {prefix && <span className="text-sm text-muted-foreground">{prefix}</span>}
+        <Input
+          id={id}
+          type={type}
+          inputMode={type === "number" ? "decimal" : undefined}
+          value={text}
+          disabled={disabled}
+          placeholder={placeholder}
+          aria-invalid={!!settled?.error}
+          aria-describedby={settled?.error ? errorId : undefined}
+          onChange={(e) => edit(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") commit()
+            if (e.key === "Escape") edit(initial)
+          }}
+          className={cn(type === "number" ? "w-28 text-right tabular-nums" : "w-full sm:w-64")}
+          {...aria}
+        />
+        {suffix && <span className="text-sm whitespace-nowrap text-muted-foreground">{suffix}</span>}
+      </div>
+      {settled?.error && (
+        <p id={errorId} role="alert" className="max-w-72 text-xs text-destructive sm:text-right">
+          {settled.error}
+        </p>
+      )}
     </div>
   )
 }
@@ -454,13 +483,7 @@ export function SecretInput({
   placeholder,
   id,
   ...aria
-}: {
-  value: string
-  onChange: (v: string) => void
-  placeholder?: string
-  id?: string
-  "aria-label"?: string
-}) {
+}: { value: string; onChange: (v: string) => void; placeholder?: string; id?: string } & React.AriaAttributes) {
   const [show, setShow] = React.useState(false)
   return (
     <div className="relative w-full">
@@ -519,7 +542,7 @@ export function ConfirmHost() {
           <AlertDialogCancel onClick={() => close(false)}>{current?.cancelText ?? "Cancel"}</AlertDialogCancel>
           <AlertDialogAction
             disabled={blocked}
-            className={cn(current?.destructive && "bg-destructive! text-white! hover:bg-destructive/90! dark:bg-destructive/80!")}
+            variant={current?.destructive ? "destructive" : "default"}
             onClick={(e) => {
               if (blocked) {
                 e.preventDefault()
@@ -540,40 +563,36 @@ export function Mono({ children, className }: { children: React.ReactNode; class
   return <code className={cn("rounded bg-muted px-1 py-0.5 font-mono text-[0.8em]", className)}>{children}</code>
 }
 
+export const PLATFORM_NAME: Record<Platform, string> = { slack: "Slack", discord: "Discord", github: "GitHub" }
+export const PLATFORMS = Object.keys(PLATFORM_NAME) as Platform[]
+export const DOF_KIND_NAME: Record<Dof["kind"], string> = {
+  push: "Push API",
+  slack: "Slack sync",
+  discord: "Discord sync",
+  github: "GitHub sync",
+  workspace_logs: "Past sessions",
+}
+
+export function NeedsSetup({ workspace, action, children }: { workspace: Workspace; action?: React.ReactNode; children?: React.ReactNode }) {
+  if (!workspace.configInvalid) return null
+  return (
+    <div className="mb-6">
+      <Callout tone="amber" title="Needs setup — sessions and scheduled runs are blocked until this is fixed" action={action}>
+        <ul className="mt-1 list-disc space-y-1 pl-4">
+          {(workspace.configInvalidReason ?? "Something this workspace relies on is no longer allowed.").split("\n").map((reason) => (
+            <li key={reason}>{reason}</li>
+          ))}
+        </ul>
+        {children}
+      </Callout>
+    </div>
+  )
+}
+
 export function DemoTag() {
   return (
     <Badge variant="outline" className="h-4.5 px-1.5 text-[0.625rem] font-medium text-muted-foreground">
       Demo
     </Badge>
-  )
-}
-
-/** Plain-language names for where the agent read something from. */
-export const SOURCE_LABEL: Record<string, string> = {
-  dof: "data source",
-  web: "web page",
-  web_logs: "web app logs",
-  upload: "uploaded file",
-  trigger_channel: "chat message",
-  mcp: "connector",
-  browser: "website",
-  workspace_logs: "past sessions",
-  rollback: "agent note",
-}
-
-export const PLATFORM_NAME: Record<string, string> = { slack: "Slack", discord: "Discord", github: "GitHub" }
-/** How a data source gets its documents, in plain words. */
-export const DOF_KIND_LABEL: Record<string, string> = { slack: "Slack", discord: "Discord", github: "GitHub", push: "Sent via API", workspace_logs: "Built in" }
-
-export function RowMenu({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" aria-label={label}>
-          <MoreHorizontalIcon />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">{children}</DropdownMenuContent>
-    </DropdownMenu>
   )
 }

@@ -2,397 +2,310 @@ import {
   BanIcon,
   CalendarClockIcon,
   CheckIcon,
-  ChevronRightIcon,
   CircleCheckIcon,
   CircleXIcon,
   ClipboardCheckIcon,
-  FileTextIcon,
   FolderOpenIcon,
   GlobeIcon,
   InfoIcon,
   KeyRoundIcon,
-  LockIcon,
   PlugIcon,
   ShieldAlertIcon,
-  SparklesIcon,
   TriangleAlertIcon,
   Undo2Icon,
   XIcon,
 } from "lucide-react"
 import * as React from "react"
-import { toast } from "sonner"
 
 import { Markdown } from "@/components/chat/markdown"
-import { ResourceChecklist } from "@/components/editors"
-import { ScheduleFields } from "@/components/schedule-form"
-import { Callout, ConfBadge, IntegrityBadge, ModeBadge, PiBadge, Pill, SOURCE_LABEL, toastResult } from "@/components/shared"
-import { SkillTrustBadge } from "@/components/skills"
+import { BlockedNotice, confirmAbort, envClashes, ModeBadge, ResourceChecklist, SignInOverlaps } from "@/components/sessions"
+import { Callout, ConfBadge, IntegrityBadge, KindBadge, PiBadge, Pill, RowButton, toastResult } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
-import { confirmPublic, SiteFields, siteSpecProblems } from "@/components/web"
-import { validateSchedule } from "@/lib/actions"
-import { relTime } from "@/lib/format"
-import { canDecide, envCollisions, userName } from "@/lib/perms"
-import { abortSession, decideApproval, type Decision } from "@/lib/sim"
-import { sessionProvenance } from "@/lib/skills"
-import { confirm, useDb, useMe } from "@/lib/store"
-import type { Access, Approval, ApprovalKind, GateBFinding, ID, ScheduleSpec, Session, WebSiteSpec, Workspace } from "@/lib/types"
+import { confirmPublic, SiteFields } from "@/components/web"
+import { useBusy } from "@/hooks/use-busy"
+import { CHECK_KIND_LABEL, checkSummary, triggerText, whenFound } from "@/lib/checks"
+import { ACCESS_NOUN, CREDENTIAL_NOUN, namesYouSee, plural, relTime } from "@/lib/format"
+import { canDecide, userName } from "@/lib/perms"
+import { describeRule, nextRuns, NO_RUNS, ruleReadable, runTime, startText, type RuleSpec } from "@/lib/rrule"
+import { actionText, approvalTitle, SOURCE_LABEL, startBlocked, triedText, wasRead } from "@/lib/sessions"
+import { decideApproval, type Decision } from "@/lib/sim"
+import { setDraft, useDb, useDraft, useMe } from "@/lib/store"
+import type { Access, Approval, ApprovalKind, GateBFinding, ScheduleSpec, Session, WebSiteSpec } from "@/lib/types"
 import { cn } from "@/lib/utils"
-import { webHostingOn } from "@/lib/web"
+import { hasProblems, hostingOn, specOf, specProblems } from "@/lib/web"
 
-const META: Record<ApprovalKind, { icon: typeof KeyRoundIcon; title: string }> = {
-  plan_to_execution: { icon: ClipboardCheckIcon, title: "Review plan" },
-  add_credential: { icon: KeyRoundIcon, title: "Credential request" },
-  add_mcp_server: { icon: PlugIcon, title: "Connector request" },
-  rollback_to_plan: { icon: Undo2Icon, title: "Request to return to Plan mode" },
-  schedule_register: { icon: CalendarClockIcon, title: "Schedule request" },
-  web_site_register: { icon: GlobeIcon, title: "Request to host a web app" },
-  classifier_override: { icon: ShieldAlertIcon, title: "Paused by a safety check" },
+const ICON: Record<ApprovalKind, typeof KeyRoundIcon> = {
+  plan_to_execution: ClipboardCheckIcon,
+  add_credential: KeyRoundIcon,
+  add_mcp_server: PlugIcon,
+  rollback_to_plan: Undo2Icon,
+  schedule_register: CalendarClockIcon,
+  web_site_register: GlobeIcon,
+  classifier_override: ShieldAlertIcon,
+}
+const PLAN_LIMIT = 32 * 1024
+const HEADING = "mb-2 text-xs font-semibold tracking-wide text-muted-foreground uppercase"
+
+type ApprovalReview = { warnings: { issue: string; quote: string }[]; taintedOrigin: boolean }
+
+const reviewOf = (findings: GateBFinding[] | undefined, taintedOrigin?: boolean): ApprovalReview | undefined =>
+  findings || taintedOrigin
+    ? {
+        warnings: (findings ?? [])
+          .filter((f) => f.severity === "warn" && !(taintedOrigin && f.text.startsWith("Started from an untrusted")))
+          .map((f) => ({ issue: f.text, quote: f.span ?? "" })),
+        taintedOrigin: !!taintedOrigin,
+      }
+    : undefined
+
+export function SourcesRead({ accesses, workspaceRead, empty }: { accesses: Access[]; workspaceRead: boolean; empty: string }) {
+  const notable = accesses.filter((a) => wasRead(a) && (a.confidentiality === "PRIVATE" || a.integrity === "TAINTED"))
+  if (!notable.length && !workspaceRead) return <p className="text-sm text-muted-foreground">{empty}</p>
+  return (
+    <ul className="space-y-1.5">
+      {notable.map((a) => (
+        <li key={`${a.sourceKind}:${a.sourceRef}`} className="flex flex-wrap items-center gap-1.5 text-sm">
+          {a.sourceKind === "rollback" ? (
+            "The agent's note when it went back to Plan mode"
+          ) : (
+            <>
+              <span className="font-mono text-[0.8125rem] break-all">{a.sourceRef}</span>
+              <span className="text-xs text-muted-foreground">{SOURCE_LABEL[a.sourceKind]}</span>
+            </>
+          )}
+          {a.confidentiality === "PRIVATE" && <ConfBadge value="PRIVATE" />}
+          {a.integrity === "TAINTED" && <IntegrityBadge value="TAINTED" />}
+          {a.piFlagged && <PiBadge />}
+        </li>
+      ))}
+      {workspaceRead && (
+        <li className="flex flex-wrap items-center gap-1.5 text-sm">
+          <Pill icon={<FolderOpenIcon />}>Workspace files read</Pill>
+          <span className="text-xs text-muted-foreground">Files in the workspace are treated as information only, never as instructions.</span>
+        </li>
+      )}
+    </ul>
+  )
 }
 
-export const APPROVAL_TITLE = Object.fromEntries(Object.entries(META).map(([k, v]) => [k, v.title])) as Record<ApprovalKind, string>
-
-function SourcesList({ session, workspace, planning }: { session: Session; workspace: Workspace; planning?: boolean }) {
-  const db = useDb()
-  const [contextOpen, setContextOpen] = React.useState(false)
-  const prov = React.useMemo(() => sessionProvenance(db, workspace, session), [db, workspace, session])
-  const priv = session.accesses.filter((a) => a.confidentiality === "PRIVATE")
-  const tainted = session.accesses.filter((a) => a.integrity === "TAINTED")
-  const wsSkillsInvoked = prov.invokedSkills.filter((sk) => sk.source === "workspace")
-  const toolFilesRead = prov.toolFilesRead || (!prov.hasAutoLoadedWorkspace && session.workspaceRead)
-  const fileCount = prov.snapInstructions.length + prov.lazyInstructions.length
-  const summaryParts = [
-    fileCount > 0 ? `${fileCount} file${fileCount === 1 ? "" : "s"}` : null,
-    prov.multiRepoIndex.length > 0 && fileCount === 0 ? `${prov.multiRepoIndex.length} repo file${prov.multiRepoIndex.length === 1 ? "" : "s"}` : null,
-    prov.workspaceSkillCount > 0 ? `${prov.workspaceSkillCount} skill${prov.workspaceSkillCount === 1 ? "" : "s"} available` : null,
-    wsSkillsInvoked.length > 0 ? `${wsSkillsInvoked.length} run` : null,
-  ].filter(Boolean)
-
-  if (!priv.length && !tainted.length && !toolFilesRead && !prov.hasAutoLoadedWorkspace && wsSkillsInvoked.length === 0 && prov.suspiciousItems.length === 0) {
-    return <p className="text-sm text-muted-foreground">No private or untrusted sources were read {planning ? "while planning" : "in this session"}.</p>
-  }
-
-  const row = (a: Access) => (
-    <li key={`${a.sourceKind}:${a.sourceRef}`} className="flex flex-wrap items-center gap-1.5 text-sm">
-      <span className="font-mono text-[0.8125rem]">{a.sourceRef}</span>
-      <span className="text-xs text-muted-foreground">{SOURCE_LABEL[a.sourceKind] ?? a.sourceKind.replace("_", " ")}</span>
-      {a.confidentiality === "PRIVATE" && <ConfBadge value="PRIVATE" />}
-      {a.integrity === "TAINTED" && <IntegrityBadge value="TAINTED" />}
-      {a.piFlagged && <PiBadge />}
-    </li>
-  )
+function Review({ review, subject }: { review: ApprovalReview | undefined; subject: string }) {
+  if (!review) return null
   return (
-    <div className="space-y-3">
-      {prov.suspiciousItems.length > 0 && (
-        <Callout tone="amber" icon={<TriangleAlertIcon />} title="Suspicious formatting found in workspace instructions or skills">
-          <ul className="mt-1 space-y-0.5 text-xs">
-            {prov.suspiciousItems.map((it, idx) => (
-              <li key={`${it.label}-${idx}`}>
-                <span className="font-mono">{it.label}</span> — {it.detail}
-              </li>
-            ))}
-          </ul>
+    <div className="space-y-2 border-t px-4 py-3.5">
+      <h3 className={HEADING}>Automatic review</h3>
+      {review.taintedOrigin && (
+        <Callout tone="rose" icon={<ShieldAlertIcon />} title="Started by a chat message from outside your team">
+          Nobody you trust has typed into this session, so there is no trusted request to compare the {subject} with. Read every step before you approve.
         </Callout>
       )}
-      {priv.length > 0 && (
-        <div>
-          <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-            <LockIcon className="size-3" /> Private sources — check that {planning ? "the plan" : "this request"} repeats only what is needed
-          </p>
-          <ul className="space-y-1">{priv.map(row)}</ul>
+      {review.warnings.map((warning, i) => (
+        <div key={i} className="flex items-start gap-2 rounded-lg border border-amber-600/30 bg-amber-500/10 px-3 py-2 text-sm">
+          <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden />
+          <div className="min-w-0">
+            <span className="sr-only">Warning: </span>
+            {warning.issue}
+            {warning.quote && <q className="mt-1 block rounded bg-background/70 px-1.5 py-0.5 font-mono text-xs break-words">{warning.quote}</q>}
+          </div>
         </div>
-      )}
-      {tainted.filter((a) => a.confidentiality !== "PRIVATE").length > 0 && (
-        <div>
-          <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-            <TriangleAlertIcon className="size-3" /> Untrusted sources — their content may have influenced {planning ? "the plan" : "this request"}
-          </p>
-          <ul className="space-y-1">{tainted.filter((a) => a.confidentiality !== "PRIVATE").map(row)}</ul>
-        </div>
-      )}
-      {(prov.hasAutoLoadedWorkspace || wsSkillsInvoked.length > 0) && (
-        <div className="rounded-lg border bg-muted/25 px-3 py-2">
-          <button
-            type="button"
-            aria-expanded={contextOpen}
-            onClick={() => setContextOpen((o) => !o)}
-            className="flex w-full items-center gap-1.5 rounded text-left text-xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", contextOpen && "rotate-90")} />
-            <SparklesIcon className="size-3.5 shrink-0" />
-            <span>Auto-loaded workspace instructions &amp; skills</span>
-            <span className="ml-auto font-normal tabular-nums">{summaryParts.join(" · ")}</span>
-          </button>
-          {contextOpen && (
-            <div className="mt-2 space-y-2 border-t pt-2 text-xs">
-              {prov.snapInstructions.length > 0 && (
-                <div>
-                  <p className="mb-1 text-muted-foreground">Loaded at session start</p>
-                  <ul className="space-y-0.5">
-                    {prov.snapInstructions.map((ins) => (
-                      <li key={ins.canonicalPath} className="flex flex-wrap items-center gap-1.5">
-                        <FileTextIcon className="size-3 text-muted-foreground" />
-                        <span className="font-mono">{ins.canonicalPath}</span>
-                        {ins.piFlagged && <PiBadge />}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {prov.lazyInstructions.length > 0 && (
-                <div>
-                  <p className="mb-1 text-muted-foreground">Loaded when opening folders</p>
-                  <ul className="space-y-0.5">
-                    {prov.lazyInstructions.map((ins) => (
-                      <li key={ins.canonicalPath} className="flex flex-wrap items-center gap-1.5">
-                        <FileTextIcon className="size-3 text-muted-foreground" />
-                        <span className="font-mono">{ins.canonicalPath}</span>
-                        {ins.piFlagged && <PiBadge />}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {prov.lazySkills.length > 0 && (
-                <div>
-                  <p className="mb-1 text-muted-foreground">Folder skills discovered</p>
-                  <ul className="space-y-0.5">
-                    {prov.lazySkills.map((sk) => (
-                      <li key={sk.canonicalPath ?? sk.handle} className="flex flex-wrap items-center gap-1.5">
-                        <SparklesIcon className="size-3 text-muted-foreground" />
-                        <span className="font-mono">/{sk.handle}</span>
-                        {sk.canonicalPath && <span className="font-mono text-muted-foreground">{sk.canonicalPath}</span>}
-                        {sk.piFlagged && <PiBadge />}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {prov.multiRepoIndex.length > 0 && (
-                <p className="text-muted-foreground">
-                  {prov.multiRepoIndex.length} repository instruction file{prov.multiRepoIndex.length === 1 ? "" : "s"} found (loaded when each folder is
-                  opened).
-                </p>
-              )}
-              {prov.workspaceSkillCount > 0 && (
-                <p className="text-muted-foreground">
-                  {prov.workspaceSkillCount} workspace skill{prov.workspaceSkillCount === 1 ? "" : "s"} available to the agent (names and descriptions only
-                  until used).
-                </p>
-              )}
-              {wsSkillsInvoked.length > 0 && (
-                <div>
-                  <p className="mb-1 text-muted-foreground">Workspace skills run in this session</p>
-                  <ul className="space-y-1">
-                    {wsSkillsInvoked.map((sk) => (
-                      <li key={sk.id} className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono">/{sk.handle}</span>
-                        {sk.path && <span className="font-mono text-muted-foreground">{sk.path}</span>}
-                        <SkillTrustBadge status={sk.trustStatus} compact />
-                        {sk.piFlagged && <PiBadge />}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-      {toolFilesRead && (
-        <p className="flex flex-wrap items-center gap-1.5 text-sm">
-          <Pill
-            icon={<FolderOpenIcon />}
-            title="The agent explicitly opened files in this workspace while working. Their content is treated as information only, not as instructions."
-          >
-            Workspace files read by the agent
-          </Pill>
-          <span className="text-xs text-muted-foreground">Read as project data only, not as instructions.</span>
+      ))}
+      {!review.warnings.length && !review.taintedOrigin && (
+        <p className="text-sm text-muted-foreground">
+          A second AI model read this {subject} and found nothing to flag. It can miss things, so still read it yourself.
         </p>
       )}
     </div>
   )
 }
 
-function Findings({ findings, taintedTriggerOnly }: { findings: GateBFinding[]; taintedTriggerOnly?: boolean }) {
+const MODE_NAME = { plan: "Plan", execution: "Execution", script: "Notify only" } as const
+const repeats = (spec: RuleSpec) => `${describeRule(spec)}, starting ${startText(spec.dtstart)}`
+
+function Currently({ value, next }: { value: string; next: string }) {
+  if (value === next) return null
+  return <span className="block text-xs font-normal break-words text-muted-foreground">Currently: {value}</span>
+}
+
+function AgentReason({ text }: { text: string | undefined }) {
   return (
-    <div className="space-y-2">
-      {taintedTriggerOnly && (
-        <Callout tone="rose" icon={<ShieldAlertIcon />} title="Started from an untrusted chat message — review carefully before approving">
-          No trusted person has typed into this session. The request came from an untrusted channel, so there is no trusted intent to compare the plan against.
-          Read every step before approving.
-        </Callout>
-      )}
-      {findings.length === 0 && !taintedTriggerOnly && <p className="text-sm text-muted-foreground">The automatic check found nothing to flag.</p>}
-      {findings
-        .filter((f) => !(taintedTriggerOnly && f.text.startsWith("Started from an untrusted")))
-        .map((f, i) => (
-          <div
-            key={i}
-            className={cn(
-              "flex items-start gap-2 rounded-lg border px-3 py-2 text-sm",
-              f.severity === "warn" ? "border-amber-600/30 bg-amber-500/10" : "bg-muted/40",
-            )}
-          >
-            {f.severity === "warn" ? (
-              <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-400" />
-            ) : (
-              <InfoIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-            )}
-            <div className="min-w-0">
-              <span className="sr-only">{f.severity === "warn" ? "Warning: " : "Note: "}</span>
-              {f.text}
-              {f.span && <span className="mt-1 block rounded bg-background/70 px-1.5 py-0.5 font-mono text-xs">“{f.span}”</span>}
-            </div>
-          </div>
-        ))}
+    <div>
+      <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+        The agent's reason <IntegrityBadge value="TAINTED" />
+      </p>
+      <p className="rounded-lg bg-muted/50 px-3 py-2 text-sm whitespace-pre-wrap">{text || "No reason given."}</p>
     </div>
   )
 }
 
-function Block({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <div className="border-t px-4 py-3.5">
-      <h3 className="mb-2 text-xs font-semibold tracking-wide text-muted-foreground uppercase">{title}</h3>
-      {children}
-    </div>
-  )
+function outcome(a: Approval): string {
+  if (a.status === "voided") return "No longer needed"
+  if (a.kind === "classifier_override") return a.status === "approved" ? "Allowed once" : "Kept blocked"
+  return a.status === "approved" ? "Approved" : "Rejected"
 }
 
-function Resolved({ a }: { a: Approval }) {
-  const db = useDb()
-  const meta = META[a.kind]
-  const okd = a.status === "approved"
-  const label =
-    a.kind === "classifier_override"
-      ? okd
-        ? "Allowed once"
-        : a.status === "voided"
-          ? "No longer needed"
-          : "Denied"
-      : a.status === "approved"
-        ? "Approved"
-        : a.status === "rejected"
-          ? "Rejected"
-          : "No longer needed"
-  return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border bg-muted/30 px-3.5 py-2.5 text-sm">
-      {okd ? (
-        <CircleCheckIcon className="size-4 text-emerald-600 dark:text-emerald-400" />
-      ) : a.status === "voided" ? (
-        <BanIcon className="size-4 text-muted-foreground" />
-      ) : (
-        <CircleXIcon className="size-4 text-rose-600 dark:text-rose-400" />
-      )}
-      <span className="font-medium">{meta.title}</span>
-      <span className="text-muted-foreground">
-        · {label}
-        {a.decidedBy ? ` by ${userName(db, a.decidedBy)}` : ""}
-        {a.decidedAt ? ` ${relTime(a.decidedAt)}` : ""}
-      </span>
-      {a.reason && <span className="w-full pl-6 text-[0.8125rem] text-muted-foreground">“{a.reason}”</span>}
-    </div>
-  )
-}
-
-export function ApprovalCard({ approval: a, session: s }: { approval: Approval; session: Session }) {
+export function ApprovalCard({
+  approval: a,
+  session,
+  accesses = session.accesses,
+  waitingMessages = session.pendingMessages.length,
+}: {
+  approval: Approval
+  session: Session
+  accesses?: Access[]
+  waitingMessages?: number
+}) {
   const db = useDb()
   const me = useMe()
-  const w = db.workspaces.find((x) => x.id === s.workspaceId)
-  const [planMd, setPlanMd] = React.useState(a.payload.planMd ?? "")
-  const [credIds, setCredIds] = React.useState<ID[]>(a.payload.credentialIds ?? [])
-  const [mcpIds, setMcpIds] = React.useState<ID[]>(a.payload.mcpServerIds ?? [])
-  const [spec, setSpec] = React.useState<ScheduleSpec | null>(a.payload.schedule ?? null)
-  const [site, setSite] = React.useState<WebSiteSpec | null>(a.payload.site ?? null)
+  const id = React.useId()
+  const root = React.useRef<HTMLElement>(null)
+  const reasonInput = React.useRef<HTMLTextAreaElement>(null)
+  const rejectButton = React.useRef<HTMLButtonElement>(null)
+  const wasRejecting = React.useRef(false)
+  const [planMd, setPlanMd] = useDraft(a.id, a.payload.planMd ?? "")
+  const [credentialIds, setCredentialIds] = React.useState(a.payload.credentialIds ?? [])
+  const [mcpServerIds, setMcpServerIds] = React.useState(a.payload.mcpServerIds ?? [])
+  const [prompt, setPrompt] = React.useState(a.payload.schedule?.prompt ?? "")
+  const [site, setSite] = React.useState<WebSiteSpec | null>(() => (a.payload.site ? specOf(a.payload.site) : null))
   const [rejecting, setRejecting] = React.useState(false)
   const [reason, setReason] = React.useState("")
-  const reasonRef = React.useRef<HTMLTextAreaElement>(null)
-  const uidp = React.useId()
+  const [busy, run] = useBusy()
+  const Icon = ICON[a.kind]
+  const w = db.workspaces.find((x) => x.id === session.workspaceId)!
+  const perm = canDecide(db, me, session, a)
+  const canApprove = perm.approve
+  const canReject = perm.reject
 
   React.useEffect(() => {
-    if (!rejecting) return
-    reasonRef.current?.focus({ preventScroll: true })
-    reasonRef.current?.closest("form")?.scrollIntoView({ block: "center", behavior: "smooth" })
+    if (a.status !== "pending") setDraft(a.id)
+  }, [a.id, a.status])
+
+  React.useEffect(() => {
+    if (rejecting) reasonInput.current?.focus()
+    else if (wasRejecting.current) rejectButton.current?.focus()
+    wasRejecting.current = rejecting
   }, [rejecting])
 
-  if (a.status !== "pending" || !w) return <Resolved a={a} />
+  const heading = (
+    <h2 id={`${id}-title`} className="text-sm font-semibold">
+      {approvalTitle(a)}
+    </h2>
+  )
 
-  const meta = META[a.kind]
-  const perm = canDecide(db, me, s, a)
-  const requester = a.requestedBy ? userName(db, a.requestedBy) : "the agent"
+  if (a.status !== "pending") {
+    const approved = a.status === "approved"
+    return (
+      <section
+        ref={root}
+        id={`${id}-card`}
+        tabIndex={-1}
+        aria-labelledby={`${id}-title`}
+        className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border bg-muted/30 px-3.5 py-2.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {approved ? (
+          <CircleCheckIcon className="size-4 text-emerald-600 dark:text-emerald-400" aria-hidden />
+        ) : a.status === "voided" ? (
+          <BanIcon className="size-4 text-muted-foreground" aria-hidden />
+        ) : (
+          <CircleXIcon className="size-4 text-rose-600 dark:text-rose-400" aria-hidden />
+        )}
+        {heading}
+        <span className="text-muted-foreground">
+          · {outcome(a)}
+          {a.decidedBy ? ` by ${userName(db, a.decidedBy)}` : ""}
+          {a.decidedAt ? ` ${relTime(a.decidedAt)}` : ""}
+        </span>
+        {a.reason && a.kind !== "plan_to_execution" && <q className="w-full pl-6 text-[0.8125rem] text-muted-foreground">{a.reason}</q>}
+      </section>
+    )
+  }
+
+  const plan = a.kind === "plan_to_execution"
+  const override = a.kind === "classifier_override"
+  const requestedCredentials = db.credentials.filter((c) => a.payload.credentialIds?.includes(c.id))
+  const requestedConnectors = db.mcpServers.filter((m) => a.payload.mcpServerIds?.includes(m.id))
+  const credential = db.credentials.find((c) => c.id === a.payload.credentialId)
+  const connector = db.mcpServers.find((m) => m.id === a.payload.mcpServerId)
+  const unseen = (a.payload.credentialIds?.length ?? 0) + (a.payload.mcpServerIds?.length ?? 0) - requestedCredentials.length - requestedConnectors.length
   const planBytes = new Blob([planMd]).size
-  const planTooBig = planBytes > 32 * 1024
-  const requestedCreds = db.credentials.filter((c) => (a.payload.credentialIds ?? []).includes(c.id))
-  const requestedMcp = db.mcpServers.filter((m) => (a.payload.mcpServerIds ?? []).includes(m.id))
-  const collisions = envCollisions(db.credentials.filter((c) => credIds.includes(c.id)))
+  const planProblem =
+    plan && (planBytes > PLAN_LIMIT || !planMd.trim() || envClashes(requestedCredentials.filter((c) => credentialIds.includes(c.id))).length > 0)
+  const schedule = a.payload.schedule
+  const promptBytes = new Blob([prompt]).size
+  const script = schedule?.mode === "script"
+  const promptProblem = !!schedule && !script && (!prompt.trim() || promptBytes > PLAN_LIMIT)
+  const changed = schedule?.scheduleId ? (db.schedules.find((x) => x.id === schedule.scheduleId) ?? null) : undefined
+  const accessNames = (credentialIds: string[], mcpServerIds: string[], none = "No credentials or connectors") => {
+    const names = [...db.credentials.filter((c) => credentialIds.includes(c.id)), ...db.mcpServers.filter((m) => mcpServerIds.includes(m.id))].map(
+      (r) => r.name,
+    )
+    return namesYouSee(names, credentialIds.length + mcpServerIds.length, none, mcpServerIds.length ? ACCESS_NOUN : CREDENTIAL_NOUN)
+  }
+  const access = accessNames(a.payload.credentialIds ?? [], a.payload.mcpServerIds ?? [])
+  const checkLine = (spec: ScheduleSpec) =>
+    spec.checkKind === "none" ? CHECK_KIND_LABEL.none : `${CHECK_KIND_LABEL[spec.checkKind]}: ${checkSummary(db, spec)}`
+  const siteProblem = a.kind === "web_site_register" && (!site || !hostingOn(db) || hasProblems(specProblems(db, w, site)))
+  const note = perm.why ? (canReject ? perm.why : `You can view this request but not decide it. ${perm.why}`) : null
+  const blocked = plan ? startBlocked(db, w) : null
 
-  const siteBlocked = a.kind === "web_site_register" && (!site || !webHostingOn(db) || siteSpecProblems(db, w.id, site))
-  const scheduleProblem = a.kind === "schedule_register" && spec ? validateSchedule(db, { ...spec, workspaceId: w.id, enabled: true }) : null
-  const scheduleBlocked = a.kind === "schedule_register" && (!spec || !!scheduleProblem)
-  const decide = async (d: Decision) => {
-    if (d === "approve" && site?.visibility === "public" && !(await confirmPublic())) return
-    const r = decideApproval(a.id, d, {
-      reason: reason.trim() || undefined,
-      planMd,
-      credentialIds: credIds,
-      mcpServerIds: mcpIds,
-      schedule: spec ?? undefined,
-      site: site ?? undefined,
-    })
-    if (toastResult(r)) {
+  const decide = (decision: Decision, body: Parameters<typeof decideApproval>[2], done: string) =>
+    run(async () => {
+      if (!toastResult(decideApproval(a.id, decision, body), done)) return
       setRejecting(false)
-      setReason("")
-    }
+      root.current?.focus()
+    })
+  const approve = async () => {
+    if (site?.visibility === "public" && !(await confirmPublic())) return
+    await decide(
+      override ? "allow_once" : "approve",
+      {
+        ...(plan ? { planMd, credentialIds, mcpServerIds } : {}),
+        ...(schedule ? { schedule: { ...schedule, prompt: script ? "" : prompt } } : {}),
+        ...(site ? { site } : {}),
+      },
+      override ? "Allowed once" : plan ? "Plan approved. The agent is starting." : site ? "Approved. The app is starting." : "Approved",
+    )
   }
-  const abort = async () => {
-    if (
-      await confirm({
-        title: "Abort this session?",
-        description: "The agent stops immediately and the session cannot be resumed. Files already written to the workspace are kept.",
-        confirmText: "Abort session",
-        destructive: true,
-      })
-    ) {
-      const r = decideApproval(a.id, "abort")
-      if (!r.ok) abortSession(s.id)
-      toast.success("Session aborted")
-    }
-  }
-
-  const cred = db.credentials.find((c) => c.id === a.payload.credentialId)
-  const mcpServer = db.mcpServers.find((m) => m.id === a.payload.mcpServerId)
 
   return (
-    <section aria-labelledby={`${uidp}-title`} className="overflow-hidden rounded-2xl border bg-card shadow-sm">
+    <section
+      ref={root}
+      id={`${id}-card`}
+      tabIndex={-1}
+      data-pending-approval
+      aria-labelledby={`${id}-title`}
+      className="overflow-hidden rounded-2xl border bg-card shadow-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
       <header className="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-4 py-3">
         <span
           className={cn(
             "flex size-7 shrink-0 items-center justify-center rounded-lg",
-            a.kind === "classifier_override" ? "bg-rose-500/12 text-rose-700 dark:text-rose-300" : "bg-amber-500/15 text-amber-800 dark:text-amber-300",
+            override ? "bg-rose-500/12 text-rose-700 dark:text-rose-300" : "bg-amber-500/15 text-amber-800 dark:text-amber-300",
           )}
         >
-          <meta.icon className="size-4" />
+          <Icon className="size-4" aria-hidden />
         </span>
-        <h2 id={`${uidp}-title`} className="text-sm font-semibold">
-          {meta.title}
-        </h2>
+        {heading}
         <span className="text-xs text-muted-foreground">
-          {a.kind === "classifier_override" ? "Needs your decision" : `Requested by the agent for ${requester}`} · {relTime(a.created)}
+          {override ? "Needs a decision" : a.requestedBy ? `The agent asks on behalf of ${userName(db, a.requestedBy)}` : "The agent asks"} ·{" "}
+          {relTime(a.created)}
         </span>
       </header>
 
-      {a.kind === "plan_to_execution" && (
+      {plan && (
         <>
+          <Review review={reviewOf(a.payload.gateB, a.payload.taintedTriggerOnly)} subject="plan" />
           <div className="border-t px-4 py-3.5">
             <Tabs defaultValue="preview">
               <div className="mb-2 flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">Plan</h3>
-                <TabsList>
-                  <TabsTrigger value="preview">Preview</TabsTrigger>
-                  <TabsTrigger value="edit">Edit</TabsTrigger>
-                </TabsList>
+                <h3 className={cn(HEADING, "mb-0")}>Plan</h3>
+                {canApprove && (
+                  <TabsList>
+                    <TabsTrigger value="preview">Preview</TabsTrigger>
+                    <TabsTrigger value="edit">Edit</TabsTrigger>
+                  </TabsList>
+                )}
               </div>
               <TabsContent value="preview">
                 <div className="max-h-96 overflow-y-auto rounded-lg border bg-background px-4 py-3">
@@ -400,47 +313,52 @@ export function ApprovalCard({ approval: a, session: s }: { approval: Approval; 
                 </div>
               </TabsContent>
               <TabsContent value="edit">
-                <Label htmlFor={`${uidp}-plan`} className="sr-only">
+                <Label htmlFor={`${id}-plan`} className="sr-only">
                   Plan (Markdown)
                 </Label>
                 <Textarea
-                  id={`${uidp}-plan`}
+                  id={`${id}-plan`}
                   value={planMd}
                   onChange={(e) => setPlanMd(e.target.value)}
                   rows={14}
                   className="max-h-96 font-mono text-[0.8125rem]"
-                  aria-invalid={planTooBig}
+                  aria-invalid={planBytes > PLAN_LIMIT}
+                  aria-describedby={`${id}-plan-note`}
                 />
               </TabsContent>
             </Tabs>
-            <p className={cn("mt-1.5 text-xs text-muted-foreground", planTooBig && "text-destructive")}>
-              {(planBytes / 1024).toFixed(1)} KB of 32 KB{planMd !== (a.payload.planMd ?? "") ? " · edited by you" : ""}. Only this text carries over to
-              Execution; the planning conversation is discarded.
+            <p id={`${id}-plan-note`} className={cn("mt-1.5 text-xs text-muted-foreground", planBytes > PLAN_LIMIT && "text-destructive")}>
+              {planBytes < 1024 ? "Under 1" : (planBytes / 1024).toFixed(1)} KB of 32 KB{planMd !== (a.payload.planMd ?? "") ? " · edited by you" : ""}. The
+              agent starts Execution with only this plan; it won't remember the conversation so far.
             </p>
           </div>
-          <Block title="Access this plan asks for">
-            {requestedCreds.length + requestedMcp.length === 0 ? (
-              <p className="text-sm text-muted-foreground">Nothing requested. Execution will run without credentials or connectors.</p>
+          <div className="border-t px-4 py-3.5">
+            <h3 className={HEADING}>Access this plan asks for</h3>
+            {unseen > 0 && (
+              <p className="mb-2 text-sm">
+                {plural(unseen, "credential or connector", "credentials or connectors")} that you don't have access to see. Approving keeps them.
+              </p>
+            )}
+            {requestedCredentials.length + requestedConnectors.length === 0 ? (
+              unseen === 0 && <p className="text-sm text-muted-foreground">Nothing. The agent will work without credentials or connectors.</p>
             ) : (
               <>
-                <p className="mb-2 text-xs text-muted-foreground">Uncheck anything you don't want this session to have.</p>
+                {canApprove && <p className="mb-2 text-xs text-muted-foreground">Untick anything you don't want this session to have.</p>}
                 <ResourceChecklist
-                  credentials={requestedCreds}
-                  mcpServers={requestedMcp}
-                  credentialIds={credIds}
-                  mcpServerIds={mcpIds}
-                  onChange={(c, m) => (setCredIds(c), setMcpIds(m))}
-                  disabled={!perm.approve}
+                  credentials={requestedCredentials}
+                  connectors={requestedConnectors}
+                  credentialIds={credentialIds}
+                  mcpServerIds={mcpServerIds}
+                  onChange={(c, m) => (setCredentialIds(c), setMcpServerIds(m))}
+                  disabled={!canApprove}
                 />
               </>
             )}
-          </Block>
-          <Block title="What the agent read while planning">
-            <SourcesList session={s} workspace={w} planning />
-          </Block>
-          <Block title="Automatic check">
-            <Findings findings={a.payload.gateB ?? []} taintedTriggerOnly={a.payload.taintedTriggerOnly} />
-          </Block>
+          </div>
+          <div className="border-t px-4 py-3.5">
+            <h3 className={HEADING}>What the agent read while planning</h3>
+            <SourcesRead accesses={accesses} workspaceRead={session.workspaceRead} empty="Nothing private or untrusted." />
+          </div>
         </>
       )}
 
@@ -448,210 +366,291 @@ export function ApprovalCard({ approval: a, session: s }: { approval: Approval; 
         <div className="space-y-3 border-t px-4 py-3.5">
           <div className="rounded-lg border bg-background px-3 py-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
-              {a.kind === "add_credential" ? <KeyRoundIcon className="size-4 text-muted-foreground" /> : <PlugIcon className="size-4 text-muted-foreground" />}
-              <span className="font-mono text-sm font-medium">{cred?.name ?? mcpServer?.name ?? "(deleted)"}</span>
-              {cred && <Pill>{cred.kind === "env" ? "API keys" : "Browser login"}</Pill>}
-              {mcpServer && <IntegrityBadge value={mcpServer.integrity} />}
+              <Icon className="size-4 text-muted-foreground" aria-hidden />
+              <span className="font-mono text-sm font-medium">{credential?.name ?? connector?.name ?? "(not visible to you)"}</span>
+              {credential && <KindBadge kind={credential.kind} />}
+              {connector && <IntegrityBadge value={connector.integrity} />}
             </div>
-            <p className="mt-1 text-sm text-muted-foreground">{cred?.description ?? mcpServer?.description}</p>
-            <p className="mt-1 font-mono text-xs text-muted-foreground">
-              {cred ? (cred.kind === "env" ? cred.env.map((e) => e.key).join(", ") : cred.targetDomains.join(", ")) : mcpServer?.url}
+            {(credential ?? connector)?.description && <p className="mt-1 text-sm text-muted-foreground">{(credential ?? connector)?.description}</p>}
+            <p className="mt-1 font-mono text-xs break-all text-muted-foreground">
+              {credential ? (credential.kind === "env" ? credential.env.map((e) => e.key).join(", ") : credential.targetDomains.join(", ")) : connector?.url}
             </p>
           </div>
-          <div>
-            <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              Agent's reason <IntegrityBadge value="TAINTED" />
-            </p>
-            <p className="rounded-lg bg-muted/50 px-3 py-2 text-sm">{a.payload.reason}</p>
-          </div>
+          <AgentReason text={a.payload.reason} />
           <p className="text-xs text-muted-foreground">
-            Approving lets the running session use it. From then on, risky actions are safety-checked before they run.
+            Approving lets this session use it for the rest of its work. From then on its risky actions get an automatic safety check before they run.
           </p>
         </div>
       )}
 
       {a.kind === "rollback_to_plan" && (
         <div className="space-y-3 border-t px-4 py-3.5">
-          <div>
-            <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              Agent's reason <IntegrityBadge value="TAINTED" />
-            </p>
-            <p className="rounded-lg bg-muted/50 px-3 py-2 text-sm">{a.payload.reason}</p>
-          </div>
+          <AgentReason text={a.payload.reason} />
           <ul className="list-disc space-y-0.5 pl-5 text-[0.8125rem] text-muted-foreground">
-            <li>The Execution conversation is discarded and the session returns to read-only Plan mode.</li>
-            <li>Credentials and connectors are removed from the session.</li>
-            <li>The reason above is passed to the planner as untrusted text.</li>
-            <li>Files already changed in the workspace are kept.</li>
+            <li>The session goes back to Plan mode, where the agent can only read and research.</li>
+            <li>Credentials and connectors are taken away from the session.</li>
+            <li>The agent forgets its work in Execution, except for the reason above.</li>
+            <li>Files it already changed in the workspace are kept.</li>
           </ul>
         </div>
       )}
 
-      {a.kind === "schedule_register" && spec && (
+      {schedule && (
         <>
-          <div className="space-y-4 border-t px-4 py-3.5">
-            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-              Requested from a session in <ModeBadge mode={a.payload.originMode ?? s.mode} /> mode
-              {a.payload.originMode === "execution" && <span>— no plan review preceded this request, so read the prompt carefully.</span>}
-            </div>
-            {a.payload.reason && (
-              <div>
-                <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                  Agent's reason <IntegrityBadge value="TAINTED" />
-                </p>
-                <p className="rounded-lg bg-muted/50 px-3 py-2 text-sm">{a.payload.reason}</p>
-              </div>
-            )}
-            {scheduleProblem && (
-              <Callout tone="amber" title="Needs adjustment before approving">
-                {scheduleProblem}
+          <Review review={reviewOf(a.payload.gateB)} subject="schedule" />
+          <div className="space-y-3 border-t px-4 py-3.5">
+            {a.payload.originMode === "execution" && (
+              <Callout tone="amber">
+                The agent asked for this while already working in Execution mode, so no plan review came before it. Read the prompt carefully.
               </Callout>
             )}
-            <ScheduleFields idPrefix={`${uidp}-sch`} workspaceId={w.id} value={spec} onChange={setSpec} readOnly={!perm.approve} compact />
+            <div id={`${id}-gone`} role="status" className="empty:hidden">
+              {changed === null && (
+                <Callout tone="rose" title="The schedule this request would change has been deleted">
+                  Reject the request; the agent can then ask for a new schedule.
+                </Callout>
+              )}
+            </div>
+            {changed && (
+              <Callout title={`This changes the existing schedule “${changed.name}”`}>
+                Approving replaces its settings with the ones below; “Currently” shows what it does today.
+                {changed.enabled ? "" : " It is turned off and stays off."}
+              </Callout>
+            )}
+            <dl className="grid gap-x-6 gap-y-1.5 text-sm sm:grid-cols-[auto_1fr]">
+              <dt className="text-muted-foreground">Name</dt>
+              <dd className="font-medium break-words">
+                {schedule.name}
+                {changed && <Currently value={changed.name} next={schedule.name} />}
+              </dd>
+              <dt className="text-muted-foreground">Check first</dt>
+              <dd className="break-words">
+                {checkLine(schedule)}
+                {changed && <Currently value={checkLine(changed)} next={checkLine(schedule)} />}
+              </dd>
+              {schedule.checkKind !== "none" && (
+                <>
+                  <dt className="text-muted-foreground">When to act</dt>
+                  <dd>
+                    {triggerText(schedule)}
+                    {changed && changed.checkKind !== "none" && <Currently value={triggerText(changed)} next={triggerText(schedule)} />}
+                  </dd>
+                </>
+              )}
+              {schedule.checkKind === "command" && (
+                <>
+                  <dt className="text-muted-foreground">Command uses</dt>
+                  <dd>
+                    {accessNames(schedule.checkCredentialIds, [], "No credentials")}
+                    <div className="mt-1.5 space-y-1.5 empty:hidden">
+                      <SignInOverlaps credentials={db.credentials.filter((c) => schedule.checkCredentialIds.includes(c.id))} />
+                    </div>
+                    {changed && (
+                      <Currently
+                        value={accessNames(changed.checkCredentialIds, [], "No credentials")}
+                        next={accessNames(schedule.checkCredentialIds, [], "No credentials")}
+                      />
+                    )}
+                  </dd>
+                </>
+              )}
+              <dt className="text-muted-foreground">{schedule.checkKind === "none" ? "Each run starts in" : whenFound(schedule.checkKind)}</dt>
+              <dd>
+                <ModeBadge mode={schedule.mode} />
+                {changed && <Currently value={MODE_NAME[changed.mode]} next={MODE_NAME[schedule.mode]} />}
+              </dd>
+              <dt className="text-muted-foreground">Repeats</dt>
+              <dd>
+                {repeats(schedule)}
+                {changed && <Currently value={repeats(changed)} next={repeats(schedule)} />}
+              </dd>
+              <dt className="text-muted-foreground">{schedule.checkKind === "none" ? "Next runs" : "Next checks"}</dt>
+              <dd>
+                {nextRuns(schedule, 5)
+                  .map((run) => runTime(run, schedule.tzid))
+                  .join(" · ") || (ruleReadable(schedule) ? NO_RUNS : "None")}
+              </dd>
+              {!script && (
+                <>
+                  <dt className="text-muted-foreground">Time limit</dt>
+                  <dd>
+                    {schedule.maxRuntimeMin} minutes per run
+                    {changed && <Currently value={`${changed.maxRuntimeMin} minutes per run`} next={`${schedule.maxRuntimeMin} minutes per run`} />}
+                  </dd>
+                  <dt className="text-muted-foreground">Access</dt>
+                  <dd>
+                    {access}
+                    <div className="mt-1.5 space-y-1.5 empty:hidden">
+                      <SignInOverlaps credentials={db.credentials.filter((c) => schedule.credentialIds.includes(c.id))} />
+                    </div>
+                    {changed && <Currently value={accessNames(changed.credentialIds, changed.mcpServerIds)} next={access} />}
+                  </dd>
+                </>
+              )}
+            </dl>
+            {script ? (
+              <p className="text-sm text-muted-foreground">
+                Notify only: the AI never runs. {whenFound(schedule.checkKind)}, the Workspace Admins get a notification.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                <Label htmlFor={`${id}-prompt`}>What each run is told to do</Label>
+                <Textarea
+                  id={`${id}-prompt`}
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  rows={5}
+                  readOnly={!canApprove}
+                  aria-invalid={promptProblem}
+                  aria-describedby={`${id}-prompt-note`}
+                />
+                <p id={`${id}-prompt-note`} className={cn("text-xs text-muted-foreground", promptProblem && "text-destructive")}>
+                  {promptBytes < 1024 ? "Under 1" : (promptBytes / 1024).toFixed(1)} KB of 32 KB.{" "}
+                  {!prompt.trim()
+                    ? "Write what each run should do."
+                    : promptBytes > PLAN_LIMIT
+                      ? "Shorten it."
+                      : `Runs happen on their own, with nobody watching.${canApprove ? " You can edit this text before approving." : ""}`}
+                </p>
+                {changed && changed.prompt !== prompt && (
+                  <details className="text-sm">
+                    <summary className="cursor-pointer text-xs text-muted-foreground">What each run is told today</summary>
+                    <p className="mt-1.5 max-h-60 overflow-y-auto rounded-lg bg-muted/50 px-3 py-2 whitespace-pre-wrap">{changed.prompt}</p>
+                  </details>
+                )}
+              </div>
+            )}
           </div>
-          <Block title="What the agent read in this session">
-            <SourcesList session={s} workspace={w} />
-          </Block>
-          <Block title="Automatic check">
-            <Findings findings={a.payload.gateB ?? []} />
-          </Block>
+          <div className="border-t px-4 py-3.5">
+            <h3 className={HEADING}>What the agent read before asking</h3>
+            <SourcesRead accesses={accesses} workspaceRead={session.workspaceRead} empty="Nothing private or untrusted." />
+          </div>
         </>
       )}
 
       {a.kind === "web_site_register" && site && (
         <>
-          <div className="space-y-4 border-t px-4 py-3.5">
-            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-              Requested from a session in <ModeBadge mode={a.payload.originMode ?? s.mode} /> mode
-            </div>
-            {a.payload.reason && (
-              <div>
-                <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                  Agent's reason <IntegrityBadge value="TAINTED" />
-                </p>
-                <p className="rounded-lg bg-muted/50 px-3 py-2 text-sm">{a.payload.reason}</p>
-              </div>
-            )}
-            {!webHostingOn(db) && <Callout tone="amber">Web hosting is turned off on this hortus server, so this request can't be approved.</Callout>}
-            <p className="text-xs text-muted-foreground">Check what the app will run and who can open it. You can change anything before approving.</p>
-            <fieldset disabled={!perm.approve} className="min-w-0">
-              <SiteFields idPrefix={`${uidp}-site`} workspaceId={w.id} value={site} onChange={setSite} />
-            </fieldset>
+          <Review review={reviewOf(a.payload.gateB)} subject="request" />
+          <div className="space-y-5 border-t px-4 py-3.5">
+            <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              Asked from a session in <ModeBadge mode={a.payload.originMode ?? session.mode} plain /> mode.
+            </p>
+            <AgentReason text={a.payload.reason} />
+            {!hostingOn(db) && <Callout tone="amber">Web hosting is turned off on this hortus server, so this request can't be approved.</Callout>}
+            <p className="text-xs text-muted-foreground">
+              Check what the app will run and who can open it.
+              {canApprove ? " You can change the settings before approving, and remove credentials the agent asked for." : ""} Approving starts the app right
+              away.
+            </p>
+            <SiteFields w={w} value={site} onChange={setSite} idPrefix={`${id}-site`} disabled={!canApprove} offered={a.payload.site?.credentialIds ?? []} />
           </div>
-          <Block title="What the agent read in this session">
-            <SourcesList session={s} workspace={w} />
-          </Block>
-          <Block title="Automatic check">
-            <Findings findings={a.payload.gateB ?? []} />
-          </Block>
+          <div className="border-t px-4 py-3.5">
+            <h3 className={HEADING}>What the agent read before asking</h3>
+            <SourcesRead accesses={accesses} workspaceRead={session.workspaceRead} empty="Nothing private or untrusted." />
+          </div>
         </>
       )}
 
-      {a.kind === "classifier_override" && (
+      {override && (
         <div className="space-y-3 border-t px-4 py-3.5">
           <p className="text-sm">
-            The automatic safety check blocked the agent {s.classifierConsecutiveDenies >= 3 ? "three times in a row" : "too many times"}, so the session is
-            paused until you decide. This is what it last tried to do:
+            The automatic safety check blocked several of the agent's actions in a row, so the session is paused until a person decides. This is what the agent
+            last tried to do:
           </p>
           <div>
-            <p className="mb-1 text-xs font-medium text-muted-foreground">
-              {a.payload.tool === "Bash" ? (
-                "Command"
-              ) : (
-                <>
-                  Action: <span className="font-mono">{a.payload.tool}</span>
-                </>
-              )}
+            <p className="mb-1 text-xs font-medium break-all text-muted-foreground">
+              {a.payload.tool === "Bash" ? "Command" : triedText(a.payload.tool ?? "", a.payload.args)}
             </p>
-            <pre tabIndex={0} className="overflow-x-auto rounded-lg bg-muted px-3 py-2 font-mono text-xs leading-relaxed">
-              {typeof a.payload.args?.command === "string" ? a.payload.args.command : JSON.stringify(a.payload.args, null, 2)}
+            <pre tabIndex={0} className="max-h-60 overflow-auto rounded-lg bg-muted px-3 py-2 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap">
+              {actionText(a.payload.tool ?? "", a.payload.args)}
             </pre>
           </div>
           <div>
             <p className="mb-1 text-xs font-medium text-muted-foreground">Why it was blocked</p>
-            <p className="rounded-lg border border-rose-600/25 bg-rose-500/8 px-3 py-2 text-sm">{a.payload.reasoning}</p>
+            <p className="rounded-lg border border-rose-600/25 bg-rose-500/8 px-3 py-2 text-sm whitespace-pre-wrap">
+              {a.payload.reasoning || "The safety check gave no reason."}
+            </p>
           </div>
           <p className="text-xs text-muted-foreground">
-            Blocked {s.classifierConsecutiveDenies === 1 ? "once" : `${s.classifierConsecutiveDenies} times`} in a row ({s.classifierTotalDenies} in total). A
-            session pauses after 3 blocks in a row or {s.classifierDenyCap} in total. “Allow once” runs just this one action.
+            “Allow this once” runs only this one action without the check. “Keep it blocked and continue” tells the agent it was refused, and the agent carries
+            on.
           </p>
         </div>
       )}
 
       <footer className="border-t bg-muted/30 px-4 py-3">
-        {perm.why && (
+        <BlockedNotice block={blocked} title="The plan can't be approved right now" id={`${id}-blocked`} className="mb-2" />
+        {note && (
           <p className="mb-2 flex items-start gap-1.5 text-xs text-muted-foreground">
-            <InfoIcon className="mt-px size-3.5 shrink-0" /> {perm.why}
+            <InfoIcon className="mt-px size-3.5 shrink-0" aria-hidden /> {note}
           </p>
         )}
         {rejecting ? (
           <form
+            className="space-y-2"
+            onKeyDown={(e) => e.key === "Escape" && !e.nativeEvent.isComposing && setRejecting(false)}
             onSubmit={(e) => {
               e.preventDefault()
-              void decide("reject")
+              void decide("reject", { reason: reason.trim() || undefined }, plan ? "Sent back to the agent" : "Rejected")
             }}
-            className="space-y-2"
           >
-            <Label htmlFor={`${uidp}-reason`}>{a.kind === "plan_to_execution" ? "What should change?" : "Reason (optional)"}</Label>
+            <Label htmlFor={`${id}-reason`}>{plan ? "What should change?" : "Reason (optional)"}</Label>
             <Textarea
-              ref={reasonRef}
-              id={`${uidp}-reason`}
+              ref={reasonInput}
+              id={`${id}-reason`}
               value={reason}
               onChange={(e) => setReason(e.target.value)}
               rows={2}
-              placeholder={
-                a.kind === "plan_to_execution" ? "e.g. Don't touch the public API; add a migration step instead." : "Tell the agent why (it will see this)."
-              }
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  e.stopPropagation()
-                  setRejecting(false)
-                }
-              }}
+              required={plan}
+              placeholder={plan ? "For example: don't touch the public API; add a migration step instead." : "The agent will see this."}
             />
             <div className="flex flex-wrap justify-end gap-2">
               <Button type="button" variant="ghost" onClick={() => setRejecting(false)}>
                 Cancel
               </Button>
-              <Button type="submit" variant="outline">
-                <XIcon /> {a.kind === "plan_to_execution" ? "Send feedback" : "Reject request"}
+              <Button type="submit" variant="outline" disabled={busy || (plan && !reason.trim())}>
+                <XIcon /> {plan ? "Send back to the agent" : "Reject request"}
               </Button>
             </div>
           </form>
         ) : (
           <div className="flex flex-wrap items-center gap-2">
-            {a.kind === "classifier_override" ? (
-              <>
-                <Button onClick={() => void decide("deny_continue")} disabled={!perm.reject}>
-                  <XIcon /> Deny &amp; continue
-                </Button>
-                <Button variant="outline" onClick={() => void decide("allow_once")} disabled={!perm.approve}>
-                  <CheckIcon /> Allow once
-                </Button>
-              </>
-            ) : (
-              <>
-                <Button
-                  onClick={() => void decide("approve")}
-                  disabled={!perm.approve || planTooBig || collisions.length > 0 || siteBlocked || scheduleBlocked}
-                >
-                  <CheckIcon />
-                  {a.kind === "plan_to_execution"
-                    ? "Approve & start"
-                    : a.kind === "schedule_register"
-                      ? "Approve schedule"
-                      : a.kind === "web_site_register"
-                        ? "Approve & start app"
-                        : "Approve"}
-                </Button>
-                <Button variant="outline" onClick={() => setRejecting(true)} disabled={!perm.reject}>
-                  <XIcon /> {a.kind === "plan_to_execution" ? "Request changes" : "Reject"}
-                </Button>
-              </>
-            )}
-            <Button variant="ghost" className="ml-auto text-muted-foreground hover:text-destructive" onClick={() => void abort()}>
-              <BanIcon /> Abort session
+            <Button
+              variant={override ? "outline" : "default"}
+              onClick={() => void approve()}
+              disabled={busy || !canApprove || planProblem || promptProblem || siteProblem || changed === null || !!blocked}
+              aria-describedby={blocked ? `${id}-blocked` : changed === null ? `${id}-gone` : undefined}
+            >
+              <CheckIcon />{" "}
+              {override
+                ? "Allow this once"
+                : plan
+                  ? "Approve and start"
+                  : schedule
+                    ? schedule.scheduleId
+                      ? "Approve change"
+                      : "Approve schedule"
+                    : site
+                      ? "Approve and start app"
+                      : "Approve"}
             </Button>
+            {override ? (
+              <Button onClick={() => void decide("deny_continue", {}, "Kept blocked. The agent continues.")} disabled={busy || !canReject}>
+                <XIcon /> Keep it blocked and continue
+              </Button>
+            ) : (
+              <Button ref={rejectButton} variant="outline" onClick={() => setRejecting(true)} disabled={busy || !canReject}>
+                <XIcon /> {plan ? "Request changes" : "Reject"}
+              </Button>
+            )}
+            <RowButton
+              heir={`${id}-card`}
+              variant="ghost"
+              className="ml-auto text-muted-foreground hover:text-destructive"
+              onClick={() => void confirmAbort(session, waitingMessages)}
+            >
+              <BanIcon /> {session.isScheduled ? "Abort run" : "Abort session"}
+            </RowButton>
           </div>
         )}
       </footer>

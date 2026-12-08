@@ -1,17 +1,15 @@
+import { cn } from "cn"
 import {
-  BlocksIcon,
   CirclePauseIcon,
   CirclePlayIcon,
   CpuIcon,
-  DatabaseIcon,
   GlobeIcon,
-  HashIcon,
   KeyRoundIcon,
   PencilIcon,
   PlusIcon,
-  RefreshCwIcon,
   RotateCwIcon,
   SettingsIcon,
+  SlidersHorizontalIcon,
   SquareTerminalIcon,
   TicketIcon,
   Trash2Icon,
@@ -20,459 +18,219 @@ import {
 } from "lucide-react"
 import * as React from "react"
 import { Link } from "react-router"
-import { toast } from "sonner"
 
-import { AclEditor, CidrEditor, ConfidentialityField, DnsZoneEditor, FieldBlock, StringListEditor, validateCidr } from "@/components/editors"
-import { CredentialsManager, McpManager } from "@/components/resources"
 import {
+  CidrEditor,
+  DialogForm,
+  DnsZoneEditor,
+  FieldBlock,
+  FormDialog,
+  RadioCards,
+  StringListEditor,
+  useEdit,
+  validateCidr,
+  type Pending,
+} from "@/components/editors"
+import { CredentialsManager, McpManager } from "@/components/resources"
+import { CheckSandboxesList } from "@/components/schedule-checks"
+import { BlockedNotice } from "@/components/sessions"
+import {
+  BlockedDialog,
   Callout,
   CommitInput,
-  ConfBadge,
   CopyButton,
+  CopyField,
   EmptyState,
-  IntegrityBadge,
-  Mono,
+  NOT_BLOCKED,
   PageHeader,
   Pill,
+  PLATFORM_NAME,
+  PLATFORMS,
+  RevealDialog,
   Row,
+  RowButton,
   RowMenu,
   Rows,
-  SecretInput,
   Section,
   toastResult,
+  UnavailableMenuItem,
+  type Reveal,
 } from "@/components/shared"
-import { SshKeysList, SshSandboxesList } from "@/components/ssh"
+import { ShellsList, SshKeysList } from "@/components/ssh"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { Textarea } from "@/components/ui/textarea"
 import { WebSandboxesList } from "@/components/web"
+import { useBusy } from "@/hooks/use-busy"
 import {
   addGroupMember,
   createInvite,
   createWorkspace,
-  defaultModelPreset,
-  deleteDof,
   deleteGroup,
-  deleteIntegration,
-  deleteTriggerChannel,
-  groupBlockers,
-  integrationBlockers,
   removeGroupMember,
   resetUserPassword,
   revokeInvite,
-  rotateDofToken,
-  saveDof,
   saveGroup,
-  saveIntegration,
-  saveTriggerChannel,
   setExternalId,
+  setGlobalDailyUsd,
   setGroupAdmin,
   setPaused,
   setUserDisabled,
   setUserRole,
   setWebHosting,
-  syncDof,
   updateConfig,
+  updateWorkspace,
   validateInstructionsConfig,
-  workspaceModelPreset,
   type Result,
 } from "@/lib/actions"
-import { fullTime, mb, nowIso, relTime, resetTime, usd } from "@/lib/format"
-import { modelDisplayName } from "@/lib/llm"
-import { aclUsers, dailyUsage, groupName, ownerLabel, userName } from "@/lib/perms"
-import { diskUsedMb, liveSshSandboxes, sshEndpoint } from "@/lib/ssh"
-import { confirm, useDb, useMe } from "@/lib/store"
-import type {
-  Confidentiality,
-  Dof,
-  DofKind,
-  Group,
-  HortusConfig,
-  ID,
-  Integration,
-  Integrity,
-  Platform,
-  Principal,
-  Role,
-  TriggerChannel,
-  TriggerMode,
-  User,
-} from "@/lib/types"
-import { cn } from "@/lib/utils"
+import { fullTime, isPast, listAnd, mb, plural, relTime, resetTime, usd } from "@/lib/format"
+import { activeAdmins, dailyUsage, isOnlyAdmin, ownerLabel, uncoveredFor, userName } from "@/lib/perms"
+import { defaultPreset, presetNeedsSetup, workspacePreset } from "@/lib/presets"
+import { startBlocked } from "@/lib/sessions"
+import { liveSshSandboxes, sshEndpoint } from "@/lib/ssh"
+import { confirm, getMe, useDb, useMe } from "@/lib/store"
+import { toast } from "@/lib/toast"
+import type { CidrRule, Db, Group, HortusConfig, ID, Platform, Role, User, Workspace } from "@/lib/types"
 import { liveWebSandboxes, SUBDOMAIN_RE, webHostingOn } from "@/lib/web"
 import { confirmDeleteWorkspace } from "./account"
 import { AiModels } from "./providers"
+import { ChatTriggers, DataSources, Integrations } from "./sources"
 
-const listAnd = (xs: string[]) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`)
-const DLG = "flex max-h-[92svh] flex-col gap-0 p-0 sm:max-w-xl"
-const DLG_BODY = "min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4"
-const okResult: Result = { ok: true, value: undefined }
-const bad = (error: string): Result => ({ ok: false, error })
-
-function Restart() {
-  return <Pill title="The change is saved now and takes effect the next time the hortus server restarts.">Applies after restart</Pill>
+function onlyAdminNote(db: Db, userId: ID, groups: Group[] = db.groups): string {
+  const names = groups.filter((g) => isOnlyAdmin(db, g.id, userId)).map((g) => g.name)
+  if (!names.length) return ""
+  return `${userName(db, userId)} is the only admin of ${listAnd(names)}. Until someone else is made an admin, scheduled runs there are blocked and nobody can manage ${names.length === 1 ? "its" : "their"} workspaces.`
 }
 
-function aclText(db: ReturnType<typeof useDb>, acl: Principal[]) {
-  return acl.map((p) => (p.kind === "group" ? groupName(db, p.id) : userName(db, p.id))).join(", ")
-}
-
-/** One-time secret reveal (invite codes, reset passwords, push tokens). */
-function RevealDialog({ data, onClose }: { data: { title: string; description: string; value: string; extra?: React.ReactNode } | null; onClose: () => void }) {
+function ExternalIdsForm({ user, onDone }: { user: User; onDone: () => void }) {
+  const [vals, setVals] = React.useState<Record<Platform, string>>({
+    slack: user.externalIds.slack ?? "",
+    discord: user.externalIds.discord ?? "",
+    github: user.externalIds.github ?? "",
+  })
   return (
-    <Dialog open={!!data} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>{data?.title}</DialogTitle>
-          <DialogDescription>{data?.description}</DialogDescription>
-        </DialogHeader>
-        <div className="flex items-center gap-2 rounded-lg border bg-muted/50 py-1.5 pr-1.5 pl-3">
-          <code className="min-w-0 flex-1 font-mono text-sm break-all">{data?.value}</code>
-          <CopyButton text={data?.value ?? ""} />
-        </div>
-        {data?.extra}
-        <p className="text-xs text-muted-foreground">This is shown only once. hortus stores just a hash.</p>
-        <DialogFooter>
-          <Button onClick={onClose}>Done</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-// ───────────────────────── overview ─────────────────────────
-
-function Overview() {
-  const db = useDb()
-  const today = dailyUsage(db, "global")
-  const cap = db.config.limits.global_daily_usd
-  const pct = Math.min(100, (today / cap) * 100)
-  const running = db.sessions.filter((s) => s.status === "running").length
-  const waitingApproval = db.approvals.filter((a) => a.status === "pending").length
-  const invalid = db.workspaces.filter((w) => w.configInvalid)
-  const lowDisk = db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb
-  const sshOpen = liveSshSandboxes(db, (v) => v.connections > 0).length
-  const webLive = liveWebSandboxes(db).length
-  const rows = db.usageDaily
-    .filter((u) => u.bucket === "global")
-    .sort((a, b) => a.day.localeCompare(b.day))
-    .slice(-14)
-  const max = Math.max(1, ...rows.map((r) => r.usd))
-  const top = db.workspaces
-    .map((w) => ({ w, usd: dailyUsage(db, `workspace:${w.id}`) }))
-    .filter((x) => x.usd > 0)
-    .sort((a, b) => b.usd - a.usd)
-    .slice(0, 5)
-
-  const toggle = async () => {
-    if (db.paused) {
-      setPaused(false)
-      toast.success("hortus resumed")
-      return
-    }
-    if (
-      await confirm({
-        title: "Pause hortus?",
-        description: (
-          <>
-            <p>This is the global emergency stop. While paused:</p>
-            <ul className="list-disc space-y-0.5 pl-5">
-              <li>No new model calls are made; running turns stop at their next step.</li>
-              <li>New sessions, replies, scheduled runs and chat triggers are refused.</li>
-              <li>Files, settings, the Console, SSH connections and web apps stay available.</li>
-            </ul>
-          </>
-        ),
-        confirmText: "Pause hortus",
-        destructive: true,
-      })
-    ) {
-      setPaused(true)
-      toast.success("hortus is paused")
-    }
-  }
-
-  return (
-    <>
-      <PageHeader title="Overview" description="System status, spending and the global emergency stop." />
-      <Section>
-        <div className={cn("flex flex-wrap items-center gap-4 rounded-xl border bg-card p-4", db.paused && "border-amber-600/40 bg-amber-500/8")}>
-          <div
-            className={cn(
-              "flex size-10 shrink-0 items-center justify-center rounded-full",
-              db.paused ? "bg-amber-500/20 text-amber-800 dark:text-amber-300" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
-            )}
-          >
-            {db.paused ? <CirclePauseIcon className="size-5" /> : <CirclePlayIcon className="size-5" />}
-          </div>
-          <div className="min-w-0 flex-1">
-            <p className="text-sm font-semibold">{db.paused ? "hortus is paused" : "hortus is running"}</p>
-            <p className="text-sm text-muted-foreground">
-              {db.paused
-                ? "No model calls, sessions or scheduled runs can start until you resume."
-                : "Pause to immediately stop all model calls across every workspace."}
-            </p>
-          </div>
-          <Button variant={db.paused ? "default" : "outline"} onClick={() => void toggle()}>
-            {db.paused ? (
-              <>
-                <CirclePlayIcon /> Resume
-              </>
-            ) : (
-              <>
-                <CirclePauseIcon /> Pause hortus
-              </>
-            )}
-          </Button>
-        </div>
-      </Section>
-
-      <Section>
-        <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {[
-            { k: "Running sessions", v: `${running} of ${db.config.vm.max_concurrent}`, sub: "sandboxes in use" },
-            { k: "Pending approvals", v: String(waitingApproval), sub: "across all workspaces" },
-            { k: "SSH sandboxes", v: `${sshOpen} of ${db.config.vm.max_shell}`, sub: sshEndpoint(db) ? "with open connections" : "SSH server is off" },
-            { k: "Web sandboxes", v: `${webLive} of ${db.config.vm.max_web}`, sub: webHostingOn(db) ? "hosting web apps" : "web hosting is off" },
-            { k: "Active users", v: String(db.users.filter((u) => !u.disabled).length), sub: `${db.workspaces.length} workspaces` },
-            {
-              k: "Server free disk",
-              v: mb(db.hostFreeDiskMb),
-              sub: lowDisk ? "below the minimum — sessions can't start" : `minimum ${mb(db.config.workspaces.min_free_disk_mb)}`,
-              warn: lowDisk,
-            },
-          ].map((s) => (
-            <div key={s.k} className={cn("rounded-xl border bg-card p-3.5", s.warn && "border-rose-600/40")}>
-              <dt className="text-xs text-muted-foreground">{s.k}</dt>
-              <dd className="mt-1 text-xl font-semibold tracking-tight tabular-nums">{s.v}</dd>
-              <dd className={cn("text-xs text-muted-foreground", s.warn && "text-rose-700 dark:text-rose-400")}>{s.sub}</dd>
-            </div>
-          ))}
-        </dl>
-      </Section>
-
-      <Section
-        title="Spending"
-        actions={
-          <Button asChild variant="outline" size="sm">
-            <Link to="/settings/admin/limits">Edit budgets</Link>
-          </Button>
+    <DialogForm
+      title={`Linked chat accounts for ${user.username}`}
+      description="hortus uses these IDs to recognise the user in Slack, Discord and GitHub. Leave a field empty to unlink."
+      submitLabel="Save"
+      save={async (): Promise<Result> => {
+        for (const p of PLATFORMS) {
+          if (vals[p].trim() === (user.externalIds[p] ?? "")) continue
+          const r = setExternalId(user.id, p, vals[p])
+          if (!r.ok) return { ...r, error: `${PLATFORM_NAME[p]}: ${r.error}` }
         }
-      >
-        <div className="rounded-xl border bg-card p-4">
-          <div className="mb-2 flex items-baseline justify-between text-sm">
-            <span className="font-medium">
-              {usd(today)} <span className="font-normal text-muted-foreground">of {usd(cap)} global daily budget</span>
-            </span>
-            <span className="text-xs text-muted-foreground tabular-nums">{Math.round(pct)}%</span>
-          </div>
-          <div
-            className="mb-4 h-2 overflow-hidden rounded-full bg-muted"
-            role="progressbar"
-            aria-valuenow={Math.round(pct)}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-label="Global daily budget used"
-          >
-            <div className={cn("h-full rounded-full", pct >= 100 ? "bg-rose-500" : pct >= 85 ? "bg-amber-500" : "bg-brand")} style={{ width: `${pct}%` }} />
-          </div>
-          <div className="flex h-24 items-end gap-1" role="img" aria-label={`Global daily spend for the last ${rows.length} days. Highest: ${usd(max)}.`}>
-            {rows.map((r) => (
-              <div key={r.day} className="group flex h-full flex-1 items-end" title={`${r.day}: ${usd(r.usd)}`}>
-                <div className="w-full rounded-t bg-brand/70 group-hover:bg-brand" style={{ height: `${Math.max(3, (r.usd / max) * 100)}%` }} />
-              </div>
-            ))}
-          </div>
-          <p className="mt-1.5 flex justify-between text-[0.6875rem] text-muted-foreground">
-            <span>{rows[0]?.day}</span>
-            <span>Spend per day, all workspaces</span>
-            <span>{rows[rows.length - 1]?.day}</span>
-          </p>
-          {top.length > 0 && (
-            <div className="mt-4 border-t pt-3">
-              <p className="mb-1.5 text-xs font-medium text-muted-foreground">Top workspaces today</p>
-              <ul className="space-y-1 text-[0.8125rem]">
-                {top.map(({ w, usd: v }) => (
-                  <li key={w.id} className="flex justify-between gap-3">
-                    <span className="truncate">{w.name}</span>
-                    <span className="text-muted-foreground tabular-nums">
-                      {usd(v)} of {usd(w.dailyUsd)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
-      </Section>
-
-      <Section
-        title="SSH sandboxes"
-        description="Private sandboxes of people working on a workspace through SSH, SFTP or a code editor. Idle ones shut down on their own after a few minutes."
-      >
-        <SshSandboxesList />
-      </Section>
-
-      <Section
-        title="Web sandboxes"
-        description="One per workspace that hosts web apps. They keep running until their apps are turned off or someone stops them."
-      >
-        <WebSandboxesList />
-      </Section>
-
-      {invalid.length > 0 && (
-        <Section title="Needs attention">
-          <ul className="divide-y rounded-xl border border-amber-600/30 bg-card">
-            {invalid.map((w) => (
-              <li key={w.id} className="flex items-center gap-3 px-4 py-3">
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium">{w.name} — needs setup</p>
-                  <p className="truncate text-xs text-muted-foreground">{(w.configInvalidReason ?? "").split("\n")[0].replace(/`/g, "")}</p>
-                </div>
-                <Button asChild variant="outline" size="sm">
-                  <Link to={`/settings/workspace/${w.id}/resources`}>Review</Link>
-                </Button>
-              </li>
-            ))}
-          </ul>
-        </Section>
-      )}
-    </>
-  )
-}
-
-// ───────────────────────── users ─────────────────────────
-
-function ExternalIdsDialog({ user, onClose }: { user: User | null; onClose: () => void }) {
-  const [vals, setVals] = React.useState<Record<Platform, string>>({ slack: "", discord: "", github: "" })
-  const [error, setError] = React.useState<string | null>(null)
-  React.useEffect(() => {
-    if (user) {
-      setVals({ slack: user.externalIds.slack ?? "", discord: user.externalIds.discord ?? "", github: user.externalIds.github ?? "" })
-      setError(null)
-    }
-  }, [user])
-  return (
-    <Dialog open={!!user} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-md">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (!user) return
-            for (const p of ["slack", "discord", "github"] as Platform[]) {
-              const r = setExternalId(user.id, p, vals[p])
-              if (!r.ok) return setError(r.error)
-            }
-            toast.success("Linked accounts updated")
-            onClose()
-          }}
-        >
-          <DialogHeader>
-            <DialogTitle>Linked chat accounts for {user?.username}</DialogTitle>
-            <DialogDescription>
-              hortus uses these IDs to recognise the user in triggers and to send them direct messages. Leave a field empty to unlink.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-4 py-4">
-            {(
-              [
-                ["slack", "Slack member ID", "U02ABCDEF"],
-                ["discord", "Discord user ID", "280000000000000000"],
-                ["github", "GitHub username", "octocat"],
-              ] as const
-            ).map(([p, label, ph]) => (
-              <FieldBlock key={p} label={label} htmlFor={`ext-${p}`}>
-                <Input
-                  id={`ext-${p}`}
-                  value={vals[p]}
-                  placeholder={ph}
-                  onChange={(e) => (setVals((v) => ({ ...v, [p]: e.target.value })), setError(null))}
-                  className="font-mono text-[0.8125rem]"
-                />
-              </FieldBlock>
-            ))}
-            {error && <Callout tone="rose">{error}</Callout>}
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>
-              Cancel
-            </Button>
-            <Button type="submit">Save</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+        return { ok: true, value: undefined }
+      }}
+      onSaved={() => {
+        toast.success("Linked accounts updated")
+        onDone()
+      }}
+      onCancel={onDone}
+    >
+      {(
+        [
+          ["slack", "Slack member ID", "U02ABCDEF"],
+          ["discord", "Discord user ID", "280000000000000000"],
+          ["github", "GitHub username", "octocat"],
+        ] as const
+      ).map(([p, label, ph]) => (
+        <FieldBlock key={p} label={label} htmlFor={`ext-${p}`}>
+          <Input
+            id={`ext-${p}`}
+            value={vals[p]}
+            placeholder={ph}
+            maxLength={200}
+            onChange={(e) => setVals((v) => ({ ...v, [p]: e.target.value }))}
+            className="font-mono text-[0.8125rem]"
+          />
+        </FieldBlock>
+      ))}
+    </DialogForm>
   )
 }
 
 function Users() {
   const db = useDb()
   const me = useMe()
-  const [ext, setExt] = React.useState<User | null>(null)
-  const [keysOf, setKeysOf] = React.useState<User | null>(null)
-  const [reveal, setReveal] = React.useState<React.ComponentProps<typeof RevealDialog>["data"]>(null)
+  const ext = useEdit<User>()
+  const keysOf = useEdit<User>()
+  const [reveal, setReveal] = React.useState<Reveal>(null)
+  const [, run] = useBusy()
 
-  const disable = async (u: User) => {
-    if (u.disabled) return void toastResult(setUserDisabled(u.id, false), `${u.username} enabled`)
-    const personal = db.workspaces.filter((w) => w.ownerKind === "user" && w.ownerId === u.id).length
-    if (
-      await confirm({
+  const disable = (u: User) =>
+    run(async () => {
+      if (u.disabled) return toastResult(setUserDisabled(u.id, false), `${u.username} enabled`)
+      const personal = db.workspaces.filter((w) => w.ownerKind === "user" && w.ownerId === u.id).length
+      const onlyAdmin = onlyAdminNote(db, u.id)
+      const okd = await confirm({
         title: `Disable ${u.username}?`,
         description: (
           <>
             <p>They are signed out everywhere and can't sign in again until re-enabled.</p>
             <ul className="list-disc space-y-0.5 pl-5">
               <li>Sessions they are driving are aborted or handed back as “waiting”.</li>
-              {personal > 0 && (
-                <li>
-                  Sessions in their {personal} personal workspace{personal === 1 ? "" : "s"} are aborted.
-                </li>
-              )}
               <li>Their SSH connections are closed and their SSH keys stop working.</li>
+              {personal > 0 && <li>Sessions in their {plural(personal, "personal workspace")} are aborted.</li>}
               <li>Their pending approvals are voided. Their data is kept.</li>
+              {onlyAdmin && <li>{onlyAdmin}</li>}
             </ul>
           </>
         ),
         confirmText: "Disable user",
         destructive: true,
       })
-    )
-      toastResult(setUserDisabled(u.id, true), `${u.username} disabled`)
-  }
-  const role = async (u: User, r: Role) => {
-    if (
-      r === "system_admin" &&
-      !(await confirm({
-        title: `Make ${u.username} a System Admin?`,
-        description: "System Admins can manage every user, workspace, credential and system setting.",
-        confirmText: "Make System Admin",
-      }))
-    )
-      return
-    toastResult(setUserRole(u.id, r), "Role updated")
-  }
-  const reset = async (u: User) => {
-    if (
-      !(await confirm({
-        title: `Reset password for ${u.username}?`,
-        description: "A temporary password is generated and all of their Console sessions are ended. Passkeys keep working.",
-        confirmText: "Reset password",
-      }))
-    )
-      return
-    setReveal({
-      title: "Temporary password",
-      description: `Give this to ${u.username} over a trusted channel. They should change it after signing in.`,
-      value: resetUserPassword(u.id),
+      if (okd) toastResult(setUserDisabled(u.id, true), `${u.username} disabled`)
     })
-  }
+  const promote = (u: User) =>
+    run(async () => {
+      if (
+        await confirm({
+          title: `Make ${u.username} a System Admin?`,
+          description: "System Admins can manage every user, workspace, credential and system setting.",
+          confirmText: "Make System Admin",
+        })
+      )
+        toastResult(setUserRole(u.id, "system_admin"), "Role updated")
+    })
+  const demote = (u: User) =>
+    run(async () => {
+      const okd = await confirm(
+        u.id === me.id
+          ? {
+              title: "Remove your own System Admin role?",
+              description: "You will lose the admin pages immediately and can't undo this yourself. Only another System Admin can give the role back.",
+              confirmText: "Remove my admin role",
+              destructive: true,
+            }
+          : {
+              title: `Remove ${u.username}'s System Admin role?`,
+              description: `${u.username} will no longer be able to manage users, workspaces, credentials or system settings.`,
+              confirmText: "Remove role",
+            },
+      )
+      if (okd) toastResult(setUserRole(u.id, "member"), "Role updated")
+    })
+  const reset = (u: User) =>
+    run(async () => {
+      if (
+        !(await confirm({
+          title: `Reset password for ${u.username}?`,
+          description: "A temporary password is generated and all of their Console sessions are ended. Passkeys keep working.",
+          confirmText: "Reset password",
+        }))
+      )
+        return
+      setReveal({
+        title: "Temporary password",
+        description: `Give this to ${u.username} over a trusted channel. They should change it after signing in.`,
+        value: resetUserPassword(u.id),
+      })
+    })
 
   return (
     <>
@@ -502,21 +260,23 @@ function Users() {
           <TableBody>
             {db.users.map((u) => {
               const groups = db.groups.filter((g) => g.members.some((m) => m.userId === u.id))
-              const pk = db.passkeys.filter((p) => p.userId === u.id).length
-              const sk = db.sshKeys.filter((k) => k.userId === u.id).length
-              const ids = Object.keys(u.externalIds)
+              const ids = PLATFORMS.filter((p) => u.externalIds[p])
+              const sshKeys = db.sshKeys.filter((k) => k.userId === u.id).length
+              const passkeys = db.passkeys.filter((p) => p.userId === u.id).length
+              const admin = u.role === "system_admin"
+              const self = u.id === me.id
               return (
                 <TableRow key={u.id} className={cn(u.disabled && "text-muted-foreground")}>
                   <TableCell>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-medium">{u.username}</span>
-                      {u.id === me.id && <span className="text-xs text-muted-foreground">(you)</span>}
-                      {u.role === "system_admin" && <Pill tone="violet">System Admin</Pill>}
+                      {self && <span className="text-xs text-muted-foreground">(you)</span>}
+                      {admin && <Pill tone="violet">System Admin</Pill>}
                       {u.disabled && <Pill tone="amber">Disabled</Pill>}
                     </div>
                     <p className="text-xs text-muted-foreground" title={fullTime(u.created)}>
                       Joined {relTime(u.created)}
-                      {ids.length ? ` · linked: ${ids.map((i) => PLATFORM_LABEL[i as Platform] ?? i).join(", ")}` : ""}
+                      {ids.length ? ` · linked: ${ids.map((p) => PLATFORM_NAME[p]).join(", ")}` : ""}
                     </p>
                   </TableCell>
                   <TableCell className="hidden text-[0.8125rem] whitespace-normal md:table-cell">
@@ -527,28 +287,37 @@ function Users() {
                     )}
                   </TableCell>
                   <TableCell className="hidden text-[0.8125rem] lg:table-cell">
-                    {[u.hasPassword && "Password", pk > 0 && `${pk} passkey${pk === 1 ? "" : "s"}`, sk > 0 && `${sk} SSH key${sk === 1 ? "" : "s"}`]
-                      .filter(Boolean)
-                      .join(" + ") || "None"}
+                    {[u.hasPassword && "Password", passkeys ? plural(passkeys, "passkey") : ""].filter(Boolean).join(" + ") || "None"}
+                    {sshKeys > 0 && <span className="block text-xs text-muted-foreground">{plural(sshKeys, "SSH key")}</span>}
                   </TableCell>
                   <TableCell>
                     <RowMenu label={`Actions for ${u.username}`}>
-                      <DropdownMenuItem onSelect={() => setExt(u)}>
+                      <DropdownMenuItem onSelect={() => ext.open(u)}>
                         <PencilIcon /> Linked chat accounts
                       </DropdownMenuItem>
-                      <DropdownMenuItem onSelect={() => setKeysOf(u)}>
+                      <DropdownMenuItem onSelect={() => keysOf.open(u)}>
                         <KeyRoundIcon /> SSH keys
                       </DropdownMenuItem>
-                      <DropdownMenuItem onSelect={() => void role(u, u.role === "system_admin" ? "member" : "system_admin")}>
-                        <UserIcon /> {u.role === "system_admin" ? "Remove System Admin role" : "Make System Admin"}
+                      <DropdownMenuItem onSelect={() => void (admin ? demote(u) : promote(u))}>
+                        <UserIcon /> {admin ? "Remove System Admin role" : "Make System Admin"}
                       </DropdownMenuItem>
-                      <DropdownMenuItem onSelect={() => void reset(u)}>
-                        <RotateCwIcon /> Reset password
-                      </DropdownMenuItem>
+                      {self ? (
+                        <UnavailableMenuItem why="To change your own password, go to Security → Change password.">
+                          <RotateCwIcon /> Reset password
+                        </UnavailableMenuItem>
+                      ) : (
+                        <DropdownMenuItem onSelect={() => void reset(u)}>
+                          <RotateCwIcon /> Reset password
+                        </DropdownMenuItem>
+                      )}
                       <DropdownMenuSeparator />
-                      <DropdownMenuItem variant={u.disabled ? "default" : "destructive"} disabled={u.id === me.id} onSelect={() => void disable(u)}>
-                        {u.disabled ? "Enable user" : "Disable user"}
-                      </DropdownMenuItem>
+                      {self ? (
+                        <UnavailableMenuItem why="You can't disable your own account.">Disable user</UnavailableMenuItem>
+                      ) : (
+                        <DropdownMenuItem variant={u.disabled ? "default" : "destructive"} onSelect={() => void disable(u)}>
+                          {u.disabled ? "Enable user" : "Disable user"}
+                        </DropdownMenuItem>
+                      )}
                     </RowMenu>
                   </TableCell>
                 </TableRow>
@@ -558,16 +327,19 @@ function Users() {
         </Table>
       </div>
       <p className="mt-2 text-xs text-muted-foreground">Users can't be deleted, only disabled, so that session history keeps its author.</p>
-      <ExternalIdsDialog user={ext} onClose={() => setExt(null)} />
-      <Dialog open={!!keysOf} onOpenChange={(o) => !o && setKeysOf(null)}>
-        <DialogContent className="sm:max-w-lg">
+      <FormDialog className="sm:max-w-md" {...ext.dialog}>
+        {ext.item && <ExternalIdsForm user={ext.item} onDone={ext.close} />}
+      </FormDialog>
+      <Dialog {...keysOf.dialog}>
+        <DialogContent className="max-h-[92svh] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>SSH keys of {keysOf?.username}</DialogTitle>
+            <DialogTitle>SSH keys of {keysOf.item?.username}</DialogTitle>
             <DialogDescription>
-              Delete a key if it may be lost or stolen. Every SSH connection that signed in with it is closed immediately. Only {keysOf?.username} can add keys.
+              Delete a key if it may be lost or stolen. Every SSH connection that signed in with it is closed immediately. Only {keysOf.item?.username} can add
+              keys.
             </DialogDescription>
           </DialogHeader>
-          {keysOf && <SshKeysList userId={keysOf.id} asAdmin />}
+          {keysOf.item && <SshKeysList userId={keysOf.item.id} asAdmin />}
         </DialogContent>
       </Dialog>
       <RevealDialog data={reveal} onClose={() => setReveal(null)} />
@@ -575,15 +347,60 @@ function Users() {
   )
 }
 
-// ───────────────────────── invites ─────────────────────────
+function InviteForm({ onDone, onCreated }: { onDone: () => void; onCreated: (code: string, days: number) => void }) {
+  const [role, setRole] = React.useState<Role>("member")
+  const [days, setDays] = React.useState("7")
+  return (
+    <DialogForm
+      title="New invite"
+      description="The person chooses their own username and sign-in method when they enroll."
+      submitLabel="Create invite"
+      save={() => createInvite(role, Number(days), getMe().id)}
+      onSaved={(code) => {
+        onDone()
+        onCreated(code, Number(days))
+      }}
+      onCancel={onDone}
+    >
+      <FieldBlock label="Role">
+        <RadioCards
+          idPrefix="inv"
+          className="sm:grid-cols-2"
+          value={role}
+          onChange={setRole}
+          options={[
+            ["member", "Member", "Uses workspaces they're added to"],
+            ["system_admin", "System Admin", "Full control of this hortus instance"],
+          ]}
+        />
+      </FieldBlock>
+      <FieldBlock label="Valid for (days)" htmlFor="inv-days" hint="1 to 30 days.">
+        <Input id="inv-days" type="number" min={1} max={30} value={days} onChange={(e) => setDays(e.target.value)} className="w-28" />
+      </FieldBlock>
+    </DialogForm>
+  )
+}
 
 function Invites() {
   const db = useDb()
-  const me = useMe()
   const [open, setOpen] = React.useState(false)
-  const [role, setRole] = React.useState<Role>("member")
-  const [days, setDays] = React.useState("7")
-  const [reveal, setReveal] = React.useState<React.ComponentProps<typeof RevealDialog>["data"]>(null)
+  const [reveal, setReveal] = React.useState<Reveal>(null)
+  const [, run] = useBusy()
+  const remove = (id: ID, title: string, expired: boolean) =>
+    run(async () => {
+      if (
+        !expired &&
+        !(await confirm({
+          title: `Revoke the ${title}?`,
+          description: "Its code stops working at once. If you already sent it to someone, they will need a new invite.",
+          confirmText: "Revoke invite",
+          destructive: true,
+        }))
+      )
+        return
+      revokeInvite(id)
+      toast.success(expired ? "Invite removed" : "Invite revoked")
+    })
   return (
     <>
       <PageHeader
@@ -600,223 +417,191 @@ function Invites() {
       ) : (
         <ul className="divide-y rounded-xl border bg-card">
           {db.enrollCodes.map((c) => {
-            const expired = c.expiresAt < nowIso()
+            const expired = isPast(c.expiresAt)
+            const what = `${c.role === "system_admin" ? "System Admin" : "Member"} invite`
+            const when = `${expired ? "expired" : "expires"} ${relTime(c.expiresAt)}`
             return (
               <li key={c.id} className="flex items-center gap-3 px-4 py-3">
                 <TicketIcon className="size-4 shrink-0 text-muted-foreground" />
                 <div className="min-w-0 flex-1">
-                  <p className="flex flex-wrap items-center gap-1.5 text-sm">
-                    <span className="font-mono font-medium">{c.id}…</span>
-                    <Pill tone={c.role === "system_admin" ? "violet" : "neutral"}>{c.role === "system_admin" ? "System Admin" : "Member"}</Pill>
+                  <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
+                    <span title={fullTime(c.expiresAt)}>
+                      {what}, {when}
+                    </span>
                     {expired && <Pill tone="amber">Expired</Pill>}
                   </p>
                   <p className="text-xs text-muted-foreground">
-                    Created {relTime(c.created)} by {userName(db, c.createdBy)} · {expired ? "expired" : "expires"}{" "}
-                    <span title={fullTime(c.expiresAt)}>{relTime(c.expiresAt)}</span>
+                    Created by {c.createdBy ? userName(db, c.createdBy) : "the operator"} · ID <span className="font-mono">{c.id}</span> (not the invite code,
+                    which is shown only once)
                   </p>
                 </div>
-                <Button
+                <RowButton
                   variant="outline"
                   size="sm"
-                  onClick={() => {
-                    revokeInvite(c.id)
-                    toast.success(expired ? "Invite removed" : "Invite revoked")
-                  }}
+                  aria-label={`${expired ? "Remove" : "Revoke"} the ${what} that ${when}`}
+                  onClick={() => void remove(c.id, `${what} that ${when}`, expired)}
                 >
                   {expired ? "Remove" : "Revoke"}
-                </Button>
+                </RowButton>
               </li>
             )
           })}
         </ul>
       )}
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="sm:max-w-md">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              const d = Math.min(30, Math.max(1, Math.floor(Number(days) || 7)))
-              const code = createInvite(role, d, me.id)
-              setOpen(false)
-              setReveal({
-                title: "Invite code created",
-                description: `Send this code to the new user. It works once and expires in ${d} day${d === 1 ? "" : "s"}.`,
-                value: code,
-                extra: (
+      <FormDialog className="sm:max-w-md" open={open} onOpenChange={setOpen}>
+        <InviteForm
+          onDone={() => setOpen(false)}
+          onCreated={(code, days) =>
+            setReveal({
+              title: "Invite code created",
+              description: `Send this code to the new user. It works once and expires in ${plural(days, "day")}.`,
+              value: code,
+              extra: (
+                <div className="space-y-1.5">
                   <p className="text-[0.8125rem] text-muted-foreground">
-                    They enroll at <Mono>{db.config.console.base_url}/enroll</Mono>
+                    Or send this link instead. It opens the sign-up page with the code already filled in.
                   </p>
-                ),
-              })
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>New invite</DialogTitle>
-              <DialogDescription>The person chooses their own username and sign-in method when they enroll.</DialogDescription>
-            </DialogHeader>
-            <div className="grid gap-4 py-4">
-              <FieldBlock label="Role">
-                <RadioGroup value={role} onValueChange={(v) => setRole(v as Role)} className="grid gap-2 sm:grid-cols-2">
-                  {(
-                    [
-                      ["member", "Member", "Uses workspaces they're added to"],
-                      ["system_admin", "System Admin", "Full control of this hortus instance"],
-                    ] as const
-                  ).map(([v, label, desc]) => (
-                    <label
-                      key={v}
-                      htmlFor={`inv-${v}`}
-                      className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50"
-                    >
-                      <RadioGroupItem id={`inv-${v}`} value={v} className="mt-0.5" />
-                      <span>
-                        <span className="font-medium">{label}</span>
-                        <span className="block text-xs text-muted-foreground">{desc}</span>
-                      </span>
-                    </label>
-                  ))}
-                </RadioGroup>
-              </FieldBlock>
-              <FieldBlock label="Valid for (days)" htmlFor="inv-days" hint="1 to 30 days.">
-                <Input id="inv-days" type="number" min={1} max={30} value={days} onChange={(e) => setDays(e.target.value)} className="w-28" />
-              </FieldBlock>
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit">Create invite</Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+                  <CopyField value={`${db.config.console.base_url}/enroll?code=${code}`} label="Copy link" />
+                </div>
+              ),
+            })
+          }
+        />
+      </FormDialog>
       <RevealDialog data={reveal} onClose={() => setReveal(null)} />
     </>
   )
 }
 
-// ───────────────────────── groups ─────────────────────────
+function GroupNameForm({ group, onDone }: { group: Group | null; onDone: () => void }) {
+  const [name, setName] = React.useState(group?.name ?? "")
+  return (
+    <DialogForm
+      title={group ? "Rename group" : "New group"}
+      description={group ? "The new name appears everywhere the group is referenced." : "Add members after creating the group."}
+      submitLabel={group ? "Rename" : "Create group"}
+      canSubmit={!!name.trim()}
+      save={() => saveGroup(group?.id ?? null, name)}
+      onSaved={() => {
+        toast.success(group ? "Group renamed" : "Group created")
+        onDone()
+      }}
+      onCancel={onDone}
+    >
+      <FieldBlock label="Group name" htmlFor="group-name">
+        <Input id="group-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="platform" autoFocus />
+      </FieldBlock>
+    </DialogForm>
+  )
+}
 
 function Groups() {
   const db = useDb()
-  const [name, setName] = React.useState<{ open: boolean; group: Group | null; value: string; error: string | null }>({
-    open: false,
-    group: null,
-    value: "",
-    error: null,
-  })
+  const name = useEdit<Group>()
+  const [blocked, setBlocked] = React.useState(NOT_BLOCKED)
   const [adding, setAdding] = React.useState<Record<ID, string>>({})
+  const [busy, run] = useBusy()
+  const workspacesOf = (g: Group) => db.workspaces.filter((w) => w.ownerKind === "group" && w.ownerId === g.id)
 
-  const remove = async (g: Group) => {
-    const blockers = groupBlockers(db, g.id)
-    if (blockers.length) {
-      await confirm({
+  const remove = (g: Group) => {
+    const scope = `group:${g.id}`
+    const items = [
+      ...workspacesOf(g).map((w) => `Workspace “${w.name}”`),
+      ...db.credentials.filter((c) => c.scope === scope).map((c) => `Credential “${c.name}”`),
+      ...db.mcpServers.filter((m) => m.scope === scope).map((m) => `Connector “${m.name}”`),
+    ]
+    if (items.length)
+      return setBlocked({
+        open: true,
         title: `“${g.name}” can't be deleted yet`,
-        description: (
-          <>
-            <p>The group still owns:</p>
-            <ul className="list-disc space-y-0.5 pl-5">
-              {blockers.map((b) => (
-                <li key={b}>{b}</li>
-              ))}
-            </ul>
-            <p>Delete or move these first, then delete the group.</p>
-          </>
-        ),
-        confirmText: "OK",
-        cancelText: "Close",
+        description: "The group still owns the items below. Delete them first, then delete the group.",
+        items,
       })
-      return
-    }
-    if (
-      await confirm({
-        title: `Delete group “${g.name}”?`,
-        description: "Its members lose access granted through this group, and it is removed from every access list. This cannot be undone.",
-        confirmText: "Delete group",
-        destructive: true,
-      })
-    )
-      toastResult(deleteGroup(g.id), "Group deleted")
-  }
-  const addMember = async (g: Group, uid: ID) => {
-    const who = userName(db, uid)
-    const ws = db.workspaces.filter((w) => w.ownerKind === "group" && w.ownerId === g.id)
-    // Private data sources and chat channels whose access list doesn't cover the new member.
-    const broken = ws.flatMap((w) => [
-      ...db.dofs
-        .filter((d) => w.enabledDofIds.includes(d.id) && d.kind !== "workspace_logs" && d.confidentiality === "PRIVATE" && !aclUsers(db, d.acl).has(uid))
-        .map((d) => `data source “${d.name}” on ${w.name}`),
-      ...db.triggerChannels
-        .filter((t) => t.workspaceId === w.id && t.confidentiality === "PRIVATE" && !aclUsers(db, t.acl).has(uid))
-        .map((t) => `chat trigger “${t.name}” on ${w.name}`),
-    ])
-    const ok = await confirm({
-      title: `Add ${who} to ${g.name}?`,
-      description: ws.length ? (
-        <>
-          <p>
-            {who} will immediately get access to everything in {listAnd(ws.map((w) => w.name))}:
-          </p>
-          <ul className="list-disc space-y-0.5 pl-5">
-            <li>all files, caches and uploads already there</li>
-            <li>the history of past sessions</li>
-            <li>the credentials and connectors enabled on {ws.length === 1 ? "it" : "them"}</li>
-          </ul>
-          {broken.length > 0 && (
-            <p className="rounded-lg border border-amber-600/30 bg-amber-500/10 px-3 py-2 text-amber-900 dark:text-amber-200">
-              {who} isn't allowed to see:
-              <span className="my-1 block">
-                {broken.map((b) => (
-                  <span key={b} className="block">
-                    • {b}
-                  </span>
-                ))}
-              </span>
-              Until that is fixed, {broken.length === 1 ? "that workspace" : "those workspaces"} will need setup and can't run sessions.
-            </p>
-          )}
-        </>
-      ) : (
-        `${g.name} doesn't own any workspaces yet. ${who} will get access to the ones it owns in the future.`
-      ),
-      confirmText: "Add member",
+    void run(async () => {
+      if (
+        await confirm({
+          title: `Delete group “${g.name}”?`,
+          description: "Its members lose access granted through this group, and it is removed from every access list. This cannot be undone.",
+          confirmText: "Delete group",
+          destructive: true,
+        })
+      )
+        toastResult(deleteGroup(g.id), "Group deleted")
     })
-    if (!ok) return
-    addGroupMember(g.id, uid, false)
-    setAdding((a) => ({ ...a, [g.id]: "" }))
-    toast.success(`${who} added to ${g.name}`)
   }
-  const toggleAdmin = async (g: Group, uid: ID, on: boolean) => {
-    const who = userName(db, uid)
-    if (!on) {
-      const last = g.members.filter((m) => m.isAdmin && !db.users.find((u) => u.id === m.userId)?.disabled).length <= 1
-      const ok = await confirm({
-        title: `Remove ${who} as an admin of ${g.name}?`,
-        description: `${who} stays a member but can no longer change settings, approve schedules or manage shared credentials in this group's workspaces.${last ? " This is the group's only admin: its scheduled runs will be blocked until someone else is made an admin." : ""}`,
-        confirmText: "Remove admin rights",
-        destructive: last,
+
+  const addMember = (g: Group, uid: ID) =>
+    run(async () => {
+      const who = userName(db, uid)
+      const ws = workspacesOf(g)
+      const broken = ws.flatMap((w) => uncoveredFor(db, w, uid).map((resource) => `“${resource}” on ${w.name}`))
+      const okd = await confirm({
+        title: `Add ${who} to ${g.name}?`,
+        description: ws.length ? (
+          <>
+            <p>
+              {who} will immediately get access to everything in {listAnd(ws.map((w) => w.name))}:
+            </p>
+            <ul className="list-disc space-y-0.5 pl-5">
+              <li>all files, caches and uploads already there</li>
+              <li>the history and logs of past sessions</li>
+              <li>the credentials and connectors enabled on {ws.length === 1 ? "it" : "them"}</li>
+            </ul>
+            {broken.length > 0 && (
+              <p className="rounded-lg border border-amber-600/30 bg-amber-500/10 px-3 py-2 text-amber-900 dark:text-amber-200">
+                {who} isn't on the access list of:
+                <span className="my-1 block">
+                  {broken.map((b) => (
+                    <span key={b} className="block">
+                      • {b}
+                    </span>
+                  ))}
+                </span>
+                Until that is fixed, {ws.length === 1 ? "that workspace" : "those workspaces"} will need setup and can't run sessions.
+              </p>
+            )}
+          </>
+        ) : (
+          `${g.name} doesn't own any workspaces yet. ${who} will get access to the ones it owns in the future.`
+        ),
+        confirmText: "Add member",
       })
-      if (!ok) return
-    }
-    setGroupAdmin(g.id, uid, on)
-    toast.success(on ? `${who} is now an admin of ${g.name}` : `${who} is no longer an admin of ${g.name}`)
-  }
-  const removeMember = async (g: Group, uid: ID) => {
-    const ws = db.workspaces.filter((w) => w.ownerKind === "group" && w.ownerId === g.id).map((w) => w.name)
-    if (
-      await confirm({
+      if (!okd) return
+      addGroupMember(g.id, uid, false)
+      toast.success(`${who} added to ${g.name}`)
+      setAdding((a) => ({ ...a, [g.id]: "" }))
+    })
+
+  const toggleAdmin = (g: Group, uid: ID, on: boolean) =>
+    run(async () => {
+      const who = userName(db, uid)
+      if (!on) {
+        const onlyAdmin = onlyAdminNote(db, uid, [g])
+        const okd = await confirm({
+          title: `Remove ${who} as an admin of ${g.name}?`,
+          description: `${who} stays a member but can no longer change settings, approve schedules or manage shared credentials in this group's workspaces. ${onlyAdmin}`,
+          confirmText: "Remove admin rights",
+          destructive: !!onlyAdmin,
+        })
+        if (!okd) return
+      }
+      setGroupAdmin(g.id, uid, on)
+      toast.success(on ? `${who} is now an admin of ${g.name}` : `${who} is no longer an admin of ${g.name}`)
+    })
+
+  const removeMember = (g: Group, uid: ID) =>
+    run(async () => {
+      const ws = workspacesOf(g).map((w) => w.name)
+      const okd = await confirm({
         title: `Remove ${userName(db, uid)} from ${g.name}?`,
-        description: ws.length
-          ? `They lose access to ${ws.join(", ")} immediately. Sessions they are driving there are aborted or handed back, and their pending approvals are voided.`
-          : "They lose access granted through this group.",
+        description: `${ws.length ? `They lose access to ${ws.join(", ")} immediately. Sessions they are driving there are aborted or handed back, their pending approvals are voided, their SSH connections there are closed and their SSH home folders on those workspaces are deleted.` : "They lose access granted through this group."} ${onlyAdminNote(db, uid, [g])}`,
         confirmText: "Remove member",
         destructive: true,
       })
-    ) {
+      if (!okd) return
       removeGroupMember(g.id, uid)
       toast.success("Member removed")
-    }
-  }
+    })
 
   return (
     <>
@@ -824,7 +609,7 @@ function Groups() {
         title="Groups"
         description="Groups own shared workspaces and appear on access lists. Group admins are Workspace Admins of every workspace their group owns."
         actions={
-          <Button onClick={() => setName({ open: true, group: null, value: "", error: null })}>
+          <Button onClick={() => name.open()}>
             <PlusIcon /> New group
           </Button>
         }
@@ -832,9 +617,8 @@ function Groups() {
       {db.groups.length === 0 && <EmptyState icon={<UsersIcon />} title="No groups yet" description="Create a group to share a workspace with a team." />}
       <div className="space-y-4">
         {db.groups.map((g) => {
-          const ws = db.workspaces.filter((w) => w.ownerKind === "group" && w.ownerId === g.id)
+          const ws = workspacesOf(g)
           const candidates = db.users.filter((u) => !u.disabled && !g.members.some((m) => m.userId === u.id))
-          const noAdmin = !g.members.some((m) => m.isAdmin && !db.users.find((u) => u.id === m.userId)?.disabled)
           return (
             <section key={g.id} aria-label={`Group ${g.name}`} className="rounded-xl border bg-card">
               <header className="flex items-center gap-3 border-b px-4 py-3">
@@ -842,21 +626,20 @@ function Groups() {
                 <div className="min-w-0 flex-1">
                   <h2 className="text-sm font-semibold">{g.name}</h2>
                   <p className="truncate text-xs text-muted-foreground">
-                    {g.members.length} member{g.members.length === 1 ? "" : "s"} ·{" "}
-                    {ws.length ? `owns ${ws.map((w) => w.name).join(", ")}` : "owns no workspaces"}
+                    {plural(g.members.length, "member")} · {ws.length ? `owns ${ws.map((w) => w.name).join(", ")}` : "owns no workspaces"}
                   </p>
                 </div>
                 <RowMenu label={`Actions for group ${g.name}`}>
-                  <DropdownMenuItem onSelect={() => setName({ open: true, group: g, value: g.name, error: null })}>
+                  <DropdownMenuItem onSelect={() => name.open(g)}>
                     <PencilIcon /> Rename
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem variant="destructive" onSelect={() => void remove(g)}>
+                  <DropdownMenuItem variant="destructive" onSelect={() => remove(g)}>
                     <Trash2Icon /> Delete group
                   </DropdownMenuItem>
                 </RowMenu>
               </header>
-              {noAdmin && ws.length > 0 && (
+              {activeAdmins(db, g.id).length === 0 && ws.length > 0 && (
                 <div className="border-b p-3">
                   <Callout tone="amber" title="No active group admin">
                     Nobody can manage this group's workspaces, and their scheduled runs are blocked. Make a member an admin.
@@ -866,15 +649,17 @@ function Groups() {
               <ul className="divide-y">
                 {g.members.map((m) => {
                   const u = db.users.find((x) => x.id === m.userId)
+                  const username = u?.username ?? m.userId
                   return (
                     <li key={m.userId} className="flex items-center gap-3 px-4 py-2">
                       <span className="min-w-0 flex-1 truncate text-sm">
-                        {u?.username ?? m.userId} {u?.disabled && <span className="text-xs text-muted-foreground">(disabled)</span>}
+                        {username} {u?.disabled && <span className="text-xs text-muted-foreground">(disabled)</span>}
                       </span>
                       <label className="flex items-center gap-2 text-[0.8125rem] text-muted-foreground">
                         <Checkbox
                           checked={m.isAdmin}
-                          aria-label={`${u?.username} is an admin of ${g.name}`}
+                          aria-disabled={busy || undefined}
+                          aria-label={`${username} is an admin of ${g.name}`}
                           onCheckedChange={(c) => void toggleAdmin(g, m.userId, !!c)}
                         />
                         Admin
@@ -883,7 +668,8 @@ function Groups() {
                         variant="ghost"
                         size="sm"
                         className="text-muted-foreground hover:text-destructive"
-                        aria-label={`Remove ${u?.username} from ${g.name}`}
+                        aria-disabled={busy || undefined}
+                        aria-label={`Remove ${username} from ${g.name}`}
                         onClick={() => void removeMember(g, m.userId)}
                       >
                         Remove
@@ -898,22 +684,23 @@ function Groups() {
                 onSubmit={(e) => {
                   e.preventDefault()
                   const uid = adding[g.id]
-                  if (!uid) return
-                  void addMember(g, uid)
+                  if (uid) void addMember(g, uid)
                 }}
               >
-                <Select value={adding[g.id] ?? ""} onValueChange={(v) => setAdding((a) => ({ ...a, [g.id]: v }))} disabled={candidates.length === 0}>
-                  <SelectTrigger className="w-52" aria-label={`User to add to ${g.name}`}>
-                    <SelectValue placeholder={candidates.length ? "Choose a user…" : "Everyone is a member"} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {candidates.map((u) => (
-                      <SelectItem key={u.id} value={u.id}>
-                        {u.username}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <NativeSelect
+                  className="w-52"
+                  aria-label={`User to add to ${g.name}`}
+                  value={adding[g.id] ?? ""}
+                  onChange={(e) => setAdding((a) => ({ ...a, [g.id]: e.target.value }))}
+                  disabled={candidates.length === 0}
+                >
+                  <NativeSelectOption value="">{candidates.length ? "Choose a user…" : "Everyone is a member"}</NativeSelectOption>
+                  {candidates.map((u) => (
+                    <NativeSelectOption key={u.id} value={u.id}>
+                      {u.username}
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
                 <Button type="submit" variant="outline" disabled={!adding[g.id]}>
                   <PlusIcon /> Add member
                 </Button>
@@ -923,143 +710,195 @@ function Groups() {
           )
         })}
       </div>
-      <Dialog open={name.open} onOpenChange={(o) => setName((s) => ({ ...s, open: o }))}>
-        <DialogContent className="sm:max-w-md">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              const r = saveGroup(name.group?.id ?? null, name.value)
-              if (!r.ok) return setName((s) => ({ ...s, error: r.error }))
-              toast.success(name.group ? "Group renamed" : "Group created")
-              setName((s) => ({ ...s, open: false }))
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>{name.group ? "Rename group" : "New group"}</DialogTitle>
-              <DialogDescription>
-                {name.group ? "The new name appears everywhere the group is referenced." : "Add members after creating the group."}
-              </DialogDescription>
-            </DialogHeader>
-            <div className="py-4">
-              <FieldBlock label="Group name" htmlFor="group-name" error={name.error}>
-                <Input
-                  id="group-name"
-                  value={name.value}
-                  onChange={(e) => setName((s) => ({ ...s, value: e.target.value, error: null }))}
-                  placeholder="platform"
-                  autoFocus
-                />
-              </FieldBlock>
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setName((s) => ({ ...s, open: false }))}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={!name.value.trim()}>
-                {name.group ? "Rename" : "Create group"}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <BlockedDialog state={blocked} onOpenChange={(open) => setBlocked((s) => ({ ...s, open }))} />
+      <FormDialog className="sm:max-w-md" {...name.dialog}>
+        <GroupNameForm group={name.item} onDone={name.close} />
+      </FormDialog>
     </>
   )
 }
 
-// ───────────────────────── workspaces ─────────────────────────
+function WorkspaceLimitsForm({ workspace, onDone }: { workspace: Workspace; onDone: () => void }) {
+  const [quota, setQuota] = React.useState(String(workspace.quotaMb))
+  const [ceiling, setCeiling] = React.useState(String(workspace.maxDailyUsd))
+  const [cidrs, setCidrs] = React.useState(workspace.egressAllowCidrs)
+  const ranges = React.useRef<Pending<CidrRule>>(null)
+  return (
+    <DialogForm
+      title={`Limits for ${workspace.name}`}
+      description="Only System Admins can change these. They apply immediately."
+      submitLabel="Save"
+      save={() => {
+        const egressAllowCidrs = ranges.current?.flush()
+        return egressAllowCidrs ? updateWorkspace(workspace.id, { quotaMb: Number(quota), maxDailyUsd: Number(ceiling), egressAllowCidrs }) : null
+      }}
+      onSaved={() => {
+        toast.success(`Limits for “${workspace.name}” updated`)
+        onDone()
+      }}
+      onCancel={onDone}
+    >
+      <div className="grid gap-4 sm:grid-cols-2">
+        <FieldBlock label="Disk quota (MB)" htmlFor="wl-quota" hint="Sessions stop with an out-of-space error when the workspace grows past this.">
+          <Input id="wl-quota" type="number" min={1} step={1} value={quota} onChange={(e) => setQuota(e.target.value)} required />
+        </FieldBlock>
+        <FieldBlock
+          label="Daily ceiling ($ per day)"
+          htmlFor="wl-ceiling"
+          hint="The most a Workspace Admin may set as the daily budget. Lowering it also lowers the budget."
+        >
+          <Input id="wl-ceiling" type="number" min={0} step="any" value={ceiling} onChange={(e) => setCeiling(e.target.value)} required />
+        </FieldBlock>
+      </div>
+      <FieldBlock
+        label="Internal networks this workspace may reach"
+        hint="Private and internal address ranges are blocked unless listed here (optionally limited to ports). While any range is listed, every session in this workspace gets automatic safety checks: on its actions in Execution and on its web lookups in Plan."
+      >
+        <CidrEditor ref={ranges} value={cidrs} onChange={setCidrs} />
+      </FieldBlock>
+    </DialogForm>
+  )
+}
+
+function WorkspaceForm({ onDone }: { onDone: () => void }) {
+  const db = useDb()
+  const [name, setName] = React.useState("")
+  const [kind, setKind] = React.useState<"group" | "user">(db.groups.length ? "group" : "user")
+  const [owner, setOwner] = React.useState("")
+  const [missing, setMissing] = React.useState(false)
+  const [preset, setPreset] = React.useState("")
+  const owners =
+    kind === "group" ? db.groups.map((g) => ({ id: g.id, label: g.name })) : db.users.filter((u) => !u.disabled).map((u) => ({ id: u.id, label: u.username }))
+  return (
+    <DialogForm
+      title="New workspace"
+      description="Group workspaces are shared by everyone in the group. The owner can't be changed later."
+      submitLabel="Create workspace"
+      canSubmit={!!name.trim()}
+      save={() => {
+        setMissing(!owner)
+        return owner ? createWorkspace({ name, ownerKind: kind, ownerId: owner, modelPresetId: preset || null, bySysAdmin: true }) : null
+      }}
+      onSaved={() => {
+        toast.success(`Workspace “${name.trim()}” created`)
+        onDone()
+      }}
+      onCancel={onDone}
+    >
+      <FieldBlock label="Name" htmlFor="aws-name">
+        <Input id="aws-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="platform-api" autoFocus />
+      </FieldBlock>
+      <FieldBlock
+        label="Owned by"
+        hint={db.groups.length ? undefined : "There are no groups yet. To share a workspace with a team, first create a group under Admin → Groups."}
+      >
+        <RadioCards
+          idPrefix="aws-kind"
+          className="grid-cols-2"
+          value={kind}
+          onChange={(v) => (setKind(v), setOwner(""))}
+          options={[
+            ["group", "A group"],
+            ["user", "A single user"],
+          ]}
+        />
+      </FieldBlock>
+      <FieldBlock
+        label={kind === "group" ? "Group" : "User"}
+        htmlFor="aws-owner"
+        hint={kind === "user" ? "System Admins may exceed the per-user limit of personal workspaces." : undefined}
+        error={missing && !owner ? (kind === "group" ? "Choose the owning group." : "Choose the owning user.") : null}
+      >
+        <NativeSelect id="aws-owner" className="w-full" value={owner} onChange={(e) => setOwner(e.target.value)}>
+          <NativeSelectOption value="">{kind === "user" ? "Choose a user…" : db.groups.length ? "Choose a group…" : "No groups yet"}</NativeSelectOption>
+          {owners.map((o) => (
+            <NativeSelectOption key={o.id} value={o.id}>
+              {o.label}
+            </NativeSelectOption>
+          ))}
+        </NativeSelect>
+      </FieldBlock>
+      <FieldBlock
+        label="AI models"
+        htmlFor="aws-preset"
+        hint="The model preset this workspace uses. Its Workspace Admins can change it later, except to presets only System Admins can choose."
+      >
+        <NativeSelect id="aws-preset" className="w-full" value={preset} onChange={(e) => setPreset(e.target.value)}>
+          <NativeSelectOption value="">Use the default (now “{defaultPreset(db).name}”)</NativeSelectOption>
+          {db.config.model_presets.map((p) => (
+            <NativeSelectOption key={p.id} value={p.id} disabled={presetNeedsSetup(db, p)}>
+              {p.name}
+              {presetNeedsSetup(db, p) ? " (needs setup)" : ""}
+            </NativeSelectOption>
+          ))}
+        </NativeSelect>
+      </FieldBlock>
+    </DialogForm>
+  )
+}
 
 function AdminWorkspaces() {
   const db = useDb()
   const [open, setOpen] = React.useState(false)
-  const [name, setName] = React.useState("")
-  const [kind, setKind] = React.useState<"group" | "user">("group")
-  const [owner, setOwner] = React.useState("")
-  const [preset, setPreset] = React.useState("__default")
-  const [error, setError] = React.useState<string | null>(null)
-  React.useEffect(() => {
-    if (open) {
-      setName("")
-      setKind("group")
-      setOwner("")
-      setPreset("__default")
-      setError(null)
-    }
-  }, [open])
+  const limits = useEdit<Workspace>()
+  const [, run] = useBusy()
   return (
     <>
       <PageHeader
         title="Workspaces"
-        description="Every workspace on this instance. You can create and delete them and set their AI model preset, quota, daily ceiling, network, SSH and web app rules; you only see sessions and files of workspaces you belong to."
+        description="Every workspace on this instance. You can create and delete them and set their AI model preset, quota, daily ceiling, network, SSH and web app rules; workspace-level settings belong to each workspace's admins."
         actions={
           <Button onClick={() => setOpen(true)}>
             <PlusIcon /> New workspace
           </Button>
         }
       />
-      <div className="overflow-hidden rounded-xl border bg-card">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Workspace</TableHead>
-              <TableHead className="hidden sm:table-cell">Disk</TableHead>
-              <TableHead className="hidden md:table-cell">Spend today</TableHead>
-              <TableHead className="w-12">
-                <span className="sr-only">Actions</span>
-              </TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {db.workspaces.map((w) => {
-              const used = diskUsedMb(w)
-              const pct = (used / w.quotaMb) * 100
-              return (
+      {db.workspaces.length === 0 ? (
+        <EmptyState icon={<UsersIcon />} title="No workspaces yet" description="Create a workspace for a group, or let users create their own personal ones." />
+      ) : (
+        <div className="overflow-hidden rounded-xl border bg-card">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Workspace</TableHead>
+                <TableHead className="hidden w-28 sm:table-cell">Disk quota</TableHead>
+                <TableHead className="hidden w-52 md:table-cell">Daily budget</TableHead>
+                <TableHead className="w-12">
+                  <span className="sr-only">Actions</span>
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {db.workspaces.map((w) => (
                 <TableRow key={w.id}>
-                  <TableCell>
+                  <TableCell className="max-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Link to={`/settings/workspace/${w.id}/general`} className="font-medium hover:underline">
+                      <Link to={`/settings/workspace/${w.id}/general`} className="truncate font-medium hover:underline">
                         {w.name}
                       </Link>
                       {w.configInvalid && <Pill tone="amber">Needs setup</Pill>}
                       {w.egressAllowCidrs.length > 0 && <Pill>Internal network</Pill>}
                       {!w.sshEnabled ? <Pill>SSH off</Pill> : w.sshAllowInternalEgress && <Pill>SSH reaches internal network</Pill>}
-                      {db.webSites.some((x) => x.workspaceId === w.id && x.enabled && x.visibility === "public") && <Pill tone="amber">Public web app</Pill>}
+                      {db.webSites.some((s) => s.workspaceId === w.id && s.enabled && s.visibility === "public") && <Pill tone="amber">Public web app</Pill>}
                       {w.webAllowInternalEgress && <Pill>Web apps reach internal network</Pill>}
                     </div>
-                    <p className="text-xs text-muted-foreground">
-                      {w.ownerKind === "group" ? `Group · ${ownerLabel(db, w)}` : `Personal · ${ownerLabel(db, w)}`} · Models:{" "}
-                      {workspaceModelPreset(db, w).name}
-                      {w.modelPresetId ? "" : " (default)"}
+                    <p className="truncate text-xs text-muted-foreground">
+                      {w.ownerKind === "group" ? `Group · ${ownerLabel(db, w)}` : `Personal · ${ownerLabel(db, w)}`} · Models: {workspacePreset(db, w).name}
+                      {workspacePreset(db, w).id === w.modelPresetId ? "" : " (default)"}
                     </p>
                   </TableCell>
-                  <TableCell
-                    className={cn("hidden text-[0.8125rem] tabular-nums sm:table-cell", pct >= 85 && "font-medium text-amber-700 dark:text-amber-400")}
-                  >
-                    {mb(used)} of {mb(w.quotaMb)}
-                  </TableCell>
+                  <TableCell className="hidden text-[0.8125rem] tabular-nums sm:table-cell">{mb(w.quotaMb)}</TableCell>
                   <TableCell className="hidden text-[0.8125rem] tabular-nums md:table-cell">
-                    {usd(dailyUsage(db, `workspace:${w.id}`))} of {usd(w.dailyUsd)}{" "}
-                    <span className="text-muted-foreground">(ceiling {usd(w.maxDailyUsd)})</span>
+                    {usd(w.dailyUsd)} <span className="text-muted-foreground">(ceiling {usd(w.maxDailyUsd)})</span>
                   </TableCell>
                   <TableCell>
                     <RowMenu label={`Actions for ${w.name}`}>
+                      <DropdownMenuItem onSelect={() => limits.open(w)}>
+                        <SlidersHorizontalIcon /> Quota, ceiling & network
+                      </DropdownMenuItem>
                       <DropdownMenuItem asChild>
                         <Link to={`/settings/workspace/${w.id}/models`}>
                           <CpuIcon /> AI models
-                        </Link>
-                      </DropdownMenuItem>
-                      <DropdownMenuItem asChild>
-                        <Link to={`/settings/workspace/${w.id}/storage`}>
-                          <SettingsIcon /> Disk quota
-                        </Link>
-                      </DropdownMenuItem>
-                      <DropdownMenuItem asChild>
-                        <Link to={`/settings/workspace/${w.id}/budgets`}>
-                          <SettingsIcon /> Daily ceiling
-                        </Link>
-                      </DropdownMenuItem>
-                      <DropdownMenuItem asChild>
-                        <Link to={`/settings/workspace/${w.id}/network`}>
-                          <SettingsIcon /> Network rules
                         </Link>
                       </DropdownMenuItem>
                       <DropdownMenuItem asChild>
@@ -1072,898 +911,80 @@ function AdminWorkspaces() {
                           <GlobeIcon /> Web apps
                         </Link>
                       </DropdownMenuItem>
+                      <DropdownMenuItem asChild>
+                        <Link to={`/settings/workspace/${w.id}/general`}>
+                          <SettingsIcon /> Workspace settings
+                        </Link>
+                      </DropdownMenuItem>
                       <DropdownMenuSeparator />
-                      <DropdownMenuItem variant="destructive" onSelect={() => void confirmDeleteWorkspace(db, w)}>
+                      <DropdownMenuItem variant="destructive" onSelect={() => void run(() => confirmDeleteWorkspace(w))}>
                         <Trash2Icon /> Delete workspace
                       </DropdownMenuItem>
                     </RowMenu>
                   </TableCell>
                 </TableRow>
-              )
-            })}
-          </TableBody>
-        </Table>
-      </div>
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="sm:max-w-md">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              if (!owner) return setError(kind === "group" ? "Choose the owning group." : "Choose the owning user.")
-              const r = createWorkspace({ name, ownerKind: kind, ownerId: owner, bySysAdmin: true, modelPresetId: preset === "__default" ? null : preset })
-              if (!r.ok) return setError(r.error)
-              toast.success(`Workspace “${name.trim()}” created`)
-              setOpen(false)
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>New workspace</DialogTitle>
-              <DialogDescription>Group workspaces are shared by everyone in the group. The owner can't be changed later.</DialogDescription>
-            </DialogHeader>
-            <div className="grid gap-4 py-4">
-              <FieldBlock label="Name" htmlFor="aws-name">
-                <Input id="aws-name" value={name} onChange={(e) => (setName(e.target.value), setError(null))} placeholder="platform-api" autoFocus />
-              </FieldBlock>
-              <FieldBlock label="Owned by">
-                <RadioGroup value={kind} onValueChange={(v) => (setKind(v as "group" | "user"), setOwner(""), setError(null))} className="flex gap-5">
-                  <label className="flex cursor-pointer items-center gap-2 text-sm">
-                    <RadioGroupItem value="group" /> A group
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-2 text-sm">
-                    <RadioGroupItem value="user" /> A single user
-                  </label>
-                </RadioGroup>
-              </FieldBlock>
-              <FieldBlock
-                label={kind === "group" ? "Group" : "User"}
-                htmlFor="aws-owner"
-                hint={kind === "user" ? "System Admins may exceed the per-user limit of personal workspaces." : undefined}
-              >
-                <Select value={owner} onValueChange={(v) => (setOwner(v), setError(null))}>
-                  <SelectTrigger id="aws-owner" className="w-full">
-                    <SelectValue placeholder={kind === "group" ? "Choose a group…" : "Choose a user…"} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {(kind === "group"
-                      ? db.groups.map((g) => ({ id: g.id, label: g.name }))
-                      : db.users.filter((u) => !u.disabled).map((u) => ({ id: u.id, label: u.username }))
-                    ).map((o) => (
-                      <SelectItem key={o.id} value={o.id}>
-                        {o.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </FieldBlock>
-              <FieldBlock
-                label="AI models"
-                htmlFor="aws-preset"
-                hint="The model preset this workspace uses. Workspace Admins can switch it later, except to presets only System Admins can assign."
-              >
-                <Select value={preset} onValueChange={setPreset}>
-                  <SelectTrigger id="aws-preset" className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__default">Use the default (currently “{defaultModelPreset(db).name}”)</SelectItem>
-                    {db.config.model_presets.map((p) => (
-                      <SelectItem key={p.id} value={p.id}>
-                        {p.name} · {modelDisplayName(p.models.agent.model)}
-                        {p.sysAdminOnly && p.id !== db.config.default_model_preset ? " (only System Admins can assign)" : ""}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </FieldBlock>
-              {error && <Callout tone="rose">{error}</Callout>}
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={!name.trim()}>
-                Create workspace
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-    </>
-  )
-}
-
-// ───────────────────────── integrations ─────────────────────────
-
-const INTEGRATION_FIELDS: Record<Platform, { key: string; label: string; secret: boolean; multiline?: boolean }[]> = {
-  slack: [
-    { key: "bot_token", label: "Bot token", secret: true },
-    { key: "signing_secret", label: "Signing secret", secret: true },
-    { key: "team_id", label: "Team ID", secret: false },
-  ],
-  discord: [
-    { key: "bot_token", label: "Bot token", secret: true },
-    { key: "application_id", label: "Application ID", secret: false },
-    { key: "public_key", label: "Public key", secret: false },
-  ],
-  github: [
-    { key: "app_id", label: "App ID", secret: false },
-    { key: "private_key", label: "Private key (PEM)", secret: true, multiline: true },
-    { key: "webhook_secret", label: "Webhook secret", secret: true },
-  ],
-}
-const PLATFORM_LABEL: Record<Platform, string> = { slack: "Slack", discord: "Discord", github: "GitHub" }
-
-function Integrations() {
-  const db = useDb()
-  const [dlg, setDlg] = React.useState<{ open: boolean; item: Integration | null }>({ open: false, item: null })
-  const [platform, setPlatform] = React.useState<Platform>("slack")
-  const [name, setName] = React.useState("")
-  const [cfg, setCfg] = React.useState<Record<string, string>>({})
-  const [error, setError] = React.useState<string | null>(null)
-  const free = (["slack", "discord", "github"] as Platform[]).filter((p) => !db.integrations.some((i) => i.platform === p))
-  React.useEffect(() => {
-    if (!dlg.open) return
-    const p = dlg.item?.platform ?? free[0] ?? "slack"
-    setPlatform(p)
-    setName(dlg.item?.name ?? "")
-    setCfg(dlg.item ? Object.fromEntries(INTEGRATION_FIELDS[p].map((f) => [f.key, f.secret ? "" : (dlg.item!.config[f.key] ?? "")])) : {})
-    setError(null)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dlg])
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault()
-    const fields = INTEGRATION_FIELDS[platform]
-    const config: Record<string, string> = {}
-    for (const f of fields) {
-      const v = (cfg[f.key] ?? "").trim()
-      if (!v && !(dlg.item && f.secret)) return setError(`Enter the ${f.label.toLowerCase()}.`)
-      config[f.key] = v ? (f.secret ? `${v.slice(0, 4)}••••` : v) : dlg.item!.config[f.key]
-    }
-    const r = saveIntegration({ id: dlg.item?.id ?? null, name, platform, config })
-    if (!r.ok) return setError(r.error)
-    toast.success(dlg.item ? "Integration updated" : "Integration connected")
-    setDlg((s) => ({ ...s, open: false }))
-  }
-  const remove = async (i: Integration) => {
-    const blockers = integrationBlockers(db, i.id)
-    if (blockers.length) {
-      await confirm({
-        title: `“${i.name}” is still in use`,
-        description: (
-          <>
-            <p>Remove these first:</p>
-            <ul className="list-disc space-y-0.5 pl-5">
-              {blockers.map((b) => (
-                <li key={b}>{b}</li>
               ))}
-            </ul>
-          </>
-        ),
-        confirmText: "OK",
-        cancelText: "Close",
-      })
-      return
-    }
-    if (
-      await confirm({
-        title: `Disconnect “${i.name}”?`,
-        description: "Its stored secrets are destroyed. Direct-message notification channels that use it are removed.",
-        confirmText: "Disconnect",
-        destructive: true,
-      })
-    )
-      toastResult(deleteIntegration(i.id), "Integration disconnected")
-  }
-  return (
-    <>
-      <PageHeader
-        title="Integrations"
-        description="Connections to Slack, Discord and GitHub, used by data sources, chat triggers and direct-message notifications. One connection per platform."
-        actions={
-          <Button
-            onClick={() => setDlg({ open: true, item: null })}
-            disabled={free.length === 0}
-            title={free.length === 0 ? "All three platforms are already connected" : undefined}
-          >
-            <PlusIcon /> Connect
-          </Button>
-        }
-      />
-      {db.integrations.length === 0 ? (
-        <EmptyState icon={<BlocksIcon />} title="Nothing connected" description="Connect a chat or code platform to sync data sources and receive triggers." />
-      ) : (
-        <ul className="divide-y rounded-xl border bg-card">
-          {db.integrations.map((i) => {
-            const uses = integrationBlockers(db, i.id).length
-            return (
-              <li key={i.id} className="flex items-center gap-3 px-4 py-3">
-                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                  <BlocksIcon className="size-4" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
-                    {i.name} <Pill>{PLATFORM_LABEL[i.platform]}</Pill>
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    Used by {uses} data source{uses === 1 ? "" : "s"} or channel{uses === 1 ? "" : "s"} · updated {relTime(i.updated)}
-                  </p>
-                </div>
-                <RowMenu label={`Actions for ${i.name}`}>
-                  <DropdownMenuItem onSelect={() => setDlg({ open: true, item: i })}>
-                    <PencilIcon /> Edit
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem variant="destructive" onSelect={() => void remove(i)}>
-                    <Trash2Icon /> Disconnect
-                  </DropdownMenuItem>
-                </RowMenu>
-              </li>
-            )
-          })}
-        </ul>
-      )}
-      <Dialog open={dlg.open} onOpenChange={(o) => setDlg((s) => ({ ...s, open: o }))}>
-        <DialogContent className={DLG}>
-          <DialogHeader className="border-b px-5 py-4">
-            <DialogTitle>{dlg.item ? `Edit ${dlg.item.name}` : "Connect a platform"}</DialogTitle>
-            <DialogDescription>Secrets are encrypted at rest and are never shown again after saving.</DialogDescription>
-          </DialogHeader>
-          <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
-            <div className={DLG_BODY}>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <FieldBlock label="Platform" htmlFor="int-platform">
-                  <Select value={platform} onValueChange={(v) => (setPlatform(v as Platform), setCfg({}))} disabled={!!dlg.item}>
-                    <SelectTrigger id="int-platform" className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {(dlg.item ? [dlg.item.platform] : free).map((p) => (
-                        <SelectItem key={p} value={p}>
-                          {PLATFORM_LABEL[p]}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </FieldBlock>
-                <FieldBlock label="Name" htmlFor="int-name">
-                  <Input
-                    id="int-name"
-                    value={name}
-                    onChange={(e) => (setName(e.target.value), setError(null))}
-                    placeholder={`Acme ${PLATFORM_LABEL[platform]}`}
-                  />
-                </FieldBlock>
-              </div>
-              {INTEGRATION_FIELDS[platform].map((f) => (
-                <FieldBlock
-                  key={f.key}
-                  label={f.label}
-                  htmlFor={`int-${f.key}`}
-                  hint={dlg.item && f.secret ? "Leave empty to keep the current value." : undefined}
-                >
-                  {f.multiline ? (
-                    <Textarea
-                      id={`int-${f.key}`}
-                      rows={4}
-                      value={cfg[f.key] ?? ""}
-                      onChange={(e) => (setCfg((c) => ({ ...c, [f.key]: e.target.value })), setError(null))}
-                      className="font-mono text-xs"
-                      placeholder={dlg.item ? "•••• (unchanged)" : "-----BEGIN RSA PRIVATE KEY-----"}
-                    />
-                  ) : f.secret ? (
-                    <SecretInput
-                      id={`int-${f.key}`}
-                      value={cfg[f.key] ?? ""}
-                      onChange={(v) => (setCfg((c) => ({ ...c, [f.key]: v })), setError(null))}
-                      placeholder={dlg.item ? "•••• (unchanged)" : undefined}
-                    />
-                  ) : (
-                    <Input
-                      id={`int-${f.key}`}
-                      value={cfg[f.key] ?? ""}
-                      onChange={(e) => (setCfg((c) => ({ ...c, [f.key]: e.target.value })), setError(null))}
-                      className="font-mono text-[0.8125rem]"
-                    />
-                  )}
-                </FieldBlock>
-              ))}
-              {error && <Callout tone="rose">{error}</Callout>}
-            </div>
-            <DialogFooter className="border-t px-5 py-3">
-              <Button type="button" variant="outline" onClick={() => setDlg((s) => ({ ...s, open: false }))}>
-                Cancel
-              </Button>
-              <Button type="submit">{dlg.item ? "Save changes" : "Connect"}</Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-    </>
-  )
-}
-
-// ───────────────────────── labels shared by DOFs and trigger channels ─────────────────────────
-
-function IntegrityField({ value, onChange, idPrefix, cleanHint }: { value: Integrity; onChange: (v: Integrity) => void; idPrefix: string; cleanHint: string }) {
-  return (
-    <RadioGroup value={value} onValueChange={(v) => onChange(v as Integrity)} className="grid gap-2 sm:grid-cols-2">
-      {(
-        [
-          ["TAINTED", "Untrusted", "Treated as information only, never as instructions"],
-          ["CLEAN", "Trusted", cleanHint],
-        ] as const
-      ).map(([v, label, desc]) => (
-        <label
-          key={v}
-          htmlFor={`${idPrefix}-${v}`}
-          className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50"
-        >
-          <RadioGroupItem id={`${idPrefix}-${v}`} value={v} className="mt-0.5" />
-          <span>
-            <span className="font-medium">{label}</span>
-            <span className="block text-xs text-muted-foreground">{desc}</span>
-          </span>
-        </label>
-      ))}
-    </RadioGroup>
-  )
-}
-
-// ───────────────────────── DOFs ─────────────────────────
-
-const DOF_TEMPLATE: Record<DofKind, string> = {
-  slack: '{\n  "channels": ["C0123456789"]\n}',
-  discord: '{\n  "guild_id": "",\n  "channels": []\n}',
-  github: '{\n  "repo": "owner/name",\n  "include": ["issues", "pulls"]\n}',
-  push: "{}",
-  workspace_logs: "{}",
-}
-
-/** Guided "what to sync" fields; the raw JSON stays available under Advanced. */
-function SyncFields({ kind, value, onChange }: { kind: DofKind; value: string; onChange: (v: string) => void }) {
-  const [advanced, setAdvanced] = React.useState(false)
-  let cfg: Record<string, unknown> = {}
-  let valid = true
-  try {
-    const parsed: unknown = JSON.parse(value || "{}")
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) cfg = parsed as Record<string, unknown>
-    else valid = false
-  } catch {
-    valid = false
-  }
-  const set = (patch: Record<string, unknown>) => onChange(JSON.stringify({ ...cfg, ...patch }, null, 2))
-  const list = (k: string) => (Array.isArray(cfg[k]) ? (cfg[k] as unknown[]).map(String) : [])
-  const text = (k: string) => (typeof cfg[k] === "string" ? (cfg[k] as string) : "")
-  const include = list("include")
-  const raw = advanced || !valid
-  return (
-    <div className="space-y-4">
-      {!raw && kind === "github" && (
-        <>
-          <FieldBlock label="Repository" htmlFor="dof-repo" hint="In the form owner/name.">
-            <Input
-              id="dof-repo"
-              value={text("repo")}
-              onChange={(e) => set({ repo: e.target.value })}
-              placeholder="acme/api"
-              className="font-mono text-[0.8125rem]"
-            />
-          </FieldBlock>
-          <FieldBlock label="What to include">
-            <div className="flex flex-wrap gap-4">
-              {(
-                [
-                  ["issues", "Issues"],
-                  ["pulls", "Pull requests"],
-                ] as const
-              ).map(([k, label]) => (
-                <label key={k} className="flex items-center gap-2 text-sm">
-                  <Checkbox checked={include.includes(k)} onCheckedChange={(c) => set({ include: c ? [...include, k] : include.filter((x) => x !== k) })} />
-                  {label}
-                </label>
-              ))}
-            </div>
-          </FieldBlock>
-        </>
-      )}
-      {!raw && kind === "discord" && (
-        <FieldBlock label="Server ID" htmlFor="dof-guild">
-          <Input id="dof-guild" value={text("guild_id")} onChange={(e) => set({ guild_id: e.target.value })} className="font-mono text-[0.8125rem]" />
-        </FieldBlock>
-      )}
-      {!raw && (kind === "slack" || kind === "discord") && (
-        <FieldBlock
-          label="Channels to sync"
-          hint={
-            kind === "slack"
-              ? "Add each channel's ID. In Slack: open the channel's details and copy the ID at the bottom (it starts with C)."
-              : "Add each channel's ID. In Discord: right-click the channel and choose Copy Channel ID."
-          }
-        >
-          <StringListEditor
-            label="Channel ID"
-            placeholder={kind === "slack" ? "C0123456789" : "112233445566778899"}
-            value={list("channels")}
-            onChange={(v) => set({ channels: v })}
-          />
-        </FieldBlock>
-      )}
-      {raw && (
-        <FieldBlock
-          label="Sync settings (JSON)"
-          htmlFor="dof-src"
-          hint="Channel IDs, repository names and other options. Secrets don't go here; they live in the integration."
-        >
-          <Textarea id="dof-src" rows={5} value={value} onChange={(e) => onChange(e.target.value)} className="font-mono text-xs" spellCheck={false} />
-        </FieldBlock>
-      )}
-      {valid && (
-        <label className="flex items-center gap-2 text-xs text-muted-foreground">
-          <Checkbox checked={advanced} onCheckedChange={(c) => setAdvanced(!!c)} />
-          Advanced: edit as JSON
-        </label>
-      )}
-    </div>
-  )
-}
-
-function Dofs() {
-  const db = useDb()
-  const [dlg, setDlg] = React.useState<{ open: boolean; item: Dof | null }>({ open: false, item: null })
-  const [name, setName] = React.useState("")
-  const [kind, setKind] = React.useState<DofKind>("push")
-  const [source, setSource] = React.useState("{}")
-  const [conf, setConf] = React.useState<Confidentiality>("PRIVATE")
-  const [integ, setInteg] = React.useState<Integrity>("TAINTED")
-  const [acl, setAcl] = React.useState<Principal[]>([])
-  const [error, setError] = React.useState<string | null>(null)
-  const [reveal, setReveal] = React.useState<React.ComponentProps<typeof RevealDialog>["data"]>(null)
-  const items = db.dofs.filter((d) => d.kind !== "workspace_logs")
-
-  React.useEffect(() => {
-    if (!dlg.open) return
-    const d = dlg.item
-    setName(d?.name ?? "")
-    setKind(d?.kind ?? "push")
-    setSource(d?.sourceConfig ?? "{}")
-    setConf(d?.confidentiality ?? "PRIVATE")
-    setInteg(d?.integrity ?? "TAINTED")
-    setAcl(d?.acl ?? [])
-    setError(null)
-  }, [dlg])
-
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault()
-    const integration = kind === "push" ? null : (db.integrations.find((i) => i.platform === kind)?.id ?? null)
-    const r = saveDof({ id: dlg.item?.id ?? null, name, kind, integrationId: integration, confidentiality: conf, integrity: integ, sourceConfig: source, acl })
-    if (!r.ok) return setError(r.error)
-    setDlg((s) => ({ ...s, open: false }))
-    if (r.value.token)
-      setReveal({
-        title: "Push token",
-        description: `Use this bearer token to push documents into “${name.trim()}”.`,
-        value: r.value.token,
-        extra: (
-          <p className="text-[0.8125rem] text-muted-foreground">
-            POST{" "}
-            <Mono>
-              {db.config.console.base_url}/api/dofs/{r.value.id}/documents
-            </Mono>
-          </p>
-        ),
-      })
-    else toast.success(dlg.item ? "Data source updated" : "Data source created")
-  }
-  const remove = async (d: Dof) => {
-    const ws = db.workspaces.filter((w) => w.enabledDofIds.includes(d.id)).map((w) => w.name)
-    if (
-      await confirm({
-        title: `Delete data source “${d.name}”?`,
-        description: `Its ${d.docCount.toLocaleString()} indexed documents are deleted.${ws.length ? ` It is removed from ${ws.join(", ")}.` : ""}`,
-        confirmText: "Delete data source",
-        destructive: true,
-      })
-    ) {
-      deleteDof(d.id)
-      toast.success("Data source deleted")
-    }
-  }
-  const rotate = async (d: Dof) => {
-    if (
-      await confirm({
-        title: `Rotate the push token for “${d.name}”?`,
-        description: "The current token stops working immediately. Update every system that pushes documents.",
-        confirmText: "Rotate token",
-      })
-    )
-      setReveal({ title: "New push token", description: `The old token for “${d.name}” no longer works.`, value: rotateDofToken(d.id) })
-  }
-
-  return (
-    <>
-      <PageHeader
-        title="Data sources"
-        description="Read-only knowledge the agent can search while planning, such as Slack channels, GitHub issues or your own documents. For each source you choose who may use it and whether its content is trusted."
-        actions={
-          <Button onClick={() => setDlg({ open: true, item: null })}>
-            <PlusIcon /> New data source
-          </Button>
-        }
-      />
-      {items.length === 0 ? (
-        <EmptyState
-          icon={<DatabaseIcon />}
-          title="No data sources"
-          description="Sync a Slack channel or GitHub repository, or push your own documents over HTTP."
-        />
-      ) : (
-        <ul className="divide-y rounded-xl border bg-card">
-          {items.map((d) => {
-            const ws = db.workspaces.filter((w) => w.enabledDofIds.includes(d.id))
-            return (
-              <li key={d.id} className="flex items-start gap-3 px-4 py-3">
-                <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                  <DatabaseIcon className="size-4" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-mono text-sm font-medium">{d.name}</span>
-                    <Pill>{d.kind === "push" ? "Sent via API" : PLATFORM_LABEL[d.kind as Platform]}</Pill>
-                    <ConfBadge value={d.confidentiality} />
-                    <IntegrityBadge value={d.integrity} />
-                  </div>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    {d.docCount.toLocaleString()} documents ·{" "}
-                    {d.lastSync ? `${d.kind === "push" ? "last push" : "synced"} ${relTime(d.lastSync)}` : "no documents yet"} ·{" "}
-                    {ws.length ? `enabled on ${ws.map((w) => w.name).join(", ")}` : "not enabled on any workspace"}
-                  </p>
-                  {d.confidentiality === "PRIVATE" && <p className="mt-0.5 text-xs text-muted-foreground">Access list: {aclText(db, d.acl) || "nobody"}</p>}
-                  {d.kind === "push" && d.tokenHint && (
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      Push token: <span className="font-mono">hdt_{d.tokenHint}…</span>
-                    </p>
-                  )}
-                </div>
-                <RowMenu label={`Actions for ${d.name}`}>
-                  <DropdownMenuItem onSelect={() => setDlg({ open: true, item: d })}>
-                    <PencilIcon /> Edit
-                  </DropdownMenuItem>
-                  {d.kind === "push" ? (
-                    <DropdownMenuItem onSelect={() => void rotate(d)}>
-                      <RotateCwIcon /> Rotate push token
-                    </DropdownMenuItem>
-                  ) : (
-                    <DropdownMenuItem
-                      onSelect={() => {
-                        syncDof(d.id)
-                        toast.success(`Sync started for ${d.name}`)
-                      }}
-                    >
-                      <RefreshCwIcon /> Sync now
-                    </DropdownMenuItem>
-                  )}
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem variant="destructive" onSelect={() => void remove(d)}>
-                    <Trash2Icon /> Delete
-                  </DropdownMenuItem>
-                </RowMenu>
-              </li>
-            )
-          })}
-        </ul>
-      )}
-      <p className="mt-2 text-xs text-muted-foreground">
-        Every workspace also has a built-in private “workspace logs” source with summaries of its own past sessions.
-      </p>
-
-      <Dialog open={dlg.open} onOpenChange={(o) => setDlg((s) => ({ ...s, open: o }))}>
-        <DialogContent className={DLG}>
-          <DialogHeader className="border-b px-5 py-4">
-            <DialogTitle>{dlg.item ? `Edit ${dlg.item.name}` : "New data source"}</DialogTitle>
-            <DialogDescription>Once created, Workspace Admins can turn it on for workspaces whose members are all allowed to see it.</DialogDescription>
-          </DialogHeader>
-          <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
-            <div className={DLG_BODY}>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <FieldBlock label="Name" htmlFor="dof-name" hint="Shown to the agent, e.g. slack-eng-platform.">
-                  <Input
-                    id="dof-name"
-                    value={name}
-                    onChange={(e) => (setName(e.target.value), setError(null))}
-                    className="font-mono text-[0.8125rem]"
-                    placeholder="eng-handbook"
-                  />
-                </FieldBlock>
-                <FieldBlock label="Source" htmlFor="dof-kind" hint={dlg.item ? "The source type can't be changed." : undefined}>
-                  <Select
-                    value={kind}
-                    disabled={!!dlg.item}
-                    onValueChange={(v) => {
-                      setKind(v as DofKind)
-                      setSource(DOF_TEMPLATE[v as DofKind])
-                      setError(null)
-                    }}
-                  >
-                    <SelectTrigger id="dof-kind" className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="push">Push API (send documents over HTTP)</SelectItem>
-                      {(["slack", "discord", "github"] as Platform[]).map((p) => (
-                        <SelectItem key={p} value={p} disabled={!db.integrations.some((i) => i.platform === p)}>
-                          {PLATFORM_LABEL[p]} sync{!db.integrations.some((i) => i.platform === p) ? " (connect it first)" : ""}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </FieldBlock>
-              </div>
-              {kind !== "push" && <SyncFields kind={kind} value={source} onChange={(v) => (setSource(v), setError(null))} />}
-              <FieldBlock label="Who can use it">
-                <ConfidentialityField idPrefix="dof-conf" value={conf} onChange={setConf} />
-              </FieldBlock>
-              {conf === "PRIVATE" && (
-                <FieldBlock
-                  label="Access list"
-                  hint="A workspace can enable this source only if every one of its members is listed here (directly or through a group)."
-                >
-                  <AclEditor value={acl} onChange={setAcl} />
-                </FieldBlock>
-              )}
-              <FieldBlock label="Content trust">
-                <IntegrityField
-                  idPrefix="dof-int"
-                  value={integ}
-                  onChange={setInteg}
-                  cleanHint="Only for content written exclusively by people you trust, such as a curated handbook"
-                />
-              </FieldBlock>
-              {error && <Callout tone="rose">{error}</Callout>}
-            </div>
-            <DialogFooter className="border-t px-5 py-3">
-              <Button type="button" variant="outline" onClick={() => setDlg((s) => ({ ...s, open: false }))}>
-                Cancel
-              </Button>
-              <Button type="submit">{dlg.item ? "Save changes" : "Create data source"}</Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-      <RevealDialog data={reveal} onClose={() => setReveal(null)} />
-    </>
-  )
-}
-
-// ───────────────────────── trigger channels ─────────────────────────
-
-const TRIGGER_MODE: Record<TriggerMode, string> = { mention: "When hortus is @mentioned", dm: "On direct messages", all: "On every message" }
-
-function Triggers() {
-  const db = useDb()
-  const [dlg, setDlg] = React.useState<{ open: boolean; item: TriggerChannel | null }>({ open: false, item: null })
-  const [name, setName] = React.useState("")
-  const [integrationId, setIntegrationId] = React.useState("")
-  const [ext, setExt] = React.useState("")
-  const [mode, setMode] = React.useState<TriggerMode>("mention")
-  const [conf, setConf] = React.useState<Confidentiality>("PRIVATE")
-  const [integ, setInteg] = React.useState<Integrity>("TAINTED")
-  const [acl, setAcl] = React.useState<Principal[]>([])
-  const [workspaceId, setWorkspaceId] = React.useState("none")
-  const [error, setError] = React.useState<string | null>(null)
-
-  React.useEffect(() => {
-    if (!dlg.open) return
-    const t = dlg.item
-    setName(t?.name ?? "")
-    setIntegrationId(t?.integrationId ?? db.integrations[0]?.id ?? "")
-    setExt(t?.externalChannelId ?? "")
-    setMode(t?.triggerMode ?? "mention")
-    setConf(t?.confidentiality ?? "PRIVATE")
-    setInteg(t?.integrity ?? "TAINTED")
-    setAcl(t?.acl ?? [])
-    setWorkspaceId(t?.workspaceId ?? "none")
-    setError(null)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dlg])
-
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault()
-    const r = saveTriggerChannel({
-      id: dlg.item?.id ?? null,
-      name,
-      integrationId,
-      externalChannelId: ext,
-      triggerMode: mode,
-      confidentiality: conf,
-      integrity: integ,
-      acl,
-      workspaceId: workspaceId === "none" ? null : workspaceId,
-    })
-    if (!r.ok) return setError(r.error)
-    toast.success(dlg.item ? "Chat trigger updated" : "Chat trigger added")
-    setDlg((s) => ({ ...s, open: false }))
-  }
-  const remove = async (t: TriggerChannel) => {
-    if (
-      await confirm({
-        title: `Delete chat trigger “${t.name}”?`,
-        description: "Messages in this channel will no longer start sessions. Existing sessions are kept.",
-        confirmText: "Delete",
-        destructive: true,
-      })
-    ) {
-      deleteTriggerChannel(t.id)
-      toast.success("Chat trigger deleted")
-    }
-  }
-
-  return (
-    <>
-      <PageHeader
-        title="Chat triggers"
-        description="Chat channels and repositories where people can start a Plan session by messaging hortus. Each one starts sessions in a single workspace."
-        actions={
-          <Button
-            onClick={() => setDlg({ open: true, item: null })}
-            disabled={db.integrations.length === 0}
-            title={db.integrations.length === 0 ? "Connect an integration first" : undefined}
-          >
-            <PlusIcon /> New chat trigger
-          </Button>
-        }
-      />
-      {db.integrations.length === 0 && (
-        <div className="mb-4">
-          <Callout>
-            Connect Slack, Discord or GitHub under{" "}
-            <Link className="underline underline-offset-2" to="/settings/admin/integrations">
-              Integrations
-            </Link>{" "}
-            first.
-          </Callout>
+            </TableBody>
+          </Table>
         </div>
       )}
-      {db.triggerChannels.length === 0 ? (
-        <EmptyState
-          icon={<HashIcon />}
-          title="No chat triggers yet"
-          description="Link a Slack or Discord channel or a GitHub repository so people can start sessions by messaging hortus."
-        />
-      ) : (
-        <ul className="divide-y rounded-xl border bg-card">
-          {db.triggerChannels.map((t) => {
-            const w = db.workspaces.find((x) => x.id === t.workspaceId)
-            return (
-              <li key={t.id} className="flex items-start gap-3 px-4 py-3">
-                <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                  <HashIcon className="size-4" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-sm font-medium">{t.name}</span>
-                    <Pill>{PLATFORM_LABEL[t.platform]}</Pill>
-                    <ConfBadge value={t.confidentiality} />
-                    <IntegrityBadge value={t.integrity} />
-                    {!w && <Pill tone="amber">Not linked</Pill>}
-                  </div>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    <span className="font-mono">{t.externalChannelId}</span> · {TRIGGER_MODE[t.triggerMode].toLowerCase()} ·{" "}
-                    {w ? `starts sessions in ${w.name}` : "link it to a workspace to turn it on"}
-                  </p>
-                  {t.confidentiality === "PRIVATE" && <p className="mt-0.5 text-xs text-muted-foreground">Access list: {aclText(db, t.acl) || "nobody"}</p>}
-                </div>
-                <RowMenu label={`Actions for ${t.name}`}>
-                  <DropdownMenuItem onSelect={() => setDlg({ open: true, item: t })}>
-                    <PencilIcon /> Edit
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem variant="destructive" onSelect={() => void remove(t)}>
-                    <Trash2Icon /> Delete
-                  </DropdownMenuItem>
-                </RowMenu>
-              </li>
-            )
-          })}
-        </ul>
-      )}
-
-      <Dialog open={dlg.open} onOpenChange={(o) => setDlg((s) => ({ ...s, open: o }))}>
-        <DialogContent className={DLG}>
-          <DialogHeader className="border-b px-5 py-4">
-            <DialogTitle>{dlg.item ? `Edit ${dlg.item.name}` : "New chat trigger"}</DialogTitle>
-            <DialogDescription>
-              Only people with a linked hortus account who are members of the workspace can start sessions. Bots are ignored.
-            </DialogDescription>
-          </DialogHeader>
-          <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
-            <div className={DLG_BODY}>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <FieldBlock label="Name" htmlFor="tc-name">
-                  <Input id="tc-name" value={name} onChange={(e) => (setName(e.target.value), setError(null))} placeholder="#eng-platform" />
-                </FieldBlock>
-                <FieldBlock label="Integration" htmlFor="tc-int">
-                  <Select value={integrationId} onValueChange={(v) => (setIntegrationId(v), setError(null))} disabled={!!dlg.item}>
-                    <SelectTrigger id="tc-int" className="w-full">
-                      <SelectValue placeholder="Choose…" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {db.integrations.map((i) => (
-                        <SelectItem key={i.id} value={i.id}>
-                          {i.name} ({PLATFORM_LABEL[i.platform]})
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </FieldBlock>
-                <FieldBlock label="Channel or repository ID" htmlFor="tc-ext" hint="For example C02ENGPLAT (Slack) or acme/api (GitHub).">
-                  <Input id="tc-ext" value={ext} onChange={(e) => (setExt(e.target.value), setError(null))} className="font-mono text-[0.8125rem]" />
-                </FieldBlock>
-                <FieldBlock label="Start a session" htmlFor="tc-mode">
-                  <Select value={mode} onValueChange={(v) => setMode(v as TriggerMode)}>
-                    <SelectTrigger id="tc-mode" className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {(Object.keys(TRIGGER_MODE) as TriggerMode[]).map((m) => (
-                        <SelectItem key={m} value={m}>
-                          {TRIGGER_MODE[m]}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </FieldBlock>
-              </div>
-              <FieldBlock label="Who can read this channel?">
-                <ConfidentialityField idPrefix="tc-conf" value={conf} onChange={setConf} />
-              </FieldBlock>
-              {conf === "PRIVATE" && (
-                <FieldBlock label="Access list" hint="Should match who can read the channel on the chat platform.">
-                  <AclEditor value={acl} onChange={setAcl} />
-                </FieldBlock>
-              )}
-              <FieldBlock label="Content trust">
-                <IntegrityField
-                  idPrefix="tc-int"
-                  value={integ}
-                  onChange={setInteg}
-                  cleanHint="Only if every person who can post here is trusted to instruct the agent"
-                />
-              </FieldBlock>
-              <FieldBlock
-                label="Starts sessions in"
-                htmlFor="tc-ws"
-                hint="Every member of the workspace must be on the channel's access list. A channel can be linked to one workspace only."
-              >
-                <Select value={workspaceId} onValueChange={(v) => (setWorkspaceId(v), setError(null))}>
-                  <SelectTrigger id="tc-ws" className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="none">No workspace (turned off)</SelectItem>
-                    {db.workspaces.map((w) => (
-                      <SelectItem key={w.id} value={w.id}>
-                        {w.name} ({w.ownerKind === "group" ? `group ${ownerLabel(db, w)}` : `personal, ${ownerLabel(db, w)}`})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </FieldBlock>
-              {error && <Callout tone="rose">{error}</Callout>}
-            </div>
-            <DialogFooter className="border-t px-5 py-3">
-              <Button type="button" variant="outline" onClick={() => setDlg((s) => ({ ...s, open: false }))}>
-                Cancel
-              </Button>
-              <Button type="submit">{dlg.item ? "Save changes" : "Add chat trigger"}</Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <Section
+        className="mt-8"
+        title="SSH sandboxes"
+        description={`Private sandboxes of people working on a workspace through SSH, SFTP or a code editor. Each stops by itself ${plural(db.config.vm.shell_idle_timeout_min, "minute")} after its last connection closes.`}
+      >
+        <ShellsList />
+      </Section>
+      <Section
+        title="Web sandboxes"
+        description={
+          db.config.web.base_domain ? (
+            "One per workspace that hosts web apps. They keep running until their apps are turned off or someone stops them."
+          ) : (
+            <>
+              Web hosting is turned off. To turn it on, go to{" "}
+              <Link className="underline underline-offset-2" to="/settings/admin/system#web-hosting">
+                System → Web hosting
+              </Link>
+              .
+            </>
+          )
+        }
+      >
+        <WebSandboxesList />
+      </Section>
+      <Section
+        title="Check sandboxes"
+        description="One per workspace whose schedules run Command checks. Each shuts down by itself when no checks have run for a while. Other kinds of checks run on the hortus server without a sandbox."
+      >
+        <CheckSandboxesList />
+      </Section>
+      <FormDialog {...limits.dialog}>{limits.item && <WorkspaceLimitsForm workspace={limits.item} onDone={limits.close} />}</FormDialog>
+      <FormDialog className="sm:max-w-md" open={open} onOpenChange={setOpen}>
+        <WorkspaceForm onDone={() => setOpen(false)} />
+      </FormDialog>
     </>
   )
 }
 
-// ───────────────────────── config sections ─────────────────────────
+const PAUSE_EFFECT =
+  "No model requests or new runs start while it is paused. A session someone is working in stops at its next step and can be continued after resuming. A scheduled run in progress ends as failed and can't be continued. Notify only schedules keep running, since they never use the AI."
+
+function usePause() {
+  const [busy, run] = useBusy()
+  const pause = (paused: boolean) =>
+    run(async () => {
+      const sure = !paused || (await confirm({ title: "Pause hortus?", description: PAUSE_EFFECT, confirmText: "Pause hortus" }))
+      if (sure) toastResult(setPaused(paused), paused ? "hortus is paused" : "hortus is running again")
+    })
+  return [busy, pause] as const
+}
+
+function Restart() {
+  return <Pill title="The change is saved now and takes effect the next time the hortus server restarts.">Applies after restart</Pill>
+}
+
+const bad = (error: string): Result => ({ ok: false, error })
 
 function NumRow({
   id,
@@ -2007,11 +1028,10 @@ function NumRow({
         suffix={suffix}
         value={value}
         onCommit={(v) => {
-          const n = integer ? Math.floor(Number(v)) : Number(v)
-          if (!Number.isFinite(n) || n < min || (max !== undefined && n > max))
-            return bad(`Enter a number ${max !== undefined ? `between ${min} and ${max}` : `of at least ${min}`}.`)
+          const n = Number(v)
+          if (!v.trim() || !Number.isFinite(n) || (integer && !Number.isInteger(n)) || n < min || (max !== undefined && n > max))
+            return bad(`Enter ${integer ? "a whole number" : "a number"} ${max !== undefined ? `from ${min} to ${max}` : `of at least ${min}`}.`)
           updateConfig((c) => onSet(c as HortusConfig, n))
-          return okResult
         }}
       />
     </Row>
@@ -2056,6 +1076,284 @@ function TextRow({
         onCommit={(v) => updateConfig((c) => onSet(c as HortusConfig, v))}
       />
     </Row>
+  )
+}
+
+function Spending() {
+  const db = useDb()
+  const l = db.config.limits
+  const [busy, pause] = usePause()
+  return (
+    <>
+      <PageHeader
+        title="Spending & pause"
+        description={`What all workspaces together may spend in a day, and a switch that stops all agent work. Spending resets every day at ${resetTime()}.`}
+      />
+      <BlockedNotice block={startBlocked(db)} title="No agent can work right now" className="mb-6" />
+      <Section title="Spending">
+        <Rows>
+          <Row label="Spent today" description="By all workspaces together.">
+            <span className="text-sm tabular-nums">
+              {usd(dailyUsage(db, "global"))} of {usd(l.global_daily_usd)}
+            </span>
+          </Row>
+          <Row
+            label="Server-wide daily limit"
+            htmlFor="g-daily"
+            description="When it's used up, no agent can work in any workspace until the reset or until you raise it."
+          >
+            <CommitInput id="g-daily" type="number" prefix="$" suffix="/ day" value={l.global_daily_usd} onCommit={(v) => setGlobalDailyUsd(Number(v))} />
+          </Row>
+        </Rows>
+      </Section>
+      <Section title="Pause">
+        <Rows>
+          <Row
+            label="Pause hortus"
+            htmlFor="g-paused"
+            description="While paused, no model requests or new runs start. A session someone is working in stops at its next step; a scheduled run in progress ends as failed. Notify only schedules keep running. Turn it off to resume."
+          >
+            <Switch id="g-paused" checked={db.paused} aria-disabled={busy || undefined} onCheckedChange={(v) => void pause(v)} />
+          </Row>
+        </Rows>
+      </Section>
+      <Section
+        title="Defaults for new workspaces and sessions"
+        description="Workspace Admins can change a workspace's own budgets and limits within these. Settings marked “Applies after restart” are read when hortus starts."
+      >
+        <Rows>
+          <NumRow
+            id="l-ws"
+            label="Workspace daily budget"
+            description="Starting budget and ceiling for newly created workspaces."
+            prefix="$"
+            suffix="/ day"
+            value={l.default_workspace_daily_usd}
+            min={1}
+            integer={false}
+            restart
+            onSet={(c, n) => (c.limits.default_workspace_daily_usd = n)}
+          />
+          <NumRow
+            id="l-sess"
+            label="Session budget"
+            description="Used when a workspace has no default of its own."
+            prefix="$"
+            value={l.default_session_usd}
+            min={0.1}
+            integer={false}
+            restart
+            onSet={(c, n) => (c.limits.default_session_usd = n)}
+          />
+          <NumRow
+            id="l-plan-to"
+            label="Plan time limit"
+            description="Working time a Plan session gets when its workspace sets none."
+            suffix="min"
+            value={l.default_plan_timeout_min}
+            min={1}
+            max={24 * 60}
+            restart
+            onSet={(c, n) => (c.limits.default_plan_timeout_min = n)}
+          />
+          <NumRow
+            id="l-exec-to"
+            label="Execution time limit"
+            description="Working time an Execution session gets when its workspace sets none."
+            suffix="min"
+            value={l.default_execution_timeout_min}
+            min={1}
+            max={24 * 60}
+            restart
+            onSet={(c, n) => (c.limits.default_execution_timeout_min = n)}
+          />
+          <NumRow
+            id="l-close"
+            label="Close inactive sessions after"
+            description="Sessions left waiting this long are closed automatically."
+            suffix="days"
+            value={l.inactive_session_close_days}
+            min={1}
+            restart
+            onSet={(c, n) => (c.limits.inactive_session_close_days = n)}
+          />
+          <NumRow
+            id="l-sched"
+            label="Minimum schedule interval"
+            description="Schedules that would run more often are rejected."
+            suffix="min"
+            value={l.min_schedule_interval_min}
+            min={1}
+            restart
+            onSet={(c, n) => (c.limits.min_schedule_interval_min = n)}
+          />
+          <NumRow
+            id="l-pws"
+            label="Personal workspaces per user"
+            description="System Admins can create more on a user's behalf."
+            value={l.max_personal_workspaces_per_user}
+            min={0}
+            max={100}
+            restart
+            onSet={(c, n) => (c.limits.max_personal_workspaces_per_user = n)}
+          />
+        </Rows>
+      </Section>
+    </>
+  )
+}
+
+function Overview() {
+  const db = useDb()
+  const today = dailyUsage(db, "global")
+  const cap = db.config.limits.global_daily_usd
+  const pct = cap > 0 ? Math.min(100, (today / cap) * 100) : 100
+  const [busy, pause] = usePause()
+  const running = db.sessions.filter((s) => s.status === "running").length
+  const waitingApproval = db.approvals.filter((a) => a.status === "pending").length
+  const invalid = db.workspaces.filter((w) => w.configInvalid)
+  const lowDisk = db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb
+  const sshOpen = liveSshSandboxes(db, (v) => v.connections > 0).length
+  const webLive = liveWebSandboxes(db).length
+  const rows = db.usageDaily
+    .filter((u) => u.bucket === "global")
+    .sort((a, b) => a.day.localeCompare(b.day))
+    .slice(-14)
+  const max = Math.max(1, ...rows.map((r) => r.usd))
+  const top = db.workspaces
+    .map((w) => ({ w, usd: dailyUsage(db, `workspace:${w.id}`) }))
+    .filter((x) => x.usd > 0)
+    .sort((a, b) => b.usd - a.usd)
+    .slice(0, 5)
+  const stats = [
+    { k: "Running sessions", v: `${running} of ${db.config.vm.max_concurrent}`, sub: "sandboxes in use" },
+    { k: "Pending approvals", v: String(waitingApproval), sub: "across all workspaces" },
+    { k: "SSH sandboxes", v: `${sshOpen} of ${db.config.vm.max_shell}`, sub: sshEndpoint(db) ? "with open connections" : "SSH server is off" },
+    { k: "Web sandboxes", v: `${webLive} of ${db.config.vm.max_web}`, sub: webHostingOn(db) ? "hosting web apps" : "web hosting is off" },
+    { k: "Active users", v: String(db.users.filter((u) => !u.disabled).length), sub: plural(db.workspaces.length, "workspace") },
+    {
+      k: "Server free disk",
+      v: mb(db.hostFreeDiskMb),
+      sub: lowDisk ? "below the minimum, so sessions can't start" : `minimum ${mb(db.config.workspaces.min_free_disk_mb)}`,
+      warn: lowDisk,
+    },
+  ]
+
+  return (
+    <>
+      <PageHeader title="Overview" description="How this hortus server is doing: activity, spending and what needs attention." />
+      <Section>
+        <div className={cn("flex flex-wrap items-center gap-4 rounded-xl border bg-card p-4", db.paused && "border-amber-600/40 bg-amber-500/8")}>
+          <div
+            className={cn(
+              "flex size-10 shrink-0 items-center justify-center rounded-full",
+              db.paused ? "bg-amber-500/20 text-amber-800 dark:text-amber-300" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+            )}
+          >
+            {db.paused ? <CirclePauseIcon className="size-5" /> : <CirclePlayIcon className="size-5" />}
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-semibold">{db.paused ? "hortus is paused" : "hortus is running"}</p>
+            <p className="text-sm text-muted-foreground">
+              {db.paused ? "No model requests or new runs start until you resume." : "Pause to stop all agent work in every workspace at once."}
+            </p>
+          </div>
+          <Button variant={db.paused ? "default" : "outline"} disabled={busy} onClick={() => void pause(!db.paused)}>
+            {db.paused ? <CirclePlayIcon /> : <CirclePauseIcon />}
+            {db.paused ? "Resume" : "Pause hortus"}
+          </Button>
+        </div>
+      </Section>
+
+      <Section>
+        <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {stats.map((s) => (
+            <div key={s.k} className={cn("rounded-xl border bg-card p-3.5", s.warn && "border-rose-600/40")}>
+              <dt className="text-xs text-muted-foreground">{s.k}</dt>
+              <dd className="mt-1 text-xl font-semibold tracking-tight tabular-nums">{s.v}</dd>
+              <dd className={cn("text-xs text-muted-foreground", s.warn && "text-rose-700 dark:text-rose-400")}>{s.sub}</dd>
+            </div>
+          ))}
+        </dl>
+      </Section>
+
+      <Section
+        title="Spending"
+        actions={
+          <Button asChild variant="outline" size="sm">
+            <Link to="/settings/admin/spending">Spending & pause</Link>
+          </Button>
+        }
+      >
+        <div className="rounded-xl border bg-card p-4">
+          <div className="mb-2 flex items-baseline justify-between text-sm">
+            <span className="font-medium">
+              {usd(today)} <span className="font-normal text-muted-foreground">of {usd(cap)} server-wide daily limit</span>
+            </span>
+            <span className="text-xs text-muted-foreground tabular-nums">{Math.round(pct)}%</span>
+          </div>
+          <div
+            className="mb-4 h-2 overflow-hidden rounded-full bg-muted"
+            role="progressbar"
+            aria-valuenow={Math.round(pct)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label="Server-wide daily limit used"
+          >
+            <div className={cn("h-full rounded-full", pct >= 100 ? "bg-rose-500" : pct >= 85 ? "bg-amber-500" : "bg-brand")} style={{ width: `${pct}%` }} />
+          </div>
+          <div className="flex h-24 items-end gap-1" role="img" aria-label={`Spending per day for the last ${rows.length} days. Highest: ${usd(max)}.`}>
+            {rows.map((r) => (
+              <div key={r.day} className="group flex h-full flex-1 items-end" title={`${r.day}: ${usd(r.usd)}`}>
+                <div className="w-full rounded-t bg-brand/70 group-hover:bg-brand" style={{ height: `${Math.max(3, (r.usd / max) * 100)}%` }} />
+              </div>
+            ))}
+          </div>
+          <p className="mt-1.5 flex justify-between text-[0.6875rem] text-muted-foreground">
+            <span>{rows[0]?.day}</span>
+            <span>Spending per day, all workspaces</span>
+            <span>{rows[rows.length - 1]?.day}</span>
+          </p>
+          {top.length > 0 && (
+            <div className="mt-4 border-t pt-3">
+              <p className="mb-1.5 text-xs font-medium text-muted-foreground">Top workspaces today</p>
+              <ul className="space-y-1 text-[0.8125rem]">
+                {top.map(({ w, usd: v }) => (
+                  <li key={w.id} className="flex justify-between gap-3">
+                    <span className="truncate">{w.name}</span>
+                    <span className="text-muted-foreground tabular-nums">
+                      {usd(v)} of {usd(w.dailyUsd)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      </Section>
+
+      {invalid.length > 0 && (
+        <Section title="Needs attention">
+          <ul className="divide-y rounded-xl border border-amber-600/30 bg-card">
+            {invalid.map((w) => (
+              <li key={w.id} className="flex items-center gap-3 px-4 py-3">
+                <div className="min-w-0 flex-1">
+                  <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
+                    {w.name} <Pill tone="amber">Needs setup</Pill>
+                  </p>
+                  <p className="truncate text-xs text-muted-foreground">{(w.configInvalidReason ?? "").split("\n")[0].replace(/`/g, "")}</p>
+                </div>
+                <RowButton asChild variant="outline" size="sm">
+                  <Link to={`/settings/workspace/${w.id}/resources`} aria-label={`Review ${w.name}`}>
+                    Review
+                  </Link>
+                </RowButton>
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
+    </>
   )
 }
 
@@ -2152,120 +1450,6 @@ function AdminNetwork() {
   )
 }
 
-function Limits() {
-  const db = useDb()
-  const l = db.config.limits
-  return (
-    <>
-      <PageHeader title="Budgets & limits" description="Instance-wide spending caps and the defaults that new workspaces and sessions start with." />
-      <Section title="Spending" description={`Budgets reset every day at ${resetTime()}.`}>
-        <Rows>
-          <NumRow
-            id="l-global"
-            label="Global daily budget"
-            description="Hard cap across every workspace. When reached, all model calls stop until the reset. Applies immediately."
-            prefix="$"
-            suffix="/ day"
-            value={l.global_daily_usd}
-            min={1}
-            integer={false}
-            onSet={(c, n) => (c.limits.global_daily_usd = n)}
-          />
-          <NumRow
-            id="l-ws"
-            label="Default workspace daily budget"
-            description="Starting budget and ceiling for newly created workspaces."
-            prefix="$"
-            suffix="/ day"
-            value={l.default_workspace_daily_usd}
-            min={1}
-            integer={false}
-            restart
-            onSet={(c, n) => (c.limits.default_workspace_daily_usd = n)}
-          />
-          <NumRow
-            id="l-sess"
-            label="Default session budget"
-            description="Used when a workspace has no default of its own."
-            prefix="$"
-            value={l.default_session_usd}
-            min={0.1}
-            integer={false}
-            restart
-            onSet={(c, n) => (c.limits.default_session_usd = n)}
-          />
-        </Rows>
-      </Section>
-      <Section title="Sessions">
-        <Rows>
-          <NumRow
-            id="l-turns"
-            label="Default max turns"
-            suffix="turns"
-            value={l.default_max_turns}
-            min={1}
-            restart
-            onSet={(c, n) => (c.limits.default_max_turns = n)}
-          />
-          <NumRow
-            id="l-plan-to"
-            label="Plan turn timeout"
-            description="A Plan turn is interrupted after this long."
-            suffix="min"
-            value={l.default_plan_timeout_min}
-            min={1}
-            restart
-            onSet={(c, n) => (c.limits.default_plan_timeout_min = n)}
-          />
-          <NumRow
-            id="l-exec-to"
-            label="Execution turn timeout"
-            suffix="min"
-            value={l.default_execution_timeout_min}
-            min={1}
-            restart
-            onSet={(c, n) => (c.limits.default_execution_timeout_min = n)}
-          />
-          <NumRow
-            id="l-close"
-            label="Close inactive sessions after"
-            description="Sessions left waiting this long are closed automatically."
-            suffix="days"
-            value={l.inactive_session_close_days}
-            min={1}
-            restart
-            onSet={(c, n) => (c.limits.inactive_session_close_days = n)}
-          />
-        </Rows>
-      </Section>
-      <Section title="Schedules & workspaces">
-        <Rows>
-          <NumRow
-            id="l-sched"
-            label="Minimum schedule interval"
-            description="Schedules that would run more often are rejected."
-            suffix="min"
-            value={l.min_schedule_interval_min}
-            min={1}
-            restart
-            onSet={(c, n) => (c.limits.min_schedule_interval_min = n)}
-          />
-          <NumRow
-            id="l-pws"
-            label="Personal workspaces per user"
-            description="System Admins can create more on a user's behalf."
-            value={l.max_personal_workspaces_per_user}
-            min={0}
-            max={100}
-            restart
-            onSet={(c, n) => (c.limits.max_personal_workspaces_per_user = n)}
-          />
-        </Rows>
-      </Section>
-    </>
-  )
-}
-
 function System() {
   const db = useDb()
   const c = db.config
@@ -2277,7 +1461,7 @@ function System() {
       />
       <div className="mb-6">
         <Callout>
-          Settings marked <Restart /> take effect after the hortus server restarts. Network rules and the global daily budget are the exceptions: they apply
+          Settings marked <Restart /> take effect after the hortus server restarts. Network rules and the server-wide daily limit are the exceptions: they apply
           live.
         </Callout>
       </div>
@@ -2505,10 +1689,10 @@ function InstructionsConfigSection() {
 
   const commitField =
     (key: keyof HortusConfig["instructions"], label: string, min: number, max?: number) =>
-    (raw: string): Result => {
+    (raw: string): Result | void => {
       const n = Number(raw)
       if (!raw.trim() || !Number.isInteger(n) || n < min || (max !== undefined && n > max)) {
-        return bad(`${label}: enter a whole number ${max !== undefined ? `between ${min} and ${max}` : `of at least ${min}`}.`)
+        return bad(`${label}: enter a whole number ${max !== undefined ? `from ${min} to ${max}` : `of at least ${min}`}.`)
       }
       const next = { ...ins, [key]: n }
       const err = validateInstructionsConfig(next)
@@ -2516,7 +1700,6 @@ function InstructionsConfigSection() {
       updateConfig((c) => {
         c.instructions[key] = n
       })
-      return okResult
     }
 
   const fields: {
@@ -2945,7 +2128,7 @@ function SshServer() {
               <span className="max-w-64 truncate font-mono text-xs text-muted-foreground" title={db.sshHostKeyFingerprint}>
                 {db.sshHostKeyFingerprint}
               </span>
-              <CopyButton text={db.sshHostKeyFingerprint} label="Copy fingerprint" />
+              <CopyButton text={db.sshHostKeyFingerprint} label="Copy the server fingerprint" />
             </Row>
           </>
         )}
@@ -2974,12 +2157,21 @@ export function AdminSection({ section }: { section: string }) {
       return <Groups />
     case "workspaces":
       return <AdminWorkspaces />
+    case "providers":
+      return <AiModels />
     case "integrations":
       return <Integrations />
     case "dofs":
-      return <Dofs />
+      return <DataSources />
     case "triggers":
-      return <Triggers />
+      return <ChatTriggers />
+    case "spending":
+    case "limits":
+      return <Spending />
+    case "network":
+      return <AdminNetwork />
+    case "system":
+      return <System />
     case "credentials":
       return (
         <>
@@ -3012,14 +2204,6 @@ export function AdminSection({ section }: { section: string }) {
           />
         </>
       )
-    case "providers":
-      return <AiModels />
-    case "network":
-      return <AdminNetwork />
-    case "limits":
-      return <Limits />
-    case "system":
-      return <System />
     default:
       return null
   }

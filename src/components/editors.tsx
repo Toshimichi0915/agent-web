@@ -1,21 +1,26 @@
-import { ChevronsUpDownIcon, KeyRoundIcon, PlugIcon, PlusIcon, Trash2Icon, UserIcon, UsersIcon, XIcon } from "lucide-react"
+import { cn } from "cn"
+import { CheckIcon, PlusIcon, Trash2Icon, UserIcon, UsersIcon, XIcon } from "lucide-react"
 import * as React from "react"
 
-import { Callout, IconBtn, Pill, SecretInput } from "@/components/shared"
+import { Callout, IconBtn, SecretInput } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Switch } from "@/components/ui/switch"
-import { ACTIONABLE_EVENTS } from "@/lib/actions"
-import { domainOverlaps, envCollisions, groupName, userName } from "@/lib/perms"
+import { useBusy } from "@/hooks/use-busy"
+import type { Result } from "@/lib/actions"
+import { ACTIONABLE_EVENTS, ALL_EVENTS, EVENT_LABEL, EVENT_TYPES, eventPreset } from "@/lib/events"
+import { principalName } from "@/lib/perms"
 import { useDb } from "@/lib/store"
-import { EVENT_TYPES, type CidrRule, type Confidentiality, type Credential, type DnsZone, type ID, type McpServer, type Principal } from "@/lib/types"
-import { cn } from "@/lib/utils"
+import type { CidrRule, Confidentiality, DnsZone, ID, Integrity, Principal } from "@/lib/types"
 
-// ───────────────────────── ACL ─────────────────────────
+const CHIP = "inline-flex h-7 items-center gap-1 rounded-md border bg-muted/60 pr-0.5 text-xs"
+const CHIP_REMOVE =
+  "flex size-6 items-center justify-center rounded text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
 
 export function AclEditor({
   value,
@@ -31,104 +36,166 @@ export function AclEditor({
   const db = useDb()
   const has = (p: Principal) => value.some((x) => x.kind === p.kind && x.id === p.id)
   const toggle = (p: Principal) => onChange(has(p) ? value.filter((x) => !(x.kind === p.kind && x.id === p.id)) : [...value, p])
-  const groups = db.groups.filter((g) => !groupIds || groupIds.includes(g.id))
   return (
-    <div className="space-y-2">
-      <div className="flex min-h-8 flex-wrap items-center gap-1.5">
-        {value.length === 0 && <span className="text-sm text-muted-foreground">No one yet</span>}
-        {value.map((p) => (
-          <span key={`${p.kind}:${p.id}`} className="inline-flex h-6 items-center gap-1 rounded-md border bg-muted/60 pr-0.5 pl-1.5 text-xs">
-            {p.kind === "group" ? <UsersIcon className="size-3" /> : <UserIcon className="size-3" />}
-            {p.kind === "group" ? groupName(db, p.id) : userName(db, p.id)}
-            <button
-              type="button"
-              disabled={disabled}
-              aria-label={`Remove ${p.kind === "group" ? groupName(db, p.id) : userName(db, p.id)}`}
-              onClick={() => toggle(p)}
-              className="flex size-5 items-center justify-center rounded text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <XIcon className="size-3" />
-            </button>
-          </span>
-        ))}
-        <Popover>
-          <PopoverTrigger asChild>
-            <Button type="button" variant="outline" size="sm" disabled={disabled}>
-              <PlusIcon /> Add people or groups
-            </Button>
-          </PopoverTrigger>
-          <PopoverContent align="start" className="max-h-72 w-64 overflow-y-auto p-2">
-            <p className="px-1.5 py-1 text-xs font-medium text-muted-foreground">Groups</p>
-            {groups.map((g) => (
+    <div className="flex min-h-8 flex-wrap items-center gap-1.5">
+      {value.length === 0 && <span className="text-sm text-muted-foreground">No one yet</span>}
+      {value.map((p) => (
+        <span key={`${p.kind}:${p.id}`} className={cn(CHIP, "pl-1.5")}>
+          {p.kind === "group" ? <UsersIcon className="size-3" /> : <UserIcon className="size-3" />}
+          {principalName(db, p)}
+          <button type="button" disabled={disabled} aria-label={`Remove ${principalName(db, p)}`} onClick={() => toggle(p)} className={CHIP_REMOVE}>
+            <XIcon className="size-3" />
+          </button>
+        </span>
+      ))}
+      <Popover>
+        <PopoverTrigger asChild>
+          <Button type="button" variant="outline" size="sm" disabled={disabled}>
+            <PlusIcon /> Add people or groups
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent align="start" aria-label="Add people or groups" className="max-h-72 w-64 overflow-y-auto p-2">
+          <p className="px-1.5 py-1 text-xs font-medium text-muted-foreground">Groups</p>
+          {db.groups
+            .filter((g) => !groupIds || groupIds.includes(g.id))
+            .map((g) => (
               <label key={g.id} className="flex cursor-pointer items-center gap-2 rounded-md px-1.5 py-1.5 text-sm hover:bg-muted">
                 <Checkbox checked={has({ kind: "group", id: g.id })} onCheckedChange={() => toggle({ kind: "group", id: g.id })} />
                 <UsersIcon className="size-3.5 text-muted-foreground" /> {g.name}
                 <span className="ml-auto text-xs text-muted-foreground">{g.members.length}</span>
               </label>
             ))}
-            {!groupIds && (
-              <>
-                <p className="mt-1 px-1.5 py-1 text-xs font-medium text-muted-foreground">Users</p>
-                {db.users.map((u) => (
-                  <label key={u.id} className="flex cursor-pointer items-center gap-2 rounded-md px-1.5 py-1.5 text-sm hover:bg-muted">
-                    <Checkbox checked={has({ kind: "user", id: u.id })} onCheckedChange={() => toggle({ kind: "user", id: u.id })} />
-                    <UserIcon className="size-3.5 text-muted-foreground" /> {u.username}
-                    {u.disabled && <span className="ml-auto text-xs text-muted-foreground">disabled</span>}
-                  </label>
-                ))}
-              </>
-            )}
-          </PopoverContent>
-        </Popover>
-      </div>
+          {!groupIds && (
+            <>
+              <p className="mt-1 px-1.5 py-1 text-xs font-medium text-muted-foreground">Users</p>
+              {db.users.map((u) => (
+                <label key={u.id} className="flex cursor-pointer items-center gap-2 rounded-md px-1.5 py-1.5 text-sm hover:bg-muted">
+                  <Checkbox checked={has({ kind: "user", id: u.id })} onCheckedChange={() => toggle({ kind: "user", id: u.id })} />
+                  <UserIcon className="size-3.5 text-muted-foreground" /> {u.username}
+                  {u.disabled && <span className="ml-auto text-xs text-muted-foreground">disabled</span>}
+                </label>
+              ))}
+            </>
+          )}
+        </PopoverContent>
+      </Popover>
     </div>
   )
 }
 
-export function ConfidentialityField({
+export function RadioCards<T extends string>({
   value,
   onChange,
-  publicDisabled,
+  options,
   idPrefix,
+  ...group
 }: {
-  value: Confidentiality
-  onChange: (v: Confidentiality) => void
-  publicDisabled?: string | false
+  value: T
+  onChange: (v: T) => void
+  options: readonly (readonly [value: T, label: string, description?: string])[]
   idPrefix: string
+  className?: string
+  disabled?: boolean
+  "aria-label"?: string
+  "aria-labelledby"?: string
+  "aria-describedby"?: string
+  "aria-disabled"?: boolean
 }) {
   return (
-    <RadioGroup value={value} onValueChange={(v) => onChange(v as Confidentiality)} className="grid gap-2 sm:grid-cols-2">
-      {(
-        [
-          ["PRIVATE", "Private", "Only for the people and groups you list"],
-          ["PUBLIC", "Public", "Anyone on this hortus instance"],
-        ] as const
-      ).map(([v, label, desc]) => {
-        const disabled = v === "PUBLIC" && !!publicDisabled
-        return (
-          <label
-            key={v}
-            htmlFor={`${idPrefix}-${v}`}
-            className={cn(
-              "flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50",
-              disabled && "cursor-not-allowed opacity-60",
-            )}
-          >
-            <RadioGroupItem id={`${idPrefix}-${v}`} value={v} disabled={disabled} className="mt-0.5" />
-            <span>
-              <span className="font-medium">{label}</span>
-              <span className="block text-xs text-muted-foreground">{disabled ? publicDisabled : desc}</span>
-            </span>
-          </label>
-        )
-      })}
+    <RadioGroup value={value} onValueChange={(v) => onChange(v as T)} {...group}>
+      {options.map(([v, label, description]) => (
+        <label
+          key={v}
+          htmlFor={`${idPrefix}-${v}`}
+          className="flex cursor-pointer items-start gap-2.5 rounded-lg border bg-card p-3 text-sm has-disabled:cursor-not-allowed has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50"
+        >
+          <RadioGroupItem id={`${idPrefix}-${v}`} value={v} className="mt-0.5" />
+          <span>
+            <span className="font-medium">{label}</span>
+            {description && <span className="block text-xs text-muted-foreground">{description}</span>}
+          </span>
+        </label>
+      ))}
     </RadioGroup>
   )
 }
 
-// ───────────────────────── key/value with per-entry secret flag ─────────────────────────
+export function AccessFields({
+  idPrefix,
+  label = "Who can use it",
+  aclHint,
+  confidentiality,
+  onConfidentiality,
+  acl,
+  onAcl,
+}: {
+  idPrefix: string
+  label?: string
+  aclHint: string
+  confidentiality: Confidentiality
+  onConfidentiality: (v: Confidentiality) => void
+  acl: Principal[]
+  onAcl: (v: Principal[]) => void
+}) {
+  return (
+    <>
+      <FieldBlock label={label}>
+        <RadioCards
+          idPrefix={`${idPrefix}-conf`}
+          className="sm:grid-cols-2"
+          value={confidentiality}
+          onChange={onConfidentiality}
+          options={[
+            ["PRIVATE", "Private", "Only for the people and groups you list"],
+            ["PUBLIC", "Public", "Anyone on this hortus instance"],
+          ]}
+        />
+      </FieldBlock>
+      {confidentiality === "PRIVATE" && (
+        <FieldBlock label="Access list" hint={aclHint}>
+          <AclEditor value={acl} onChange={onAcl} />
+        </FieldBlock>
+      )}
+    </>
+  )
+}
 
-export type KV = { key: string; value: string; secret: boolean }
+export function IntegrityField({
+  idPrefix,
+  label,
+  value,
+  onChange,
+  untrusted,
+  trusted,
+}: {
+  idPrefix: string
+  label: string
+  value: Integrity
+  onChange: (v: Integrity) => void
+  untrusted: string
+  trusted: string
+}) {
+  return (
+    <FieldBlock label={label}>
+      <RadioCards
+        idPrefix={`${idPrefix}-int`}
+        className="sm:grid-cols-2"
+        value={value}
+        onChange={onChange}
+        options={[
+          ["TAINTED", "Untrusted (recommended)", untrusted],
+          ["CLEAN", "Trusted", trusted],
+        ]}
+      />
+    </FieldBlock>
+  )
+}
+
+export type KV = { id: number; key: string; value: string; secret: boolean; stored?: boolean }
+export const STORED_PLACEHOLDER = "Stored — leave empty to keep"
+
+let rows = 0
+export const kv = (row: Partial<Omit<KV, "id">> = {}): KV => ({ key: "", value: "", secret: true, ...row, id: ++rows })
 
 export function KeyValueEditor({
   value,
@@ -145,7 +212,9 @@ export function KeyValueEditor({
   valuePlaceholder: string
   addLabel: string
 }) {
-  const set = (i: number, patch: Partial<KV>) => onChange(value.map((row, j) => (j === i ? { ...row, ...patch } : row)))
+  const set = (id: number, patch: Partial<KV>) => onChange(value.map((row) => (row.id === id ? { ...row, ...patch } : row)))
+  const placeholder = (row: KV) => (!row.stored ? valuePlaceholder : row.secret ? STORED_PLACEHOLDER : "Type the value again")
+  const retype = (row: KV) => !!row.stored && !row.secret && row.value === ""
   return (
     <div className="space-y-2">
       {value.length > 0 && (
@@ -158,14 +227,14 @@ export function KeyValueEditor({
       )}
       {value.map((row, i) => (
         <div
-          key={i}
+          key={row.id}
           className="grid grid-cols-1 gap-2 rounded-lg border p-2 sm:grid-cols-[minmax(0,5fr)_minmax(0,7fr)_4.5rem_2rem] sm:items-center sm:rounded-none sm:border-0 sm:p-0"
         >
           <Input
             aria-label={`${keyLabel} ${i + 1}`}
             value={row.key}
             placeholder={keyPlaceholder}
-            onChange={(e) => set(i, { key: e.target.value })}
+            onChange={(e) => set(row.id, { key: e.target.value, stored: false })}
             className="font-mono text-[0.8125rem]"
             autoComplete="off"
             spellCheck={false}
@@ -174,15 +243,17 @@ export function KeyValueEditor({
             <SecretInput
               aria-label={`Value for ${row.key || `entry ${i + 1}`}`}
               value={row.value}
-              placeholder={valuePlaceholder}
-              onChange={(v) => set(i, { value: v })}
+              placeholder={placeholder(row)}
+              onChange={(v) => set(row.id, { value: v })}
             />
           ) : (
             <Input
               aria-label={`Value for ${row.key || `entry ${i + 1}`}`}
+              aria-describedby={retype(row) ? `kv-retype-${row.id}` : undefined}
+              required={retype(row)}
               value={row.value}
-              placeholder={valuePlaceholder}
-              onChange={(e) => set(i, { value: e.target.value })}
+              placeholder={placeholder(row)}
+              onChange={(e) => set(row.id, { value: e.target.value })}
               className="font-mono text-[0.8125rem]"
               autoComplete="off"
               spellCheck={false}
@@ -192,24 +263,44 @@ export function KeyValueEditor({
             <Switch
               size="sm"
               checked={row.secret}
-              onCheckedChange={(c) => set(i, { secret: c })}
+              onCheckedChange={(c) => set(row.id, { secret: c })}
               aria-label={`Treat ${row.key || `entry ${i + 1}`} as secret`}
             />
             <span className="sm:hidden">Secret (hidden in output)</span>
           </label>
-          <IconBtn label={`Remove ${row.key || `entry ${i + 1}`}`} size="icon-sm" onClick={() => onChange(value.filter((_, j) => j !== i))}>
+          <IconBtn label={`Remove ${row.key || `entry ${i + 1}`}`} size="icon-sm" onClick={() => onChange(value.filter((x) => x.id !== row.id))}>
             <Trash2Icon />
           </IconBtn>
+          {retype(row) && (
+            <p id={`kv-retype-${row.id}`} className="text-xs font-medium text-amber-800 sm:col-span-full dark:text-amber-300">
+              Type the value again to make it visible. A stored secret is never shown, so it can't be filled in for you.
+            </p>
+          )}
         </div>
       ))}
-      <Button type="button" variant="outline" size="sm" onClick={() => onChange([...value, { key: "", value: "", secret: true }])}>
+      <Button type="button" variant="outline" size="sm" onClick={() => onChange([...value, kv()])}>
         <PlusIcon /> {addLabel}
       </Button>
     </div>
   )
 }
 
-// ───────────────────────── list editors ─────────────────────────
+export type Pending<T> = { flush: () => T[] | null }
+
+const onEnter = (add: () => unknown) => (e: React.KeyboardEvent) => {
+  if (e.key !== "Enter") return
+  e.preventDefault()
+  add()
+}
+
+function DraftError({ id, error }: { id: string; error: string | null }) {
+  if (!error) return null
+  return (
+    <p id={id} role="alert" className="text-xs text-destructive">
+      {error}
+    </p>
+  )
+}
 
 export function StringListEditor({
   value,
@@ -218,6 +309,7 @@ export function StringListEditor({
   label,
   validate,
   disabled,
+  ref,
 }: {
   value: string[]
   onChange: (v: string[]) => void
@@ -225,31 +317,36 @@ export function StringListEditor({
   label: string
   validate?: (v: string) => string | null
   disabled?: boolean
+  ref?: React.Ref<Pending<string>>
 }) {
   const [draft, setDraft] = React.useState("")
   const [error, setError] = React.useState<string | null>(null)
+  const errorId = React.useId()
   const add = () => {
     const v = draft.trim()
-    if (!v) return
-    const err = validate?.(v) ?? (value.includes(v) ? "Already in the list." : null)
-    if (err) return setError(err)
-    onChange([...value, v])
+    if (!v) return value
+    const problem = validate?.(v) ?? (value.includes(v) ? "Already in the list." : null)
+    setError(problem)
+    if (problem) return null
+    const next = [...value, v]
+    onChange(next)
     setDraft("")
-    setError(null)
+    return next
   }
+  React.useImperativeHandle(ref, () => ({ flush: add }))
   return (
     <div className="w-full space-y-2">
       {value.length > 0 && (
         <ul className="flex flex-wrap gap-1.5">
           {value.map((v) => (
-            <li key={v} className="inline-flex h-6 items-center gap-1 rounded-md border bg-muted/60 pr-0.5 pl-2 font-mono text-xs">
+            <li key={v} className={cn(CHIP, "pl-2 font-mono")}>
               {v}
               <button
                 type="button"
                 disabled={disabled}
                 aria-label={`Remove ${v}`}
                 onClick={() => onChange(value.filter((x) => x !== v))}
-                className="flex size-5 items-center justify-center rounded text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                className={CHIP_REMOVE}
               >
                 <XIcon className="size-3" />
               </button>
@@ -261,30 +358,19 @@ export function StringListEditor({
         <Input
           aria-label={label}
           aria-invalid={!!error}
+          aria-describedby={error ? errorId : undefined}
           value={draft}
           disabled={disabled}
           placeholder={placeholder}
-          onChange={(e) => {
-            setDraft(e.target.value)
-            setError(null)
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault()
-              add()
-            }
-          }}
+          onChange={(e) => (setDraft(e.target.value), setError(null))}
+          onKeyDown={onEnter(add)}
           className="max-w-xs font-mono text-[0.8125rem]"
         />
         <Button type="button" variant="outline" onClick={add} disabled={disabled || !draft.trim()}>
           Add
         </Button>
       </div>
-      {error && (
-        <p role="alert" className="text-xs text-destructive">
-          {error}
-        </p>
-      )}
+      <DraftError id={errorId} error={error} />
     </div>
   )
 }
@@ -292,25 +378,48 @@ export function StringListEditor({
 const CIDR_RE = /^((\d{1,3}\.){3}\d{1,3}\/\d{1,2}|[0-9a-fA-F:]+\/\d{1,3})$/
 export const validateCidr = (v: string) => (CIDR_RE.test(v) ? null : "Enter an IP range such as 10.20.30.0/24.")
 
-export function CidrEditor({ value, onChange, disabled }: { value: CidrRule[]; onChange: (v: CidrRule[]) => void; disabled?: boolean }) {
+export function CidrEditor({
+  value,
+  onChange,
+  disabled,
+  ref,
+}: {
+  value: CidrRule[]
+  onChange: (v: CidrRule[]) => void
+  disabled?: boolean
+  ref?: React.Ref<Pending<CidrRule>>
+}) {
   const [cidr, setCidr] = React.useState("")
   const [ports, setPorts] = React.useState("")
   const [error, setError] = React.useState<string | null>(null)
+  const errorId = React.useId()
   const add = () => {
     const c = cidr.trim()
-    const err = validateCidr(c) ?? (value.some((r) => r.cidr === c) ? "Already in the list." : null)
-    if (err) return setError(err)
     const list = ports
       .split(/[,\s]+/)
       .filter(Boolean)
       .map(Number)
-    if (list.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) return setError("Ports must be numbers between 1 and 65535.")
-    if (list.includes(53)) return setError("Port 53 is always blocked; DNS goes through the hortus proxy.")
-    onChange([...value, { cidr: c, ports: list }])
+    if (!c && !list.length) return value
+    const problem = !c
+      ? "Enter the IP range these ports belong to."
+      : (validateCidr(c) ??
+        (value.some((r) => r.cidr === c)
+          ? "Already in the list."
+          : list.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)
+            ? "Ports must be numbers between 1 and 65535."
+            : list.includes(53)
+              ? "Port 53 is always blocked; DNS goes through the hortus proxy."
+              : null))
+    setError(problem)
+    if (problem) return null
+    const next = [...value, { cidr: c, ports: list }]
+    onChange(next)
     setCidr("")
     setPorts("")
-    setError(null)
+    return next
   }
+  React.useImperativeHandle(ref, () => ({ flush: add }))
+  const field = { disabled, "aria-invalid": !!error, "aria-describedby": error ? errorId : undefined, onKeyDown: onEnter(add) }
   return (
     <div className="w-full space-y-2">
       {value.length > 0 && (
@@ -318,7 +427,7 @@ export function CidrEditor({ value, onChange, disabled }: { value: CidrRule[]; o
           {value.map((r) => (
             <li key={r.cidr} className="flex items-center gap-3 px-3 py-1.5 text-sm">
               <span className="font-mono text-[0.8125rem]">{r.cidr}</span>
-              <span className="text-xs text-muted-foreground">{r.ports.length ? `ports ${r.ports.join(", ")}` : "all ports except 53"}</span>
+              <span className="text-xs text-muted-foreground">{r.ports?.length ? `ports ${r.ports.join(", ")}` : "all ports except 53"}</span>
               <IconBtn
                 label={`Remove ${r.cidr}`}
                 size="icon-sm"
@@ -335,32 +444,222 @@ export function CidrEditor({ value, onChange, disabled }: { value: CidrRule[]; o
       <div className="flex flex-wrap gap-2">
         <Input
           aria-label="IP range"
-          aria-invalid={!!error}
           value={cidr}
-          disabled={disabled}
           placeholder="10.20.30.0/24"
           onChange={(e) => (setCidr(e.target.value), setError(null))}
           className="w-44 font-mono text-[0.8125rem]"
+          {...field}
         />
         <Input
           aria-label="Ports (optional, comma separated)"
           value={ports}
-          disabled={disabled}
           placeholder="Ports, e.g. 443, 22 (optional)"
           onChange={(e) => (setPorts(e.target.value), setError(null))}
           className="w-60 font-mono text-[0.8125rem]"
-          onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), add())}
+          {...field}
         />
         <Button type="button" variant="outline" onClick={add} disabled={disabled || !cidr.trim()}>
           Add
         </Button>
       </div>
+      <DraftError id={errorId} error={error} />
+    </div>
+  )
+}
+
+const FormError = React.createContext<string | undefined>(undefined)
+
+export function FieldBlock({
+  label,
+  htmlFor,
+  hint,
+  error,
+  children,
+  className,
+}: {
+  label: string
+  htmlFor?: string
+  hint?: React.ReactNode
+  error?: string | null
+  children: React.ReactNode
+  className?: string
+}) {
+  const id = React.useId()
+  const formError = React.useContext(FormError)
+  const existingDescribedBy = React.isValidElement<{ "aria-describedby"?: string }>(children) ? children.props["aria-describedby"] : undefined
+  const describedBy = [error ? `${id}-error` : hint ? `${id}-hint` : undefined, existingDescribedBy, formError].filter(Boolean).join(" ")
+  const field = {
+    ...(!htmlFor && { "aria-labelledby": `${id}-label` }),
+    ...(describedBy && { "aria-describedby": describedBy }),
+    ...(error && { "aria-invalid": true }),
+  }
+  return (
+    <div className={cn("min-w-0 space-y-1.5", className)}>
+      <Label id={`${id}-label`} htmlFor={htmlFor}>
+        {label}
+      </Label>
+      {React.isValidElement(children) ? React.cloneElement(children, field) : children}
+      {hint && !error && (
+        <p id={`${id}-hint`} className="text-xs [overflow-wrap:anywhere] text-muted-foreground">
+          {hint}
+        </p>
+      )}
       {error && (
-        <p role="alert" className="text-xs text-destructive">
+        <p id={`${id}-error`} role="alert" className="text-xs [overflow-wrap:anywhere] text-destructive">
           {error}
         </p>
       )}
     </div>
+  )
+}
+
+export function EventsPicker({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
+  const preset = eventPreset(value)
+  const selected = preset === "all" ? EVENT_TYPES : value
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap gap-2">
+        {(
+          [
+            ["actionable", "Actionable events", ACTIONABLE_EVENTS],
+            ["all", "All events", ALL_EVENTS],
+          ] as const
+        ).map(([key, label, events]) => (
+          <Button
+            key={key}
+            type="button"
+            size="sm"
+            variant={preset === key ? "secondary" : "outline"}
+            aria-pressed={preset === key}
+            onClick={() => onChange(events)}
+          >
+            {preset === key && <CheckIcon />} {label}
+          </Button>
+        ))}
+      </div>
+      <p className="text-xs text-muted-foreground">
+        {preset === "actionable"
+          ? "Everything except “Turn completed”, so routine replies don't notify you. Tick “Turn completed” to include it."
+          : preset === "all"
+            ? "Every event, including each completed turn."
+            : `Your own selection: ${selected.length} of ${EVENT_TYPES.length} events.`}
+      </p>
+      <div role="group" aria-label="Events" className="grid gap-x-4 gap-y-1.5 rounded-lg border p-3 sm:grid-cols-2">
+        {EVENT_TYPES.map((event) => (
+          <label key={event} className="flex cursor-pointer items-center gap-2 text-sm">
+            <Checkbox
+              checked={selected.includes(event)}
+              onCheckedChange={(checked) => {
+                const next = EVENT_TYPES.filter((e) => (e === event ? checked === true : selected.includes(e)))
+                onChange(next.length === EVENT_TYPES.length ? ALL_EVENTS : next)
+              }}
+            />
+            {EVENT_LABEL[event]}
+          </label>
+        ))}
+      </div>
+      {value.length === 0 && (
+        <p role="alert" className="text-xs text-destructive">
+          Choose at least one event. To stop notifications for a while, turn the channel off instead.
+        </p>
+      )}
+    </div>
+  )
+}
+
+export function useEdit<T>() {
+  const [state, setState] = React.useState<{ open: boolean; item: T | null }>({ open: false, item: null })
+  return {
+    item: state.item,
+    open: (item: T | null = null) => setState({ open: true, item }),
+    close: () => setState((s) => ({ ...s, open: false })),
+    dialog: { open: state.open, onOpenChange: (open: boolean) => setState((s) => ({ ...s, open })) },
+  }
+}
+
+export function FormDialog({
+  open,
+  onOpenChange,
+  children,
+  className,
+  ...content
+}: { open: boolean; onOpenChange: (open: boolean) => void; children: React.ReactNode; className?: string } & Pick<
+  React.ComponentProps<typeof DialogContent>,
+  "onEscapeKeyDown" | "onInteractOutside"
+>) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className={cn("flex max-h-[92svh] flex-col gap-0 p-0 sm:max-w-xl", className)} onInteractOutside={(e) => e.preventDefault()} {...content}>
+        {children}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export function DialogForm<T>({
+  title,
+  description,
+  submitLabel,
+  canSubmit = true,
+  errorTitle = "Could not save",
+  destructive,
+  noValidate,
+  save,
+  onSaved,
+  onCancel,
+  children,
+}: {
+  title: string
+  description: React.ReactNode
+  submitLabel: string
+  canSubmit?: boolean
+  errorTitle?: string
+  destructive?: boolean
+  noValidate?: boolean
+  save: () => Result<T> | Promise<Result<T> | null> | null
+  onSaved: (value: T) => void
+  onCancel: () => void
+  children: React.ReactNode
+}) {
+  const [error, setError] = React.useState<string | null>(null)
+  const [busy, run] = useBusy()
+  const errorId = React.useId()
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault()
+    void run(async () => {
+      const r = await save()
+      if (!r) return
+      if (r.ok) onSaved(r.value)
+      else setError(r.error)
+    })
+  }
+  return (
+    <>
+      <DialogHeader className="border-b px-5 py-4">
+        <DialogTitle>{title}</DialogTitle>
+        <DialogDescription>{description}</DialogDescription>
+      </DialogHeader>
+      <form onSubmit={submit} onChange={() => setError(null)} noValidate={noValidate} className="flex min-h-0 flex-1 flex-col">
+        <FormError value={error ? errorId : undefined}>
+          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">{children}</div>
+        </FormError>
+        {error && (
+          <div id={errorId} role="alert" className="border-t px-5 py-3">
+            <Callout tone="rose" title={errorTitle}>
+              {error}
+            </Callout>
+          </div>
+        )}
+        <DialogFooter className="m-0 border-t px-5 py-3">
+          <Button type="button" variant="outline" onClick={onCancel}>
+            Cancel
+          </Button>
+          <Button type="submit" variant={destructive ? "destructive" : "default"} disabled={busy || !canSubmit}>
+            {submitLabel}
+          </Button>
+        </DialogFooter>
+      </form>
+    </>
   )
 }
 
@@ -420,251 +719,5 @@ export function DnsZoneEditor({ value, onChange }: { value: DnsZone[]; onChange:
         </p>
       )}
     </div>
-  )
-}
-
-// ───────────────────────── notification events ─────────────────────────
-
-export const EVENT_LABEL: Record<string, string> = {
-  turn_completed: "Turn completed",
-  plan_approval_needed: "Plan needs approval",
-  credential_approval_needed: "Credential request",
-  mcp_approval_needed: "Connector request",
-  rollback_approval_needed: "Request to return to Plan mode",
-  schedule_approval_needed: "Schedule needs approval",
-  web_site_approval_needed: "Web app needs approval",
-  classifier_halted: "Paused by a safety check",
-  workspace_config_invalid: "Workspace needs setup",
-  resource_revoked: "Resource revoked",
-  credential_revoked: "Credential revoked",
-  session_completed: "Scheduled run completed",
-  session_failed: "Session failed",
-  budget_or_timeout_reached: "Budget or timeout reached",
-  quota_exceeded: "Disk quota exceeded",
-  schedule_skill_changed: "Schedule paused (skill changed)",
-  web_site_crashed: "Web app keeps crashing",
-  web_vm_stopped: "Web apps stopped",
-}
-
-export function EventsPicker({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
-  const all = value.includes("*")
-  const actionable = !all && value.length === ACTIONABLE_EVENTS.length && ACTIONABLE_EVENTS.every((e) => value.includes(e))
-  const preset = all ? "all" : actionable ? "actionable" : "custom"
-  const selected = all ? [...EVENT_TYPES] : value
-  return (
-    <div className="space-y-3">
-      <RadioGroup
-        value={preset}
-        onValueChange={(v) => onChange(v === "all" ? ["*"] : v === "actionable" ? [...ACTIONABLE_EVENTS] : selected.filter((e) => e !== "*"))}
-        className="flex flex-wrap gap-x-5 gap-y-2"
-        aria-label="Event preset"
-      >
-        {(
-          [
-            ["actionable", "Actionable events"],
-            ["all", "All events"],
-            ["custom", "Custom"],
-          ] as const
-        ).map(([v, label]) => (
-          <label key={v} className="flex cursor-pointer items-center gap-2 text-sm">
-            <RadioGroupItem value={v} /> {label}
-          </label>
-        ))}
-      </RadioGroup>
-      {preset === "actionable" && <p className="text-xs text-muted-foreground">Everything except “Turn completed”, so routine replies don't page you.</p>}
-      <div className="grid gap-x-4 gap-y-1.5 rounded-lg border p-3 sm:grid-cols-2">
-        {EVENT_TYPES.map((e) => (
-          <label key={e} className="flex cursor-pointer items-center gap-2 text-sm">
-            <Checkbox
-              checked={selected.includes(e)}
-              onCheckedChange={(c) => {
-                const next = c ? [...selected, e] : selected.filter((x) => x !== e)
-                onChange(next.length === EVENT_TYPES.length ? ["*"] : next)
-              }}
-            />
-            {EVENT_LABEL[e]}
-          </label>
-        ))}
-      </div>
-      {!all && value.length === 0 && (
-        <p role="alert" className="text-xs text-destructive">
-          Select at least one event. To mute a channel, disable it instead.
-        </p>
-      )}
-    </div>
-  )
-}
-
-// ───────────────────────── credential / MCP picker ─────────────────────────
-
-export function MountWarnings({ credentialIds }: { credentialIds: ID[] }) {
-  const db = useDb()
-  const creds = db.credentials.filter((c) => credentialIds.includes(c.id))
-  const collisions = envCollisions(creds)
-  const overlaps = domainOverlaps(creds)
-  if (!collisions.length && !overlaps.length) return null
-  return (
-    <div className="space-y-2">
-      {collisions.map((c) => (
-        <Callout key={c.key} tone="rose" title={`${c.key} is defined by ${c.names.join(" and ")}`}>
-          Two credentials used together cannot set the same variable. Uncheck one of them.
-        </Callout>
-      ))}
-      {overlaps.map((o) => (
-        <Callout key={`${o.a}-${o.b}-${o.domain}`} tone="amber" title={`${o.a} and ${o.b} both cover ${o.domain}`}>
-          Two of these browser logins cover the same site. Both are used; where they conflict, the one listed later wins.
-        </Callout>
-      ))}
-    </div>
-  )
-}
-
-export function ResourceChecklist({
-  credentials,
-  mcpServers,
-  credentialIds,
-  mcpServerIds,
-  onChange,
-  disabled,
-  emptyHint,
-}: {
-  credentials: Credential[]
-  mcpServers: McpServer[]
-  credentialIds: ID[]
-  mcpServerIds: ID[]
-  onChange: (credentialIds: ID[], mcpServerIds: ID[]) => void
-  disabled?: boolean
-  emptyHint?: string
-}) {
-  const toggle = (list: ID[], id: ID) => (list.includes(id) ? list.filter((x) => x !== id) : [...list, id])
-  if (!credentials.length && !mcpServers.length)
-    return <p className="text-sm text-muted-foreground">{emptyHint ?? "No credentials or connectors are enabled on this workspace."}</p>
-  return (
-    <div className="space-y-3">
-      {credentials.length > 0 && (
-        <fieldset disabled={disabled}>
-          <legend className="mb-1 text-xs font-medium text-muted-foreground">Credentials</legend>
-          <div className="space-y-0.5">
-            {credentials.map((c) => (
-              <label key={c.id} className="flex cursor-pointer items-start gap-2.5 rounded-md px-1.5 py-1.5 hover:bg-muted">
-                <Checkbox
-                  className="mt-0.5"
-                  disabled={disabled}
-                  checked={credentialIds.includes(c.id)}
-                  onCheckedChange={() => onChange(toggle(credentialIds, c.id), mcpServerIds)}
-                />
-                <span className="min-w-0 flex-1 text-sm">
-                  <span className="flex flex-wrap items-center gap-1.5">
-                    <KeyRoundIcon className="size-3.5 text-muted-foreground" />
-                    <span className="font-mono text-[0.8125rem]">{c.name}</span>
-                    <Pill>{c.kind === "env" ? "API keys" : "Browser login"}</Pill>
-                  </span>
-                  <span className="block text-xs text-muted-foreground">
-                    {c.kind === "env" ? c.env.map((e) => e.key).join(", ") : c.targetDomains.join(", ")}
-                  </span>
-                </span>
-              </label>
-            ))}
-          </div>
-        </fieldset>
-      )}
-      {mcpServers.length > 0 && (
-        <fieldset disabled={disabled}>
-          <legend className="mb-1 text-xs font-medium text-muted-foreground">Connectors</legend>
-          <div className="space-y-0.5">
-            {mcpServers.map((m) => (
-              <label key={m.id} className="flex cursor-pointer items-start gap-2.5 rounded-md px-1.5 py-1.5 hover:bg-muted">
-                <Checkbox
-                  className="mt-0.5"
-                  disabled={disabled}
-                  checked={mcpServerIds.includes(m.id)}
-                  onCheckedChange={() => onChange(credentialIds, toggle(mcpServerIds, m.id))}
-                />
-                <span className="min-w-0 flex-1 text-sm">
-                  <span className="flex flex-wrap items-center gap-1.5">
-                    <PlugIcon className="size-3.5 text-muted-foreground" />
-                    <span className="font-mono text-[0.8125rem]">{m.name}</span>
-                  </span>
-                  <span className="block text-xs text-muted-foreground">{m.description || m.url}</span>
-                </span>
-              </label>
-            ))}
-          </div>
-        </fieldset>
-      )}
-      <MountWarnings credentialIds={credentialIds} />
-    </div>
-  )
-}
-
-export function FieldBlock({
-  label,
-  htmlFor,
-  hint,
-  error,
-  children,
-  className,
-}: {
-  label: string
-  htmlFor?: string
-  hint?: React.ReactNode
-  error?: string | null
-  children: React.ReactNode
-  className?: string
-}) {
-  return (
-    <div className={cn("space-y-1.5", className)}>
-      <Label htmlFor={htmlFor}>{label}</Label>
-      {children}
-      {hint && !error && <p className="text-xs text-muted-foreground">{hint}</p>}
-      {error && (
-        <p role="alert" className="text-xs text-destructive">
-          {error}
-        </p>
-      )}
-    </div>
-  )
-}
-
-export function MultiSelect({
-  label,
-  options,
-  value,
-  onChange,
-  placeholder,
-}: {
-  label: string
-  options: { id: string; label: string }[]
-  value: string[]
-  onChange: (v: string[]) => void
-  placeholder: string
-}) {
-  return (
-    <Popover>
-      <PopoverTrigger asChild>
-        <Button type="button" variant="outline" aria-label={label} className="w-full justify-between font-normal">
-          <span className="truncate">
-            {value.length ? (
-              options
-                .filter((o) => value.includes(o.id))
-                .map((o) => o.label)
-                .join(", ")
-            ) : (
-              <span className="text-muted-foreground">{placeholder}</span>
-            )}
-          </span>
-          <ChevronsUpDownIcon className="text-muted-foreground" />
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent align="start" className="max-h-64 w-(--radix-popover-trigger-width) min-w-56 overflow-y-auto p-1.5">
-        {options.length === 0 && <p className="px-2 py-1.5 text-sm text-muted-foreground">Nothing available</p>}
-        {options.map((o) => (
-          <label key={o.id} className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
-            <Checkbox checked={value.includes(o.id)} onCheckedChange={(c) => onChange(c ? [...value, o.id] : value.filter((x) => x !== o.id))} />
-            {o.label}
-          </label>
-        ))}
-      </PopoverContent>
-    </Popover>
   )
 }

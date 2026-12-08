@@ -6,7 +6,7 @@ import "./index.css"
 
 import { ErrorBoundary } from "@/components/error-boundary"
 import { ConfirmHost } from "@/components/shared"
-import { Toaster } from "@/components/ui/sonner"
+import { Toaster } from "@/components/ui/toaster"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import App from "./App.tsx"
 
@@ -19,7 +19,7 @@ createRoot(document.getElementById("root")!).render(
         </BrowserRouter>
       </ErrorBoundary>
       <ConfirmHost />
-      <Toaster position="top-center" closeButton />
+      <Toaster />
     </TooltipProvider>
   </StrictMode>,
 )

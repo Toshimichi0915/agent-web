@@ -1,0 +1,188 @@
+import { LLM_ROLE_LABELS, type LlmRole } from "./llm"
+import type { CheckKind, CheckStatus, EventType, ScheduleMode } from "./types"
+
+export const EVENT_LABELS: Record<EventType | "test", string> = {
+  turn_completed: "Turn completed",
+  plan_approval_needed: "Plan approval needed",
+  credential_approval_needed: "Credential approval needed",
+  mcp_approval_needed: "Connector approval needed",
+  rollback_approval_needed: "Rollback approval needed",
+  schedule_approval_needed: "Schedule approval needed",
+  web_site_approval_needed: "Web app approval needed",
+  classifier_halted: "Safety check paused the session",
+  workspace_config_invalid: "Workspace needs attention",
+  resource_revoked: "Access removed",
+  credential_revoked: "Credential access revoked",
+  session_completed: "Scheduled run completed",
+  session_failed: "Session failed",
+  budget_or_timeout_reached: "Budget or time limit reached",
+  quota_exceeded: "Disk quota exceeded",
+  web_site_crashed: "Web app keeps crashing",
+  web_vm_stopped: "Web apps stopped",
+  schedule_check_failed: "Schedule check needs attention",
+  schedule_check_error: "Schedule check keeps failing to run",
+  schedule_skill_changed: "Scheduled skill changed",
+  test: "Test notification",
+}
+
+type Form = "done" | "now" | "next" | "tried"
+
+const TOOLS: Record<string, [done: string, now: string, base: string, arg?: string]> = {
+  Read: ["Read", "Reading", "read", "path"],
+  LS: ["Listed", "Listing", "list", "path"],
+  Glob: ["Looked for files", "Looking for files", "look for files", "pattern"],
+  Grep: ["Searched for", "Searching for", "search for", "pattern"],
+  Bash: ["Ran", "Running", "run", "command"],
+  Write: ["Wrote", "Writing", "write", "path"],
+  Edit: ["Edited", "Editing", "edit", "path"],
+  dof_list: ["Listed data sources", "Listing data sources", "list data sources"],
+  dof_search: ["Searched data sources for", "Searching data sources for", "search data sources for", "q"],
+  dof_read: ["Read document", "Reading document", "read document", "doc_id"],
+  dof_read_attachment: ["Read attachment", "Reading attachment", "read attachment", "attachment_id"],
+  web_search: ["Searched the web for", "Searching the web for", "search the web for", "query"],
+  web_fetch: ["Fetched", "Fetching", "fetch", "url"],
+  browser_navigate: ["Opened", "Opening", "open", "url"],
+  browser_click: ["Clicked", "Clicking", "click", "selector"],
+  browser_type: ["Typed into", "Typing into", "type into", "selector"],
+  browser_eval: ["Ran a script on the page", "Running a script on the page", "run a script on the page"],
+  browser_snapshot: ["Read the page", "Reading the page", "read the page"],
+  browser_screenshot: ["Took a screenshot", "Taking a screenshot", "take a screenshot"],
+  submit_plan: ["Submitted a plan", "Submitting a plan", "submit a plan"],
+  request_schedule: ["Asked for a schedule", "Asking for a schedule", "ask for a schedule", "name"],
+  request_schedule_change: ["Asked to change a schedule", "Asking to change a schedule", "ask to change a schedule", "name"],
+  schedule_list: ["Listed schedules", "Listing schedules", "list schedules"],
+  schedule_logs: ["Read the check log of schedule", "Reading the check log of schedule", "read the check log of schedule", "schedule"],
+  request_credential: ["Asked for a credential", "Asking for a credential", "ask for a credential", "name"],
+  request_mcp_server: ["Asked for a connector", "Asking for a connector", "ask for a connector", "name"],
+  request_plan_rollback: ["Asked to go back to Plan mode", "Asking to go back to Plan mode", "ask to go back to Plan mode"],
+  request_web_site: ["Asked to host a web app", "Asking to host a web app", "ask to host a web app", "name"],
+  web_list: ["Listed web apps", "Listing web apps", "list web apps"],
+  web_logs: ["Read the logs of web app", "Reading the logs of web app", "read the logs of web app", "site"],
+  web_restart: ["Restarted web app", "Restarting web app", "restart web app", "site"],
+}
+
+function verb(form: Form, [done, now, base]: [string, string, string, string?]): string {
+  return form === "done" ? done : form === "now" ? now : form === "next" ? `Will ${base}` : `Tried to ${base}`
+}
+
+function withLine(target: string, fromLine: unknown): string {
+  return target && typeof fromLine === "number" && Number.isInteger(fromLine) && fromLine > 1 ? `from line ${fromLine}: ${target}` : target
+}
+
+export function toolSummary(name: string, args: unknown, form: Form = "done"): { verb: string; target: string } {
+  const connector = /^mcp__(.+?)__(.+)$/.exec(name)
+  if (connector) return { verb: `${verb(form, ["Used", "Using", "use"])} ${connector[1]}:`, target: connector[2]! }
+  const input = (args && typeof args === "object" ? args : null) as Record<string, unknown> | null
+  if (name === "web_fetch") {
+    const url = typeof input?.url === "string" ? input.url : ""
+    if (typeof input?.prompt === "string" && input.prompt.trim()) {
+      return { verb: verb(form, ["Summarized", "Summarizing", "summarize"]), target: url }
+    }
+    if (typeof input?.pattern === "string" && input.pattern.trim()) {
+      return { verb: verb(form, ["Searched for", "Searching for", "search for"]), target: url ? `"${input.pattern}" in ${url}` : `"${input.pattern}"` }
+    }
+    return { verb: verb(form, TOOLS.web_fetch!), target: withLine(url, input?.start_line) }
+  }
+  const tool = TOOLS[name === "request_schedule" && input?.schedule_id ? "request_schedule_change" : name]
+  const value = tool?.[3] ? input?.[tool[3]] : ""
+  const target = typeof value === "string" && value ? value : name === "LS" ? "/workspace" : ""
+  const fromLine = name === "Read" ? input?.offset : name === "dof_read" || name === "dof_read_attachment" ? input?.start_line : undefined
+  return { verb: tool ? verb(form, tool) : name, target: withLine(target, fromLine) }
+}
+
+const ERROR_TEXT: Record<string, string> = {
+  max_runtime: "it ran longer than its time limit",
+  budget_usd: "it used up its budget",
+  max_turns: "it reached its turn limit",
+  global_daily_usd: "today's spending limit for this server was reached",
+  workspace_daily_usd: "today's spending limit for this workspace was reached",
+  paused: "hortus was paused by a System Admin",
+  classifier_halted: "the safety check blocked several of its actions in a row",
+  daemon_restarted: "hortus restarted while it was running",
+  quota_exceeded: "the workspace is over its disk quota",
+  host_disk_low: "the server is low on disk space",
+  credential_revoked: "a credential it used was removed or is no longer allowed",
+  resource_revoked: "a connector or data source it used was removed or is no longer allowed",
+  user_disabled: "the account of the person driving it was disabled",
+  access_revoked: "the person driving it lost access to this workspace",
+  schedule_unauthorized: "the workspace no longer has an active admin",
+  schedule_deleted: "its schedule was deleted",
+  schedule_updated: "its schedule was changed to notify only",
+  config_invalid: "the workspace needed attention from an admin before it could start",
+  workspace_deleted: "its workspace was being deleted",
+  secret_sync_failed: "its credentials could not be delivered to the sandbox",
+  llm_error: "the model request failed",
+  vm_boot_failed: "its sandbox could not start",
+  internal_error: "something went wrong inside hortus",
+  skill_hash_mismatch: "its trusted skill file changed",
+  skill_unavailable: "its skill file could not be loaded",
+}
+
+export const errorText = (error: string) => ERROR_TEXT[error] ?? error.replaceAll("_", " ")
+
+export const ownerProblemText = (problem: "user_disabled" | "no_active_admin", what: string) =>
+  problem === "user_disabled"
+    ? `The workspace owner's account was disabled, so its ${what} can't run.`
+    : `This group has no active Workspace Admin, so its ${what} can't run until a System Admin assigns one.`
+
+const WEB_ERROR_TEXT: Record<string, string> = {
+  credential_revoked: "A credential it uses was turned off or deleted, so hortus turned the app off. Check its credentials, then turn it back on.",
+  quota_exceeded: "The workspace ran out of disk space. Free up space, then start the web sandbox again.",
+  host_disk_low: "The hortus server is low on disk space. Ask a System Admin to free some up, then start the web sandbox again.",
+  vm_crash_loop: "The web sandbox crashed several times in a row and was stopped. Check the app logs, then start it again.",
+  mux_protocol_violation: "The web sandbox sent unexpected data and was stopped as a precaution. Start it again; if it happens again, check what the apps run.",
+  user_disabled: ownerProblemText("user_disabled", "apps"),
+  no_active_admin: ownerProblemText("no_active_admin", "apps"),
+  stopped_manually: "A Workspace Admin stopped it.",
+  stopped_by_system_admin: "A System Admin stopped it.",
+  hosting_off: "Web hosting is turned off on this hortus server. A System Admin can turn it on by setting web.base_domain in hortusd.json.",
+  pool_full: "All web sandboxes on this server are in use, so these apps can't start. Try again later, or ask a System Admin to raise vm.max_web.",
+  boot_failed: "The web sandbox could not start. Try again; if it keeps failing, ask a System Admin to check the hortusd log.",
+}
+
+export const webErrorText = (error: string) => WEB_ERROR_TEXT[error] ?? `It stopped because ${errorText(error)}.`
+
+export const roleInPreset = (role: LlmRole, presetName: string) => `${LLM_ROLE_LABELS[role]} in “${presetName}”`
+
+const CHECK_STATUS_TEXT: Record<CheckStatus, (found: string, acted: string) => string> = {
+  ok: () => "Check passed",
+  failed: (found) => found,
+  triggered: (found, acted) => `${found} and ${acted}`,
+  suppressed_threshold: (found) => `${found}; waiting for more failed checks in a row before acting`,
+  suppressed_overlap: () => "Didn't act: the previous run is still going",
+  suppressed_transition: (found) => `${found}; already acted, waiting for a check to pass first`,
+  suppressed_cooldown: (found) => `${found}; waiting before acting again`,
+  suppressed_daily_cap: (found) => `${found}; today's limit of actions is reached`,
+  suppressed_paused: () => "Didn't act: hortus is paused",
+  suppressed_budget: () => "Didn't act: today's spending limit is reached",
+  suppressed_config_invalid: () => "Didn't act: the run couldn't start",
+  skipped_vm_busy: () => "Skipped: the check sandbox was busy",
+  skipped_quota: () => "Skipped: the workspace is over its disk quota",
+  skipped_disk_low: () => "Skipped: the server is low on disk space",
+  check_error: () => "The check could not run",
+}
+
+export function checkStatusText(status: CheckStatus, context: { mode?: ScheduleMode; kind?: CheckKind } = {}): string {
+  const found = context.kind === "dof" ? "Found new items" : "Found a problem"
+  const acted = context.mode === "script" ? "notified the admins" : context.mode ? "started a run" : "acted"
+  return CHECK_STATUS_TEXT[status](found, acted)
+}
+
+const EXIT_CODE_HINTS: Record<number, string> = {
+  126: "the command is not executable",
+  127: "command not found",
+  137: "killed, often because it ran out of memory",
+  143: "stopped by the system",
+}
+
+export const exitCodeHint = (code: number | null) => (code === null ? undefined : EXIT_CODE_HINTS[code])
+
+export const stoppedText = (signal: string | null) =>
+  signal === "SIGKILL" ? "Stopped: it was killed, often because it ran out of memory" : "Stopped by the system before it finished"
+
+const SCHEDULE_ERROR_TEXT: Record<string, string> = {
+  credential_revoked: "A credential it uses was removed or is no longer allowed here, so hortus turned it off. Fix its credentials, then turn it on.",
+  resource_revoked: "A connector or data source it uses was removed or is no longer allowed here, so hortus turned it off. Fix its settings, then turn it on.",
+}
+
+export const scheduleErrorText = (error: string) => SCHEDULE_ERROR_TEXT[error] ?? error.replaceAll("_", " ")

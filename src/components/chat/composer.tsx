@@ -1,12 +1,13 @@
 import {
   AlertTriangleIcon,
   ArrowUpIcon,
+  ClockIcon,
   EyeIcon,
   FileIcon,
   FolderIcon,
   InfoIcon,
   PaperclipIcon,
-  PlusIcon,
+  PencilIcon,
   SearchIcon,
   ShieldCheckIcon,
   SparklesIcon,
@@ -18,62 +19,65 @@ import {
 } from "lucide-react"
 import * as React from "react"
 import { Link } from "react-router"
-import { toast } from "sonner"
 
 import { IconBtn, PiBadge, Pill } from "@/components/shared"
 import { SkillPreviewSheet, SkillTrustBadge } from "@/components/skills"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { addUpload } from "@/lib/actions"
-import { bytes } from "@/lib/format"
+import { useLeave } from "@/hooks/use-leave"
+import { touchOnly } from "@/hooks/use-mobile"
+import { addUpload, deleteUpload } from "@/lib/actions"
+import { focusSibling } from "@/lib/focus"
+import { bytes, plural, truncate } from "@/lib/format"
+import { userName } from "@/lib/perms"
 import { discoverWorkspaceContext, MAX_SKILLS_PER_TURN, parseLeadingSlashes, type DiscoveredSkill } from "@/lib/skills"
-import { useDb, useMe } from "@/lib/store"
-import type { ID, Session, SkillInvocationInput, Workspace } from "@/lib/types"
+import { getDraft, useDb, useDraft, useMe } from "@/lib/store"
+import { toast } from "@/lib/toast"
+import type { ID, PendingMessage, Session, SkillInvocationInput, Workspace } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
-export type ComposerHandle = { focus: () => void; setText: (t: string) => void }
+export type ComposerHandle = { focus: () => void; restore: (text: string, attachmentIds: ID[]) => void; setText: (text: string) => void }
 
-export const Composer = React.forwardRef<
-  ComposerHandle,
-  {
-    workspace: Workspace
-    session?: Session | null
-    placeholder: string
-    onSubmit: (text: string, attachmentIds: ID[], skillInvocations: SkillInvocationInput[]) => boolean
-    running?: boolean
-    onStop?: () => void
-    disabled?: boolean
-    toolbar?: React.ReactNode
-    autoFocus?: boolean
-    label?: string
-    planModeHint?: boolean
-    onSwitchToExecute?: () => void
-    switchToExecuteLabel?: string
-  }
->(function Composer(
-  {
-    workspace,
-    session,
-    placeholder,
-    onSubmit,
-    running,
-    onStop,
-    disabled,
-    toolbar,
-    autoFocus,
-    label = "Message hortus",
-    planModeHint,
-    onSwitchToExecute,
-    switchToExecuteLabel = "Switch to Execution",
-  },
+export function Composer({
+  workspace,
+  session,
+  draftKey,
+  placeholder,
+  onSubmit,
+  running,
+  onStop,
+  disabled,
+  toolbar,
+  autoFocus,
+  describedBy,
+  planModeHint,
+  onSwitchToExecute,
+  switchToExecuteLabel = "Switch to Execution",
   ref,
-) {
+}: {
+  workspace: Workspace
+  session?: Session | null
+  draftKey: string
+  placeholder: string
+  onSubmit: (text: string, attachmentIds: ID[], skillInvocations: SkillInvocationInput[]) => boolean | Promise<boolean>
+  running?: boolean
+  onStop?: () => void
+  disabled?: boolean
+  toolbar?: React.ReactNode
+  autoFocus?: boolean
+  describedBy?: string
+  planModeHint?: boolean
+  onSwitchToExecute?: () => void
+  switchToExecuteLabel?: string
+  ref?: React.Ref<ComposerHandle>
+}) {
   const db = useDb()
   const me = useMe()
-  const [text, setText] = React.useState("")
+  const [text, setText] = useDraft(draftKey, "")
   const [attached, setAttached] = React.useState<ID[]>([])
   const [selectedSkills, setSelectedSkills] = React.useState<DiscoveredSkill[]>([])
   const [dragging, setDragging] = React.useState(false)
+  const [busy, setBusy] = React.useState(false)
   const [pickerOpen, setPickerOpen] = React.useState(false)
   const [pickerMode, setPickerMode] = React.useState<"slash" | "button">("button")
   const [pickerQuery, setPickerQuery] = React.useState("")
@@ -82,9 +86,12 @@ export const Composer = React.forwardRef<
   const [previewKey, setPreviewKey] = React.useState<string | null>(null)
   const [dismissedSlash, setDismissedSlash] = React.useState(false)
   const area = React.useRef<HTMLTextAreaElement>(null)
-  const fileInput = React.useRef<HTMLInputElement>(null)
+  const action = React.useRef<HTMLButtonElement>(null)
+  const picker = React.useRef<HTMLInputElement>(null)
   const searchInput = React.useRef<HTMLInputElement>(null)
-  const dragDepth = React.useRef(0)
+  const depth = React.useRef(0)
+  const unsent = React.useRef<ID[]>([])
+  const seen = React.useRef<ID[]>([])
   const rootRef = React.useRef<HTMLDivElement>(null)
   const listboxId = React.useId()
   const pickerId = React.useId()
@@ -109,10 +116,10 @@ export const Composer = React.forwardRef<
 
   // Detect active `/query` at the start of textarea while typing (does not trigger on `/path/to/file`)
   const slashMatch = React.useMemo(() => {
-    if (disabled || running || dismissedSlash) return null
+    if (disabled || dismissedSlash) return null
     const m = text.match(/^\/([a-z0-9._:-]*)$/i)
     return m ? m[1] : null
-  }, [text, disabled, running, dismissedSlash])
+  }, [text, disabled, dismissedSlash])
 
   React.useEffect(() => {
     if (!text.startsWith("/")) setDismissedSlash(false)
@@ -198,17 +205,14 @@ export const Composer = React.forwardRef<
     document.getElementById(`${listboxId}-opt-${activeIdx}`)?.scrollIntoView({ block: "nearest" })
   }, [pickerOpen, activeIdx, listboxId, visibleSkills.length])
 
-  // Reset composer state cleanly when switching workspaces, sessions, or users
   React.useEffect(() => {
-    setText("")
-    setAttached([])
     setSelectedSkills([])
     setPickerOpen(false)
     setPickerQuery("")
     setFolderFilter("all")
     setPreviewKey(null)
     setDismissedSlash(false)
-  }, [workspace.id, session?.id, me.id])
+  }, [draftKey, me.id])
 
   // Close picker on outside click (keep open while SkillPreviewSheet portal is open)
   React.useEffect(() => {
@@ -220,17 +224,52 @@ export const Composer = React.forwardRef<
     return () => document.removeEventListener("mousedown", onDown)
   }, [pickerOpen, previewKey])
 
+  const uploads = db.uploads.filter((u) => attached.includes(u.id))
+  const typed = !!text.trim() || attached.length > 0 || liveSelected.length > 0
+  const ready = typed && !disabled && !busy
+  const mounted = useLeave(() => {
+    for (const id of unsent.current) deleteUpload(id)
+  })
+
+  React.useEffect(() => {
+    unsent.current = attached
+  }, [attached])
+
+  React.useEffect(() => {
+    const now = db.uploads.map((u) => u.id)
+    const gone = seen.current.filter((id) => !now.includes(id))
+    seen.current = now
+    if (gone.length) setAttached((ids) => ids.filter((id) => !gone.includes(id)))
+  }, [db.uploads])
+
   React.useImperativeHandle(ref, () => ({
     focus: () => area.current?.focus(),
-    setText: (t: string) => {
-      setDismissedSlash(false)
-      setText(t)
+    restore: (restored: string, ids: ID[]) => {
+      const current = (getDraft(draftKey) as string | undefined) ?? ""
+      const next = current.trim() ? `${restored}\n\n${current}` : restored
+      setText(next)
+      setAttached((current) => [...ids.filter((id) => !current.includes(id) && db.uploads.some((u) => u.id === id)), ...current])
       requestAnimationFrame(() => {
         area.current?.focus()
-        area.current?.setSelectionRange(t.length, t.length)
+        area.current?.setSelectionRange(next.length, next.length)
+      })
+    },
+    setText: (next: string) => {
+      setDismissedSlash(false)
+      setText(next)
+      requestAnimationFrame(() => {
+        area.current?.focus()
+        area.current?.setSelectionRange(next.length, next.length)
       })
     },
   }))
+
+  React.useEffect(() => {
+    const el = area.current
+    if (!el) return
+    el.setSelectionRange(el.value.length, el.value.length)
+    el.scrollTop = el.scrollHeight
+  }, [])
 
   React.useLayoutEffect(() => {
     const el = area.current
@@ -239,19 +278,21 @@ export const Composer = React.forwardRef<
     el.style.height = `${Math.min(el.scrollHeight, 240)}px`
   }, [text])
 
-  React.useEffect(() => {
-    if (autoFocus) area.current?.focus()
-  }, [autoFocus, workspace.id])
+  React.useLayoutEffect(() => {
+    if (!running && document.activeElement === action.current) area.current?.focus()
+  }, [running])
 
-  const addFiles = (files: FileList | File[]) => {
-    for (const f of Array.from(files)) {
-      const r = addUpload(workspace.id, { name: f.name, type: f.type || "application/octet-stream", size: f.size }, me.id)
-      if (!r.ok) toast.error(r.error)
-      else {
-        setAttached((a) => [...a, r.value.id])
-        if (r.value.piFlagged)
-          toast.warning(`${f.name} looks like it may contain instructions aimed at the agent. It is still attached, but treated as information only.`)
+  const attach = (files: Iterable<File>) => {
+    for (const file of files) {
+      const r = addUpload(workspace.id, { name: file.name, type: file.type || "application/octet-stream", size: file.size }, me.id)
+      if (!r.ok) {
+        toast.error(`${file.name}: ${r.error}`)
+        continue
       }
+      if (mounted.current) setAttached((ids) => [...ids, r.value.id])
+      else deleteUpload(r.value.id)
+      if (r.value.piFlagged)
+        toast.message(`${file.name} looks like it may contain instructions aimed at the agent. It is still attached, but treated as information only.`)
     }
   }
 
@@ -292,25 +333,45 @@ export const Composer = React.forwardRef<
     requestAnimationFrame(() => searchInput.current?.focus())
   }
 
-  const submit = () => {
+  const submit = async () => {
+    if (!ready) return
     const t = text.trim()
-    if ((!t && liveSelected.length === 0) || disabled || running) return
     const invocations: SkillInvocationInput[] = liveSelected.map((s) =>
       s.source === "personal"
         ? { source: "personal", id: s.id!, args: liveSelected.length === 1 ? t : "" }
         : { source: "workspace", path: s.path!, args: liveSelected.length === 1 ? t : "" },
     )
-    if (onSubmit(t, attached, invocations)) {
+    setBusy(true)
+    unsent.current = []
+    if (await onSubmit(t, attached, invocations)) {
       setText("")
       setAttached([])
       setSelectedSkills([])
       setPickerOpen(false)
       setDismissedSlash(false)
-    }
+    } else unsent.current = attached
+    setBusy(false)
   }
 
-  const uploads = db.uploads.filter((u) => u.workspaceId === workspace.id && attached.includes(u.id))
-  const canSend = (!!text.trim() || liveSelected.length > 0) && !disabled
+  const onDrag = React.useEffectEvent((e: DragEvent) => {
+    if (!e.dataTransfer?.types.includes("Files")) return
+    const open = !disabled && !document.querySelector("[role=dialog],[role=alertdialog]")
+    if (e.type === "dragenter") depth.current += 1
+    else if (e.type === "dragleave") depth.current = Math.max(0, depth.current - 1)
+    else if (e.type === "drop") depth.current = 0
+    if (open) e.preventDefault()
+    if (open && e.type === "drop") attach(e.dataTransfer.files)
+    setDragging(open && depth.current > 0)
+  })
+  React.useEffect(() => {
+    const handle = (e: DragEvent) => onDrag(e)
+    const types = ["dragenter", "dragover", "dragleave", "drop"] as const
+    for (const type of types) document.addEventListener(type, handle)
+    return () => {
+      for (const type of types) document.removeEventListener(type, handle)
+    }
+  }, [])
+
   const previewSkill = previewKey ? (ctx.skills.find((s) => s.key === previewKey) ?? null) : null
   const activeOptionId = pickerOpen && visibleSkills[activeIdx] ? `${listboxId}-opt-${activeIdx}` : undefined
   const showFolderChips = folderChips.length > 2
@@ -351,26 +412,6 @@ export const Composer = React.forwardRef<
         dragging && "border-brand ring-2 ring-brand/30",
         disabled && "opacity-70",
       )}
-      onDragEnter={(e) => {
-        if (disabled || !e.dataTransfer.types.includes("Files")) return
-        e.preventDefault()
-        dragDepth.current += 1
-        setDragging(true)
-      }}
-      onDragOver={(e) => {
-        if (!disabled && e.dataTransfer.types.includes("Files")) e.preventDefault()
-      }}
-      onDragLeave={() => {
-        dragDepth.current = Math.max(0, dragDepth.current - 1)
-        if (dragDepth.current === 0) setDragging(false)
-      }}
-      onDrop={(e) => {
-        if (disabled) return
-        e.preventDefault()
-        dragDepth.current = 0
-        setDragging(false)
-        if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files)
-      }}
     >
       {pickerOpen && !disabled && (
         <div
@@ -543,38 +584,37 @@ export const Composer = React.forwardRef<
 
       {dragging && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 rounded-[1.4rem] bg-background/90 text-sm font-medium">
-          <UploadIcon className="size-4" /> Drop files to attach them
+          <UploadIcon className="size-4" aria-hidden /> Drop files to attach them
         </div>
       )}
-
       {(liveSelected.length > 0 || uploads.length > 0) && (
-        <div className="flex flex-wrap gap-1.5 px-3.5 pt-3">
+        <ul className="flex flex-wrap gap-2 px-3.5 pt-3" aria-label="Skills and attachments">
           {liveSelected.map((s) => (
-            <span
+            <li
               key={s.key}
               className={cn(
-                "inline-flex max-w-full items-center gap-1.5 rounded-xl border py-1 pr-1 pl-2.5 text-xs",
+                "flex max-w-full items-center gap-1.5 rounded-xl border py-1 pr-1 pl-2.5 text-xs",
                 s.source === "personal"
                   ? "border-sky-600/25 bg-sky-500/10 text-sky-900 dark:text-sky-200"
                   : s.trustStatus === "pinned"
                     ? "border-emerald-600/25 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200"
-                    : "bg-muted/60",
+                    : "bg-muted/50",
               )}
             >
               <button
                 type="button"
-                className="flex min-w-0 items-center gap-1.5 outline-none hover:underline"
-                title="Preview skill instructions"
+                className="flex min-w-0 items-center gap-1.5 rounded outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                aria-label={`Preview skill /${s.handle}`}
                 onClick={() => setPreviewKey(s.key)}
               >
                 {s.source === "personal" ? (
-                  <UserIcon className="size-3 shrink-0" />
+                  <UserIcon className="size-3 shrink-0" aria-hidden />
                 ) : s.trustStatus === "pinned" ? (
-                  <ShieldCheckIcon className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <ShieldCheckIcon className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden />
                 ) : s.trustStatus === "pin_stale" ? (
-                  <InfoIcon className="size-3 shrink-0 text-muted-foreground" />
+                  <InfoIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
                 ) : (
-                  <SparklesIcon className="size-3 shrink-0 text-muted-foreground" />
+                  <SparklesIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
                 )}
                 <span className="truncate font-mono font-medium">/{s.handle}</span>
               </button>
@@ -582,43 +622,52 @@ export const Composer = React.forwardRef<
               <button
                 type="button"
                 aria-label={`Remove skill /${s.handle}`}
-                onClick={() => setSelectedSkills((prev) => prev.filter((x) => x.key !== s.key))}
-                className="flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                onClick={(e) => {
+                  focusSibling(e.currentTarget, area.current)
+                  setSelectedSkills((prev) => prev.filter((x) => x.key !== s.key))
+                }}
+                className="flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <XIcon className="size-3" />
               </button>
-            </span>
+            </li>
           ))}
           {uploads.map((u) => (
-            <span key={u.id} className="flex max-w-full items-center gap-2 rounded-xl border bg-muted/50 py-1 pr-1 pl-2.5 text-xs">
-              <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
+            <li key={u.id} className="flex max-w-full items-center gap-2 rounded-xl border bg-muted/50 py-1 pr-1 pl-2.5 text-xs">
+              <FileIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
               <span className="truncate font-medium">{u.filename}</span>
               <span className="shrink-0 text-muted-foreground">{bytes(u.sizeBytes)}</span>
               {u.piFlagged && <PiBadge />}
               <button
                 type="button"
                 aria-label={`Remove attachment ${u.filename}`}
-                onClick={() => setAttached((a) => a.filter((x) => x !== u.id))}
-                className="flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                disabled={busy}
+                onClick={(e) => {
+                  focusSibling(e.currentTarget, area.current)
+                  setAttached((ids) => ids.filter((id) => id !== u.id))
+                  deleteUpload(u.id)
+                }}
+                className="flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <XIcon className="size-3" />
               </button>
-            </span>
+            </li>
           ))}
-        </div>
+        </ul>
       )}
-
       <textarea
         ref={area}
         role={pickerOpen && pickerMode === "slash" ? "combobox" : undefined}
         aria-autocomplete={pickerOpen && pickerMode === "slash" ? "list" : undefined}
         aria-haspopup={pickerOpen && pickerMode === "slash" ? "grid" : undefined}
-        aria-label={label}
         aria-expanded={pickerOpen && pickerMode === "slash" ? true : undefined}
         aria-controls={pickerOpen && pickerMode === "slash" && visibleSkills.length > 0 ? listboxId : undefined}
         aria-activedescendant={pickerOpen && pickerMode === "slash" ? activeOptionId : undefined}
+        aria-label="Message to hortus"
+        aria-describedby={describedBy}
         rows={1}
         value={text}
+        autoFocus={autoFocus && !disabled}
         disabled={disabled}
         placeholder={
           liveSelected.length === 1
@@ -627,27 +676,25 @@ export const Composer = React.forwardRef<
               ? "Add a message for these skills (optional)…"
               : placeholder
         }
+        enterKeyHint={touchOnly() ? "enter" : "send"}
         onChange={(e) => setText(e.target.value)}
         onPaste={(e) => {
-          if (e.clipboardData.files.length) {
-            e.preventDefault()
-            addFiles(e.clipboardData.files)
-          }
+          const { files } = e.clipboardData
+          if (!files.length || (e.clipboardData.getData("text/plain") && e.clipboardData.getData("text/html"))) return
+          e.preventDefault()
+          attach(files)
         }}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return
           if (onListKeyDown(e)) return
-          if (e.key === "Backspace" && text === "" && liveSelected.length > 0) {
-            setSelectedSkills((prev) => prev.slice(0, -1))
-            return
-          }
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-            e.preventDefault()
-            submit()
-          }
+          if (e.key === "Backspace" && text === "" && liveSelected.length > 0) return setSelectedSkills((prev) => prev.slice(0, -1))
+          if (e.key === "Escape" && running && !typed) return onStop?.()
+          if (e.key !== "Enter" || e.shiftKey || touchOnly()) return
+          e.preventDefault()
+          void submit()
         }}
         className="block max-h-60 min-h-[3.25rem] w-full resize-none bg-transparent px-4.5 pt-3.5 pb-1 text-[0.9375rem] leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
       />
-
       {rawSlashFeedback && !pickerOpen && (
         <div className="flex flex-wrap items-center gap-1.5 px-4 pb-1.5 text-xs">
           {rawSlashFeedback.matched.map((s) => (
@@ -674,15 +721,12 @@ export const Composer = React.forwardRef<
                   type="button"
                   onClick={() => {
                     const idx = rawSlashFeedback.ambiguous!.tokenIndex
-                    setText((cur) => {
-                      const parsed = parseLeadingSlashes(cur)
-                      if (idx < parsed.tokens.length) {
-                        const next = [...parsed.tokens]
-                        next[idx] = opt.disambiguatedHandle
-                        return `${next.map((tk) => `/${tk}`).join(" ")}${parsed.rest ? ` ${parsed.rest}` : " "}`
-                      }
-                      return cur
-                    })
+                    const parsed = parseLeadingSlashes(text)
+                    if (idx < parsed.tokens.length) {
+                      const next = [...parsed.tokens]
+                      next[idx] = opt.disambiguatedHandle
+                      setText(`${next.map((tk) => `/${tk}`).join(" ")}${parsed.rest ? ` ${parsed.rest}` : " "}`)
+                    }
                     area.current?.focus()
                   }}
                   className="rounded-md border border-amber-600/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[0.6875rem] hover:bg-amber-500/20"
@@ -702,54 +746,145 @@ export const Composer = React.forwardRef<
 
       <div className="flex items-center gap-1 px-2.5 pb-2.5">
         <input
-          ref={fileInput}
+          ref={picker}
           type="file"
           multiple
           hidden
           tabIndex={-1}
+          aria-label="Files to attach"
           onChange={(e) => {
-            if (e.target.files) addFiles(e.target.files)
+            attach([...(e.target.files ?? [])])
             e.target.value = ""
           }}
         />
         <IconBtn
           label={`Attach files (up to ${db.config.workspaces.max_upload_mb} MB each)`}
-          variant="ghost"
           className="rounded-full"
-          disabled={disabled}
-          onClick={() => fileInput.current?.click()}
+          disabled={disabled || busy}
+          onClick={() => picker.current?.click()}
         >
-          <PlusIcon className="hidden sm:block" />
-          <PaperclipIcon className="sm:hidden" />
+          <PaperclipIcon />
         </IconBtn>
         <IconBtn
           label="Use a skill (/)"
-          variant="ghost"
           className={cn("rounded-full", (pickerOpen || liveSelected.length > 0) && "bg-muted text-foreground")}
           disabled={disabled}
           aria-controls={pickerOpen && pickerMode === "button" ? pickerId : undefined}
           aria-expanded={pickerOpen && pickerMode === "button"}
           onClick={openButtonPicker}
         >
-          <SparklesIcon className="size-4" />
+          <SparklesIcon />
         </IconBtn>
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">{toolbar}</div>
-        {running ? (
-          <IconBtn label="Stop (Esc)" variant="default" className="rounded-full" onClick={onStop}>
+        {running && (
+          <IconBtn
+            ref={action}
+            label={typed ? "Stop the agent" : "Stop the agent (Esc)"}
+            variant={ready ? "outline" : "default"}
+            className="rounded-full"
+            onClick={() => {
+              area.current?.focus()
+              onStop?.()
+            }}
+          >
             <SquareIcon className="size-3 fill-current" />
           </IconBtn>
-        ) : (
-          <Button type="button" size="icon" aria-label="Send message" className="rounded-full" disabled={!canSend} onClick={submit}>
+        )}
+        {(!running || ready) && (
+          <IconBtn
+            label={running ? "Send: the agent reads it when its current step is done" : "Send message"}
+            variant="default"
+            className="rounded-full"
+            disabled={!ready}
+            onClick={() => {
+              area.current?.focus()
+              void submit()
+            }}
+          >
             <ArrowUpIcon />
-          </Button>
+          </IconBtn>
         )}
       </div>
-
       <SkillPreviewSheet open={!!previewSkill} onOpenChange={(o) => !o && setPreviewKey(null)} skill={previewSkill} workspace={workspace} />
     </div>
   )
-})
+}
 
-export function ComposerNote({ children }: { children: React.ReactNode }) {
-  return <p className="mt-2 px-2 text-center text-xs text-muted-foreground">{children}</p>
+export function ComposerNote({ children, id }: { children: React.ReactNode; id?: string }) {
+  return (
+    <p id={id} className="mt-2 px-2 text-center text-xs text-muted-foreground">
+      {children}
+    </p>
+  )
+}
+
+export function PendingMessageList({
+  messages,
+  note,
+  onEdit,
+  onRemove,
+}: {
+  messages: PendingMessage[]
+  note: string
+  onEdit?: (m: PendingMessage) => void
+  onRemove: (m: PendingMessage) => void
+}) {
+  const db = useDb()
+  const me = useMe()
+  return (
+    <>
+      <p role="status" className="sr-only">
+        {messages.length > 0 && `${plural(messages.length, "message")} waiting for the agent.`}
+      </p>
+      {messages.length > 0 && (
+        <section aria-label="Messages waiting for the agent" className="rounded-2xl border bg-muted/30 p-1.5">
+          <p className="flex items-center gap-1.5 px-2 pt-0.5 pb-1.5 text-xs text-muted-foreground">
+            <ClockIcon className="size-3.5 shrink-0" aria-hidden />
+            <span>
+              {plural(messages.length, "message")} waiting. {note}
+            </span>
+          </p>
+          <ul className="space-y-1">
+            {messages.map((m) => {
+              const mine = m.userId === me.id
+              const short = truncate(m.text.replace(/\s+/g, " "), 40) || plural(m.attachmentIds.length, "attached file")
+              return (
+                <li key={m.id} className="flex items-start gap-1 rounded-xl border bg-background py-1 pr-1 pl-3 text-sm">
+                  <div className="min-w-0 flex-1 py-1">
+                    {!mine && <p className="text-xs text-muted-foreground">{userName(db, m.userId)}</p>}
+                    {m.text && <p className="line-clamp-3 break-words whitespace-pre-wrap">{m.text}</p>}
+                    {m.attachmentIds.length > 0 && (
+                      <p className="mt-0.5 flex items-center gap-1 text-xs text-muted-foreground">
+                        <PaperclipIcon className="size-3" aria-hidden /> {plural(m.attachmentIds.length, "attached file")}
+                      </p>
+                    )}
+                  </div>
+                  {mine && (
+                    <>
+                      {onEdit && (
+                        <IconBtn label={`Edit “${short}” in the message box`} size="icon-sm" className="shrink-0" onClick={() => onEdit(m)}>
+                          <PencilIcon />
+                        </IconBtn>
+                      )}
+                      <IconBtn
+                        label={`Remove “${short}”`}
+                        size="icon-sm"
+                        className="shrink-0"
+                        onClick={(e) => {
+                          onRemove(m)
+                          focusSibling(e.currentTarget)
+                        }}
+                      >
+                        <XIcon />
+                      </IconBtn>
+                    </>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        </section>
+      )}
+    </>
+  )
 }

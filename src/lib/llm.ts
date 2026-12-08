@@ -1,3 +1,5 @@
+import { webServiceOf } from "./search"
+
 export const LLM_APIS = ["anthropic", "openai_chat", "openai_responses"] as const
 export type LlmApi = (typeof LLM_APIS)[number]
 
@@ -7,9 +9,16 @@ export type LlmRole = (typeof LLM_ROLES)[number]
 export const LLM_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const
 export type LlmEffort = (typeof LLM_EFFORTS)[number]
 
-export const SEARCH_PROVIDERS = ["search:brave"] as const
-
 export type ModelPrice = { input: number; output: number; cacheRead?: number; cacheWrite?: number }
+
+export const MAX_MODEL_PRICE = 10_000
+export const DEFAULT_CACHE_READ_FACTOR = 0.1
+export const DEFAULT_CACHE_WRITE_FACTOR = 1.25
+
+export function roundUsd(value: number): number {
+  const rounded = Math.round(value * 1_000_000) / 1_000_000
+  return rounded === 0 ? 0 : rounded
+}
 
 export const LLM_ROLE_LABELS: Record<LlmRole, string> = {
   agent: "Agent",
@@ -22,7 +31,8 @@ export const LLM_ROLE_DESCRIPTIONS: Record<LlmRole, string> = {
   agent: "Plans work, answers questions and runs tools in sessions.",
   classifier_stage1: "Quickly decides whether a tool call needs a full safety review.",
   classifier_stage2: "Reviews flagged tool calls, plans and scheduled tasks.",
-  pi_detector: "Scans untrusted files, web pages and messages for hidden instructions.",
+  pi_detector:
+    "Scans untrusted files, web pages and messages for hidden instructions, summarizes web pages on request, and reads the first message of each new session to give it a short title.",
 }
 
 export const DEFAULT_BASE_URL: Record<LlmApi, string> = {
@@ -33,7 +43,7 @@ export const DEFAULT_BASE_URL: Record<LlmApi, string> = {
 
 const PROVIDER_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/
 
-function hasControlChar(text: string): boolean {
+export function hasControlChar(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i)
     if (code < 0x20 || code === 0x7f) return true
@@ -41,7 +51,7 @@ function hasControlChar(text: string): boolean {
   return false
 }
 
-export const isSearchProvider = (name: string): boolean => (SEARCH_PROVIDERS as readonly string[]).includes(name)
+export const isSearchProvider = (name: string): boolean => webServiceOf(name) !== null
 export const isValidLlmProviderName = (name: string): boolean => PROVIDER_NAME.test(name)
 export const isValidProviderName = (name: string): boolean => isSearchProvider(name) || isValidLlmProviderName(name)
 
@@ -88,6 +98,22 @@ export const isGpt5Zero = (model: string): boolean => /(?:^|\/)gpt-5(?:-(?:mini|
 export const cannotDisableReasoning = (model: string): boolean =>
   isGpt5Zero(model) || /(?:^|\/)(claude-(?:opus-5[.-]5|fable|mythos)|o[134](?:-|$|:))/i.test(model.trim())
 
+export type ModelSetupProblem = "not configured" | "no API key" | "no API format" | "no price"
+
+const EMPTY_SET: ReadonlySet<string> = new Set()
+
+export function modelSetupProblem(
+  m: { provider: string; hasPrice: boolean } | null,
+  readyProviders: ReadonlySet<string>,
+  missingApiProviders: ReadonlySet<string> = EMPTY_SET,
+): ModelSetupProblem | null {
+  if (!m) return "not configured"
+  if (missingApiProviders.has(m.provider)) return "no API format"
+  if (!readyProviders.has(m.provider)) return "no API key"
+  if (!m.hasPrice) return "no price"
+  return null
+}
+
 const KNOWN_PRICES: [RegExp, ModelPrice][] = [
   [/^claude-(fable|mythos)-5[.-]2/, { input: 8, output: 40, cacheRead: 0.8, cacheWrite: 10 }],
   [/^claude-(fable|mythos)-5/, { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 }],
@@ -128,12 +154,10 @@ export const SUGGESTED_MODELS: Record<LlmApi, readonly string[]> = {
   openai_chat: ["gpt-5.4", "gpt-5-mini", "gpt-5-nano", "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini", "o3", "o4-mini"],
 }
 
-/** Price per 1M tokens for a model config: the custom price if set, else the built-in one. */
-export function effectiveModelPrice(m: { model: string; usd_per_mtok?: { input: number; output: number } }): { input: number; output: number } | null {
+export function effectiveModelPrice(m: { model: string; usd_per_mtok?: ModelPrice }): ModelPrice | null {
   return m.usd_per_mtok ?? knownModelPrice(m.model)
 }
 
-/** A short, friendly model name like "Opus 5.5" or "GPT-5.4"; falls back to the model ID. */
 export function modelDisplayName(model: string): string {
   const id = model.trim().replace(/^(anthropic|openai)\//, "")
   const claude = /^claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:[.-](\d{1,2}))?(?:-\d{8})?$/i.exec(id)

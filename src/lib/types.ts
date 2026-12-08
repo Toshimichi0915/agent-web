@@ -1,8 +1,8 @@
 // Domain model for the hortus Console mock. Shapes mirror the hortus SQLite schema;
 // encrypted blobs are represented by their decrypted (mock) contents.
-import type { LlmApi, LlmEffort, LlmRole } from "./llm"
+import type { LlmApi, LlmEffort, LlmRole, ModelPrice } from "./llm"
 
-export type { LlmApi, LlmEffort, LlmRole }
+export type { LlmApi, LlmEffort, LlmRole, ModelPrice }
 
 export type ID = string
 export type Confidentiality = "PUBLIC" | "PRIVATE"
@@ -78,6 +78,18 @@ export type SshSandbox = {
   idleSince: string | null
 }
 
+/** How the Console sees an SSH sandbox (derived from SshSandbox by shellsOf in lib/ssh). */
+export type SshServer = { host: string; port: number; hostKeyFingerprint: string | null }
+export type ShellConnection = { id: number; keyName: string; address: string; since: string }
+export type ShellSandbox = {
+  workspaceId: ID
+  userId: ID
+  state: "starting" | "connected" | "idle"
+  keyIds: ID[]
+  connections: ShellConnection[]
+  stopsAt: string | null
+}
+
 /** A web app hosted from a workspace (workspace_web_sites), plus mock runtime state. */
 export type WebVisibility = "private" | "public"
 export type WebSiteSpec = {
@@ -89,7 +101,7 @@ export type WebSiteSpec = {
   visibility: WebVisibility
   credentialIds: ID[] // env credentials only
 }
-export type WebSiteProcess = "starting" | "running" | "crash_loop"
+export type WebSiteProcess = "starting" | "running" | "restarting" | "crash_loop"
 export type WebLogLine = { at: string; stream: "out" | "err"; text: string }
 export type WebSite = WebSiteSpec & {
   id: ID
@@ -143,10 +155,13 @@ export type LlmProvider = {
   kind: "llm" | "search"
   api: LlmApi | null // null for search providers
   baseUrl: string | null
+  hasKey?: boolean
+  readPages?: boolean
+  options?: Record<string, string>
   updated: string
 }
 
-export type ProviderModelOption = { id: string; contextTokens?: number; usdPerMtok?: { input: number; output: number } }
+export type ProviderModelOption = { id: string; contextTokens?: number; usdPerMtok?: ModelPrice; priceSource?: "provider" | "catalog" }
 
 export type Integration = {
   id: ID
@@ -162,7 +177,7 @@ export type DnsZone = { zone: string; resolver: string }
 
 export type FsNode = {
   name: string
-  type: "dir" | "file"
+  type: "dir" | "file" | "symlink" | "other"
   children?: FsNode[]
   content?: string
   size?: number
@@ -193,7 +208,7 @@ export type Workspace = {
   ownerId: ID
   quotaMb: number
   egressAllowCidrs: CidrRule[]
-  alwaysEnableGateC: boolean
+  alwaysEnableSafetyChecks: boolean
   loadWorkspaceInstructions: boolean // Workspace Admin toggle: load AGENTS.md/CLAUDE.md/skills from /workspace
   customInstructions: string // <= 16 KB Workspace Admin-managed workspace instructions
   approvalPolicy: "actor_or_admin" | "any_member"
@@ -203,7 +218,8 @@ export type Workspace = {
   maxDailyUsd: number
   dailyUsd: number
   defaultSessionUsd: number | null
-  defaultMaxTurns: number | null
+  defaultPlanTimeLimitMin?: number | null
+  defaultExecutionTimeLimitMin?: number | null
   modelPresetId: ID | null // null = follow the instance's default model preset
   configInvalid: boolean
   configInvalidReason: string | null
@@ -242,6 +258,7 @@ export type Dof = {
   integrity: Integrity
   sourceConfig: string // JSON text of non-secret selectors
   tokenHint: string | null // push DOFs: hash prefix of the ingest token
+  syncError?: string | null
   lastSync: string | null
   docCount: number
   acl: Principal[]
@@ -267,6 +284,19 @@ export type TriggerChannel = {
 export type EnvEntry = { key: string; value: string; secret: boolean }
 export type HeaderEntry = { name: string; value: string; secret: boolean }
 export type StorageDomain = { domain: string; cookies: number; origins: number }
+
+export type LoginVm = {
+  id: ID
+  userId: ID
+  targetScope: Scope
+  targetCredentialId: ID | null
+  workspaceId: ID | null
+  startUrl: string
+  signedIn: boolean
+  created: string
+  expiresAt: string
+}
+export type LoginVmPreview = { domains: StorageDomain[]; captured: StorageDomain[] }
 
 export type Credential = {
   id: ID
@@ -300,31 +330,119 @@ export type McpServer = {
   updated: string
 }
 
-export type Schedule = {
-  id: ID
-  workspaceId: ID
-  createdBy: ID | null
+export type ScheduleMode = Mode | "script"
+export type CheckKind = "none" | "command" | "http" | "web_site" | "dof"
+export type CheckedKind = Exclude<CheckKind, "none">
+export type RetriggerPolicy = "cooldown" | "on_transition"
+export const CHECK_STATUSES = [
+  "ok",
+  "failed",
+  "triggered",
+  "suppressed_threshold",
+  "suppressed_overlap",
+  "suppressed_transition",
+  "suppressed_cooldown",
+  "suppressed_daily_cap",
+  "suppressed_paused",
+  "suppressed_budget",
+  "suppressed_config_invalid",
+  "skipped_vm_busy",
+  "skipped_quota",
+  "skipped_disk_low",
+  "check_error",
+] as const
+export type CheckStatus = (typeof CHECK_STATUSES)[number]
+
+export type CheckConfig = {
+  url?: string
+  method?: "GET" | "HEAD"
+  path?: string
+  expectStatus?: [number, number]
+  expectSubstring?: string
+  failSubstring?: string
+  query?: string
+}
+
+export type ScheduleSpec = {
   name: string
-  mode: Mode
+  mode: ScheduleMode
   prompt: string
-  skillPath: string | null // optional discovered workspace skill/command root-relative path
+  skillPath: string | null // mock (spec v10.5): optional workspace skill/command root-relative path
   skillSha256: string | null // non-null = fixed version (trusted); null with skillPath = always latest file
   credentialIds: ID[]
   mcpServerIds: ID[]
   rrule: string
-  dtstart: string // local ISO without zone, e.g. 2026-11-01T02:00
+  dtstart: string // local date-time without zone, e.g. 2026-11-01T02:00:00
   tzid: string
   maxRuntimeMin: number
+  checkKind: CheckKind
+  checkCommand: string
+  checkCwd: string
+  checkTimeoutS: number
+  checkCredentialIds: ID[]
+  checkConfig: CheckConfig | null
+  checkWebSiteId: ID | null
+  checkDofId: ID | null
+  triggerAfterFailures: number
+  cooldownMin: number
+  retriggerPolicy: RetriggerPolicy
+  maxTriggersPerDay: number
+}
+
+export type ScheduleBody = ScheduleSpec & { enabled: boolean }
+
+export type Schedule = ScheduleSpec & {
+  id: ID
+  workspaceId: ID
+  createdByUserId: ID | null
   enabled: boolean
+  revision: number
   activeSessionId: ID | null
   lastFireAt: string | null
-  lastError: string | null // e.g. skill_hash_mismatch | skill_unavailable
+  lastSkip: { at: string; reason: string } | null
+  consecutiveFailures: number
+  consecutiveCheckErrors: number
+  lastCheckAt: string | null
+  lastCheckStatus: CheckStatus | null
+  lastTriggerAt: string | null
+  triggersToday: number // mock: counted for the UTC day of lastTriggerAt (see triggersToday in lib/checks)
+  triggeredSinceOk: boolean // mock: server-side state for on_transition
+  lastError: string | null // e.g. skill_hash_mismatch | skill_unavailable | schedule_unauthorized
   created: string
+}
+
+export type ScheduleCheckRun = {
+  id: number
+  scheduleId: ID
+  checkKind: CheckedKind
+  mode: ScheduleMode
+  status: CheckStatus
+  repeatCount: number
+  lastSeenAt: string
+  exitCode: number | null
+  signal: string | null
+  error: string | null
+  durationMs: number
+  manual: boolean
+  dryRun: boolean
+  confidentiality: Confidentiality
+  output: string
+  triggeredSessionId: ID | null
+  created: string
+}
+
+export type CheckSandbox = {
+  workspaceId: ID
+  status: "starting" | "running" | "draining"
+  since: string
+  lastUsedAt: string
+  runningChecks: number
+  scheduleIds: ID[]
 }
 
 export type SessionStatus = "queued" | "running" | "awaiting_approval" | "classifier_halted" | "waiting" | "done" | "failed" | "aborted"
 
-export type AccessKind = "dof" | "web" | "web_logs" | "trigger_channel" | "rollback" | "upload" | "browser" | "mcp"
+export type AccessKind = "dof" | "web" | "web_logs" | "trigger_channel" | "rollback" | "upload" | "browser" | "mcp" | "schedule_check" | "schedule_logs"
 
 export type Access = {
   sourceKind: AccessKind
@@ -419,6 +537,7 @@ export type EventPayload = {
   availableSkillsDelta?: AvailableSkillSummary[]
   // classifier_decision
   gate?: "A" | "B" | "C"
+  allowed?: boolean
   decision?: "allow" | "deny"
   stage?: 1 | 2
   reasoning?: string
@@ -430,6 +549,11 @@ export type EventPayload = {
   reason?: string
   // system_notice
   tag?: string
+  limit?: "budget_usd"
+  followUpOf?: ID
+  check?: CheckNotice
+  refused?: boolean
+  invalid?: boolean
   // context_compaction
   summary?: string
   trigger?: "auto" | "manual"
@@ -447,7 +571,21 @@ export type SessionEvent = {
   created: string
 }
 
-export type CapHit = "budget" | "turns" | "daily" | "timeout" | null
+export type SafetyReason = "always" | "workspace_network" | "server_network" | "credentials" | "connectors" | "private_data" | "earlier_access"
+
+export type CheckNotice = { scheduleId: ID; scheduleName: string; checkKind: CheckedKind; result: string; durationMs: number }
+
+export type PendingMessage = {
+  id: ID
+  userId: ID
+  text: string
+  attachmentIds: ID[]
+  skillInvocations?: SkillInvocationInput[]
+  created: string
+  returned: boolean
+}
+
+export const MAX_TIME_LIMIT_MIN = 24 * 60
 
 export type Session = {
   id: ID
@@ -471,10 +609,9 @@ export type Session = {
   classifierDenyCap: number
   budgetUsd: number
   usageUsd: number
-  turns: number
-  maxTurns: number
-  maxRuntimeMin: number | null
+  ownTimeLimitMin: number | null
   activeRuntimeS: number
+  runStarted: string | null
   error: string | null
   created: string
   updated: string
@@ -483,29 +620,17 @@ export type Session = {
   events: SessionEvent[]
   accesses: Access[]
   queueReason: string | null
-  capHit: CapHit
   vmWarm: boolean
+  pendingMessages: PendingMessage[]
   sourceSessionId?: ID | null // follow-up origin
+  safety?: "on" | "off" | "web_restricted"
+  safetyReasons?: SafetyReason[]
 }
 
 export type ApprovalKind =
   "plan_to_execution" | "add_credential" | "add_mcp_server" | "rollback_to_plan" | "schedule_register" | "web_site_register" | "classifier_override"
 
 export type GateBFinding = { severity: "info" | "warn"; text: string; span?: string }
-
-export type ScheduleSpec = {
-  name: string
-  prompt: string
-  mode: Mode
-  skillPath: string | null
-  skillSha256: string | null
-  credentialIds: ID[]
-  mcpServerIds: ID[]
-  rrule: string
-  dtstart: string
-  tzid: string
-  maxRuntimeMin: number
-}
 
 export type ApprovalPayload = {
   // plan_to_execution
@@ -519,7 +644,7 @@ export type ApprovalPayload = {
   mcpServerId?: ID
   reason?: string
   // schedule_register
-  schedule?: ScheduleSpec
+  schedule?: ScheduleSpec & { scheduleId?: ID }
   originMode?: Mode
   // web_site_register
   site?: WebSiteSpec
@@ -562,6 +687,8 @@ export const EVENT_TYPES = [
   "quota_exceeded",
   "web_site_crashed",
   "web_vm_stopped",
+  "schedule_check_failed",
+  "schedule_check_error",
   "schedule_skill_changed",
 ] as const
 export type EventType = (typeof EVENT_TYPES)[number]
@@ -575,6 +702,7 @@ export type Notification = {
   title: string
   read: boolean
   created: string
+  consoleUrl?: string
 }
 
 export type NotificationChannel = {
@@ -598,7 +726,7 @@ export type ModelConfig = {
   reasoning?: boolean
   max_tokens?: number
   context_tokens?: number
-  usd_per_mtok?: { input: number; output: number }
+  usd_per_mtok?: ModelPrice
 }
 
 export type ModelPreset = {
@@ -667,10 +795,10 @@ export type HortusConfig = {
     global_daily_usd: number
     default_workspace_daily_usd: number
     default_session_usd: number
-    default_max_turns: number
     default_plan_timeout_min: number
     default_execution_timeout_min: number
     min_schedule_interval_min: number
+    min_check_interval_min: number
     inactive_session_close_days: number
     max_personal_workspaces_per_user: number
   }
@@ -689,6 +817,7 @@ export type Db = {
   sshHostKeyFingerprint: string
   webSites: WebSite[]
   webSandboxes: WebSandbox[]
+  loginVms: LoginVm[]
   enrollCodes: EnrollCode[]
   consoleSessions: ConsoleSession[]
   groups: Group[]
@@ -701,6 +830,8 @@ export type Db = {
   credentials: Credential[]
   mcpServers: McpServer[]
   schedules: Schedule[]
+  scheduleCheckRuns: ScheduleCheckRun[]
+  checkSandboxes: CheckSandbox[]
   sessions: Session[]
   approvals: Approval[]
   notifications: Notification[]

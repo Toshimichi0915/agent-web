@@ -1,54 +1,1032 @@
-import { CalendarClockIcon, EyeIcon, RefreshCwIcon, ShieldCheckIcon } from "lucide-react"
+import { EyeIcon, RefreshCwIcon } from "lucide-react"
 import * as React from "react"
-import { toast } from "sonner"
 
-import { FieldBlock, ResourceChecklist } from "@/components/editors"
+import { DialogForm, FieldBlock, RadioCards } from "@/components/editors"
+import { envClashes, ModeBadge, ResourceChecklist } from "@/components/sessions"
 import { Callout } from "@/components/shared"
 import { SkillPreviewSheet } from "@/components/skills"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Label } from "@/components/ui/label"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
+import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { saveSchedule, validateSchedule } from "@/lib/actions"
-import { describeRule, formatFloating, formFromRule, nextOccurrences, ruleFromForm, TIMEZONES, WEEKDAYS, type RuleForm } from "@/lib/rrule"
+import { saveSchedule } from "@/lib/actions"
+import { CHECK_KIND_LABEL, checkSummary, triggerText, whenFound } from "@/lib/checks"
+import { focusSibling } from "@/lib/focus"
+import { listAnd, plural } from "@/lib/format"
+import { unavailableAccess, usableConnectors, usableCredentials } from "@/lib/perms"
+import {
+  browserZone,
+  describeRule,
+  nextRuns,
+  NO_RUNS,
+  repeatFromRule,
+  repeatProblem,
+  ruleFromRepeat,
+  ruleReadable,
+  runTime,
+  startText,
+  startTime,
+  timeZones,
+  WEEKDAYS,
+  whole,
+  type Repeat,
+} from "@/lib/rrule"
 import { discoverWorkspaceContext, shortHash } from "@/lib/skills"
-import { useDb, useMe } from "@/lib/store"
-import type { ID, Schedule, ScheduleSpec } from "@/lib/types"
+import { confirm, useDb } from "@/lib/store"
+import { toast } from "@/lib/toast"
+import type { CheckConfig, CheckKind, Credential, Db, ID, RetriggerPolicy, Schedule, ScheduleMode, ScheduleSpec, Workspace } from "@/lib/types"
 import { cn } from "@/lib/utils"
+import { cwdError, sitesOf, webHostingOn } from "@/lib/web"
 
-export function NextFirings({ rrule, dtstart, tzid }: { rrule: string; dtstart: string; tzid: string }) {
-  const next = React.useMemo(() => nextOccurrences(rrule, dtstart, tzid, 5), [rrule, dtstart, tzid])
+type Form = {
+  name: string
+  prompt: string
+  mode: ScheduleMode
+  tzid: string
+  credentialIds: ID[]
+  mcpServerIds: ID[]
+  enabled: boolean
+  repeat: Repeat
+  date: string
+  maxRuntimeMin: string
+  checkKind: CheckKind
+  checkCommand: string
+  checkCwd: string
+  checkTimeoutS: string
+  checkCredentialIds: ID[]
+  checkWebSiteId: ID
+  checkDofId: ID
+  url: string
+  method: "GET" | "HEAD"
+  path: string
+  statusFrom: string
+  statusTo: string
+  mustContain: string
+  mustNotContain: string
+  query: string
+  triggerAfterFailures: string
+  cooldownMin: string
+  retriggerPolicy: RetriggerPolicy
+  maxTriggersPerDay: string
+  skillPath: string
+  skillSha256: string | null
+}
+
+const PRESETS: [Repeat["preset"], string][] = [
+  ["minutes", "Every few minutes"],
+  ["hourly", "Every few hours"],
+  ["daily", "Every day or every few days"],
+  ["weekly", "On days of the week"],
+  ["monthly", "Once a month"],
+  ["custom", "Custom rule (RRULE)"],
+]
+const MODES = [
+  ["plan", "Plan", "Each run only reads and researches. If it proposes a plan, the plan waits for a person to approve it. Good for reports and summaries."],
+  ["execution", "Execution", "Each run changes files and uses the internet right away, with the access you pick below. Nobody reviews it first."],
+] as const
+
+const KINDS: readonly (readonly [CheckKind, string, string])[] = [
+  ["none", CHECK_KIND_LABEL.none, "Each run starts at the set times."],
+  ["http", CHECK_KIND_LABEL.http, "Checks that a web address answers as expected."],
+  ["web_site", CHECK_KIND_LABEL.web_site, "Checks that a web app hosted in this workspace answers as expected."],
+  ["dof", CHECK_KIND_LABEL.dof, "Acts when new or changed items arrive, such as issues or messages."],
+  ["command", CHECK_KIND_LABEL.command, "Runs a command in the workspace. Exit code 0 means all good."],
+]
+const NOTIFY = ["script", "Notify only", "The AI never runs. Instead, the Workspace Admins get a notification."] as const
+const RETRIGGER = [
+  ["cooldown", "Act again after the wait", "For example, keep trying to fix it while the check keeps failing."],
+  ["on_transition", "Act once, until the check passes again", "Good for outages: one alert per problem."],
+] as const
+const STOP_RUN = {
+  title: "Stop the run in progress?",
+  description: "A run this schedule started is still going. Switching to Notify only stops it now. Files it already changed are kept.",
+  confirmText: "Stop run and save",
+  destructive: true,
+}
+
+const MAX_RUNTIME = 24 * 60
+const MAX_COMMAND_BYTES = 4096
+const MAX_QUERY_BYTES = 512
+const MAX_COUNT = 1_000_000
+const bytes = (text: string) => new TextEncoder().encode(text).length
+
+const today = () => {
+  const now = new Date()
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`
+}
+
+function initial(schedule: Schedule | null): Form {
+  const c: CheckConfig = schedule?.checkConfig ?? {}
+  const checks = {
+    checkKind: schedule?.checkKind ?? "none",
+    checkCommand: schedule?.checkCommand ?? "",
+    checkCwd: schedule?.checkCwd ?? ".",
+    checkTimeoutS: String(schedule?.checkTimeoutS ?? 30),
+    checkCredentialIds: schedule?.checkCredentialIds ?? [],
+    checkWebSiteId: schedule?.checkWebSiteId ?? "",
+    checkDofId: schedule?.checkDofId ?? "",
+    url: c.url ?? "",
+    method: c.method ?? "GET",
+    path: c.path ?? "/",
+    statusFrom: String(c.expectStatus?.[0] ?? 200),
+    statusTo: String(c.expectStatus?.[1] ?? 299),
+    mustContain: c.expectSubstring ?? "",
+    mustNotContain: c.failSubstring ?? "",
+    query: c.query ?? "",
+    triggerAfterFailures: String(schedule?.triggerAfterFailures ?? 1),
+    cooldownMin: String(schedule?.cooldownMin ?? 15),
+    retriggerPolicy: schedule?.retriggerPolicy ?? "cooldown",
+    maxTriggersPerDay: String(schedule?.maxTriggersPerDay ?? 20),
+    skillPath: schedule?.skillPath ?? "",
+    skillSha256: schedule?.skillSha256 ?? null,
+  } satisfies Partial<Form>
+  if (!schedule)
+    return {
+      name: "",
+      prompt: "",
+      mode: "plan",
+      credentialIds: [],
+      mcpServerIds: [],
+      repeat: { ...repeatFromRule(""), preset: "daily", hour: "00" },
+      date: today(),
+      tzid: browserZone(),
+      maxRuntimeMin: "30",
+      enabled: true,
+      ...checks,
+    }
+  const repeat = repeatFromRule(schedule.rrule, schedule.dtstart.slice(11, 16) || "09:00")
+  return {
+    name: schedule.name,
+    prompt: schedule.prompt,
+    mode: schedule.mode,
+    credentialIds: schedule.credentialIds,
+    mcpServerIds: schedule.mcpServerIds,
+    repeat,
+    date: schedule.dtstart.slice(0, 10),
+    tzid: schedule.tzid,
+    maxRuntimeMin: String(schedule.maxRuntimeMin),
+    enabled: schedule.enabled,
+    ...checks,
+  }
+}
+
+const dataSources = (db: Db, w: Workspace) => db.dofs.filter((d) => w.enabledDofIds.includes(d.id) && d.kind !== "workspace_logs")
+
+function checkProblems(f: Form) {
+  const status = !whole(f.statusFrom, 100, 599) || !whole(f.statusTo, 100, 599) || Number(f.statusFrom) > Number(f.statusTo)
+  return {
+    url: f.checkKind === "http" && !/^https?:\/\/[^/?#\s]/i.test(f.url.trim()) ? "Type an address that starts with http:// or https://." : null,
+    path: f.checkKind === "web_site" && !/^\/[^\s\p{Cc}]*$/u.test(f.path) ? "Type a path that starts with /, without spaces." : null,
+    status:
+      (f.checkKind === "http" || f.checkKind === "web_site") && status ? "Type two status codes from 100 to 599, the first no higher than the second." : null,
+    query: f.checkKind === "dof" && bytes(f.query) > MAX_QUERY_BYTES ? "Use at most 512 bytes. Letters outside English can take 2 to 4 bytes each." : null,
+    command:
+      f.checkKind === "command" && (!f.checkCommand.trim() || bytes(f.checkCommand) > MAX_COMMAND_BYTES)
+        ? f.checkCommand.trim()
+          ? "The command can be at most 4 KB. Put longer commands in a script file."
+          : "Type the command to run."
+        : null,
+    cwd: f.checkKind === "command" ? cwdError(f.checkCwd) : null,
+    pick:
+      (f.checkKind === "web_site" && !f.checkWebSiteId) || (f.checkKind === "dof" && !f.checkDofId)
+        ? `Choose a ${f.checkKind === "dof" ? "data source" : "web app"}.`
+        : null,
+    timeout: f.checkKind !== "none" && f.checkKind !== "dof" && !whole(f.checkTimeoutS, 5, 300) ? "Type a whole number of seconds from 5 to 300." : null,
+    after: f.checkKind !== "none" && f.checkKind !== "dof" && !whole(f.triggerAfterFailures, 1, MAX_COUNT) ? "Type a whole number of at least 1." : null,
+    cooldown: f.checkKind !== "none" && !whole(f.cooldownMin, 0, MAX_COUNT) ? "Type a whole number of minutes, or 0 to act without waiting." : null,
+    cap: f.checkKind !== "none" && !whole(f.maxTriggersPerDay, 1, MAX_COUNT) ? "Type a whole number of at least 1." : null,
+  }
+}
+
+function checkFields(f: Form) {
+  const kind = f.checkKind
+  const statusRange: [number, number] = [Number(f.statusFrom), Number(f.statusTo)]
+  const texts = f.method === "HEAD" && kind === "http" ? {} : { expectSubstring: f.mustContain || undefined, failSubstring: f.mustNotContain || undefined }
+  const checkConfig: CheckConfig | null =
+    kind === "http"
+      ? { url: f.url.trim(), method: f.method, expectStatus: statusRange, ...texts }
+      : kind === "web_site"
+        ? { path: f.path, expectStatus: statusRange, ...texts }
+        : kind === "dof"
+          ? f.query
+            ? { query: f.query }
+            : {}
+          : null
+  const none = kind === "none"
+  return {
+    checkKind: kind,
+    checkCommand: kind === "command" ? f.checkCommand : "",
+    checkCwd: kind === "command" ? f.checkCwd : ".",
+    checkTimeoutS: none || kind === "dof" ? 30 : Number(f.checkTimeoutS),
+    checkCredentialIds: kind === "command" ? f.checkCredentialIds : [],
+    checkConfig,
+    checkWebSiteId: kind === "web_site" ? f.checkWebSiteId : null,
+    checkDofId: kind === "dof" ? f.checkDofId : null,
+    triggerAfterFailures: none || kind === "dof" ? 1 : Number(f.triggerAfterFailures),
+    cooldownMin: none ? 15 : Number(f.cooldownMin),
+    retriggerPolicy: none || kind === "dof" ? "cooldown" : f.retriggerPolicy,
+    maxTriggersPerDay: none ? 20 : Number(f.maxTriggersPerDay),
+  } as const
+}
+
+function Gone({
+  items,
+  onRemove,
+  fallback,
+  blocks = "Runs can't start while the schedule uses these.",
+}: {
+  items: { id: ID; name: string }[]
+  onRemove: (id: ID) => void
+  fallback: string
+  blocks?: string
+}) {
+  if (!items.length) return null
   return (
-    <div className="rounded-lg border bg-muted/30 px-3 py-2.5">
-      <p className="flex items-center gap-1.5 text-xs font-medium">
-        <CalendarClockIcon className="size-3.5" /> {describeRule(rrule)}
-      </p>
-      {next.length ? (
-        <ol className="mt-1.5 grid gap-x-4 gap-y-0.5 text-xs text-muted-foreground sm:grid-cols-2">
-          {next.map((d) => (
-            <li key={d.toISOString()} className="tabular-nums">
-              {formatFloating(d)}
-            </li>
-          ))}
-        </ol>
-      ) : (
-        <p className="mt-1 text-xs text-muted-foreground">No upcoming runs for this rule.</p>
-      )}
-      <p className="mt-1.5 text-[0.6875rem] text-muted-foreground">Next 5 runs, shown in {tzid}.</p>
+    <div className="mt-3">
+      <Callout tone="amber" title="No longer available in this workspace">
+        <p>{blocks} Untick them, or turn them back on in Workspace settings.</p>
+        {items.map((r) => (
+          <label key={r.id} className="mt-1.5 flex cursor-pointer items-center gap-2.5">
+            <Checkbox
+              checked
+              onClick={(e) => {
+                focusSibling(e.currentTarget, document.getElementById(fallback))
+                onRemove(r.id)
+              }}
+            />
+            <span className="font-mono text-[0.8125rem]">{r.name}</span>
+          </label>
+        ))}
+      </Callout>
     </div>
   )
 }
 
-/** Editable schedule fields, shared by the schedule dialog and the request_schedule approval card. */
+function ExpectFields({ f, set, problem }: { f: Form; set: (patch: Partial<Form>) => void; problem: string | null }) {
+  const head = f.checkKind === "http" && f.method === "HEAD"
+  const hint = head ? "Not available with HEAD, which gets no page text." : "Plain text, matched exactly."
+  return (
+    <>
+      <fieldset>
+        <legend className="mb-1.5 text-sm font-medium">Status codes that mean all good</legend>
+        <div className="flex flex-wrap items-start gap-3">
+          <FieldBlock label="From" htmlFor="schedule-status-from" className="w-28">
+            <Input
+              id="schedule-status-from"
+              type="number"
+              min={100}
+              max={599}
+              aria-describedby={problem ? "schedule-status-error" : undefined}
+              aria-invalid={!!problem || undefined}
+              value={f.statusFrom}
+              onChange={(e) => set({ statusFrom: e.target.value })}
+            />
+          </FieldBlock>
+          <FieldBlock label="To" htmlFor="schedule-status-to" className="w-28">
+            <Input
+              id="schedule-status-to"
+              type="number"
+              min={100}
+              max={599}
+              aria-describedby={problem ? "schedule-status-error" : undefined}
+              aria-invalid={!!problem || undefined}
+              value={f.statusTo}
+              onChange={(e) => set({ statusTo: e.target.value })}
+            />
+          </FieldBlock>
+        </div>
+        {problem && (
+          <p id="schedule-status-error" role="alert" className="mt-1.5 text-xs text-destructive">
+            {problem}
+          </p>
+        )}
+        <p className="mt-1.5 text-xs text-muted-foreground">
+          200 to 299 means any success.{" "}
+          {f.checkKind === "http"
+            ? "Up to 3 redirects are followed, and the last answer counts."
+            : "Redirects aren't followed, so a redirect counts with its own code."}
+        </p>
+      </fieldset>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <FieldBlock label="Answer must contain (optional)" htmlFor="schedule-must-contain" hint={hint}>
+          <Input
+            id="schedule-must-contain"
+            className="font-mono text-[0.8125rem]"
+            value={head ? "" : f.mustContain}
+            disabled={head}
+            onChange={(e) => set({ mustContain: e.target.value })}
+          />
+        </FieldBlock>
+        <FieldBlock label="Answer must not contain (optional)" htmlFor="schedule-must-not-contain" hint={hint}>
+          <Input
+            id="schedule-must-not-contain"
+            className="font-mono text-[0.8125rem]"
+            value={head ? "" : f.mustNotContain}
+            disabled={head}
+            onChange={(e) => set({ mustNotContain: e.target.value })}
+          />
+        </FieldBlock>
+      </div>
+    </>
+  )
+}
+
+function CheckFields({
+  f,
+  set,
+  workspace,
+  credentials,
+  problems,
+}: {
+  f: Form
+  set: (patch: Partial<Form>) => void
+  workspace: Workspace
+  credentials: Credential[]
+  problems: ReturnType<typeof checkProblems>
+}) {
+  const db = useDb()
+  const sites = sitesOf(db, workspace.id)
+  const sources = dataSources(db, workspace)
+  const offDof =
+    f.checkKind === "dof" && f.checkDofId && !sources.some((d) => d.id === f.checkDofId)
+      ? (db.dofs.find((d) => d.id === f.checkDofId)?.name ?? "A data source you can't see")
+      : null
+  const gone = unavailableAccess(db, workspace, f.checkCredentialIds, [])
+  if (f.checkKind === "http")
+    return (
+      <>
+        <div className="flex flex-wrap items-start gap-3">
+          <FieldBlock label="Method" htmlFor="schedule-method" className="w-56" hint="HEAD checks only the status code, not the page text.">
+            <NativeSelect id="schedule-method" className="w-28" value={f.method} onChange={(e) => set({ method: e.target.value as Form["method"] })}>
+              <NativeSelectOption value="GET">GET</NativeSelectOption>
+              <NativeSelectOption value="HEAD">HEAD</NativeSelectOption>
+            </NativeSelect>
+          </FieldBlock>
+          <FieldBlock label="Address to check" htmlFor="schedule-url" className="min-w-48 flex-1" error={f.url.trim() ? problems.url : null}>
+            <Input
+              id="schedule-url"
+              className="font-mono text-[0.8125rem]"
+              inputMode="url"
+              spellCheck={false}
+              placeholder="https://example.com/health"
+              value={f.url}
+              onChange={(e) => set({ url: e.target.value })}
+            />
+          </FieldBlock>
+        </div>
+        <ExpectFields f={f} set={set} problem={problems.status} />
+        <p className="text-xs text-muted-foreground">
+          hortus fetches the address from its own server, with this workspace's network rules. Addresses that need a sign-in aren't supported here; use a
+          Command check with a credential instead.
+        </p>
+      </>
+    )
+  if (f.checkKind === "web_site")
+    return (
+      <>
+        {!webHostingOn(db) && <Callout tone="amber">Web hosting is turned off on this hortus server, so this check can't run.</Callout>}
+        <div className="flex flex-wrap items-start gap-3">
+          <FieldBlock
+            label="Web app"
+            htmlFor="schedule-site"
+            className="min-w-48 flex-1"
+            hint={sites.length ? undefined : "This workspace has no web apps yet. Add one under Web apps first."}
+            error={sites.length ? problems.pick : null}
+          >
+            <NativeSelect id="schedule-site" className="w-full" value={f.checkWebSiteId} onChange={(e) => set({ checkWebSiteId: e.target.value })}>
+              <NativeSelectOption value="" disabled>
+                Choose a web app
+              </NativeSelectOption>
+              {sites.map((site) => (
+                <NativeSelectOption key={site.id} value={site.id}>
+                  {site.name}
+                  {site.enabled ? "" : " (turned off)"}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </FieldBlock>
+          <FieldBlock label="Path" htmlFor="schedule-path" className="w-44" error={problems.path}>
+            <Input
+              id="schedule-path"
+              className="font-mono text-[0.8125rem]"
+              spellCheck={false}
+              value={f.path}
+              onChange={(e) => set({ path: e.target.value })}
+            />
+          </FieldBlock>
+        </div>
+        <ExpectFields f={f} set={set} problem={problems.status} />
+        <p className="text-xs text-muted-foreground">
+          Works for private and public apps. If the app or its web sandbox is down, that counts as a problem. If the app is deleted or turned off, the check
+          can't run.
+        </p>
+      </>
+    )
+  if (f.checkKind === "dof")
+    return (
+      <>
+        {offDof && (
+          <Callout tone="amber" title="No longer available in this workspace">
+            “{offDof}” is turned off for this workspace, so the check can't run. Choose another data source, or turn it back on in Workspace settings.
+          </Callout>
+        )}
+        <div className="flex flex-wrap items-start gap-3">
+          <FieldBlock
+            label="Data source"
+            htmlFor="schedule-dof"
+            className="min-w-48 flex-1"
+            hint={sources.length ? undefined : "No data sources are turned on for this workspace. Turn one on in Workspace settings, under Data & access."}
+            error={sources.length ? problems.pick : null}
+          >
+            <NativeSelect id="schedule-dof" className="w-full" value={f.checkDofId} onChange={(e) => set({ checkDofId: e.target.value })}>
+              <NativeSelectOption value="" disabled>
+                Choose a data source
+              </NativeSelectOption>
+              {offDof && <NativeSelectOption value={f.checkDofId}>{offDof} (turned off for this workspace)</NativeSelectOption>}
+              {sources.map((d) => (
+                <NativeSelectOption key={d.id} value={d.id}>
+                  {d.name}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </FieldBlock>
+          <FieldBlock label="Only items containing (optional)" htmlFor="schedule-query" className="min-w-48 flex-1" error={problems.query}>
+            <Input id="schedule-query" value={f.query} onChange={(e) => set({ query: e.target.value })} placeholder="crash" />
+          </FieldBlock>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          Only items that are new or changed after the schedule is saved or turned on count, so older items never set it off. New items are handled together, up
+          to 25 at a time.
+        </p>
+      </>
+    )
+  if (f.checkKind === "command")
+    return (
+      <>
+        <FieldBlock
+          label="Command to run"
+          htmlFor="schedule-command"
+          error={f.checkCommand && problems.command}
+          hint="Exit code 0 means all good and 1 to 125 means it found a problem. Any other result, such as 127 (command not found), a crash or running out of time, means the check couldn't run, and nothing is started."
+        >
+          <Textarea
+            id="schedule-command"
+            className="font-mono text-[0.8125rem]"
+            rows={2}
+            spellCheck={false}
+            placeholder="npm run smoke-test"
+            value={f.checkCommand}
+            onChange={(e) => set({ checkCommand: e.target.value })}
+          />
+        </FieldBlock>
+        <FieldBlock label="Run in folder" htmlFor="schedule-cwd" hint="Inside /workspace. Use . for the top." error={problems.cwd} className="sm:w-1/2">
+          <Input
+            id="schedule-cwd"
+            className="font-mono text-[0.8125rem]"
+            spellCheck={false}
+            value={f.checkCwd}
+            onChange={(e) => set({ checkCwd: e.target.value })}
+          />
+        </FieldBlock>
+        <div>
+          <p id="schedule-command-credentials" className="mb-2 text-sm font-medium">
+            Credentials for the command
+          </p>
+          <ResourceChecklist
+            credentials={credentials}
+            credentialsLabelledBy="schedule-command-credentials"
+            connectors={[]}
+            credentialIds={f.checkCredentialIds}
+            mcpServerIds={[]}
+            onChange={(checkCredentialIds) => set({ checkCredentialIds })}
+            empty="No credentials are turned on for this workspace. You can turn them on in Workspace settings, under Data & access."
+          />
+          <p className="mt-1.5 text-xs text-muted-foreground">
+            Only the command gets these, never the AI. A browser login is saved to a file whose path is in HORTUS_STORAGE_STATE.
+          </p>
+          <Gone
+            items={gone}
+            fallback="schedule-cwd"
+            blocks="The check can't run while it uses these."
+            onRemove={(id) => set({ checkCredentialIds: f.checkCredentialIds.filter((x) => x !== id) })}
+          />
+        </div>
+        <p className="text-xs text-muted-foreground">
+          Command checks of this workspace run in their own small sandbox, which can read and change /workspace and caches but not uploads. The command never
+          uses the AI.
+        </p>
+      </>
+    )
+  return null
+}
+
+function TriggerFields({ f, set, problems }: { f: Form; set: (patch: Partial<Form>) => void; problems: ReturnType<typeof checkProblems> }) {
+  const dof = f.checkKind === "dof"
+  return (
+    <fieldset className="space-y-4 rounded-lg border px-3.5 py-3">
+      <legend className="px-1 text-sm font-medium">When to act</legend>
+      {!dof && (
+        <>
+          <FieldBlock
+            label="Act after this many failed checks in a row"
+            htmlFor="schedule-after"
+            hint="Use 2 or more to ignore one-off blips."
+            error={problems.after}
+            className="w-72 max-w-full"
+          >
+            <Input
+              id="schedule-after"
+              type="number"
+              min={1}
+              value={f.triggerAfterFailures}
+              onChange={(e) => set({ triggerAfterFailures: e.target.value })}
+              className="w-28"
+            />
+          </FieldBlock>
+          <div className="space-y-1.5">
+            <Label id="schedule-retrigger-label">If the problem continues after acting</Label>
+            <RadioCards
+              idPrefix="schedule-retrigger"
+              aria-labelledby="schedule-retrigger-label"
+              value={f.retriggerPolicy}
+              onChange={(retriggerPolicy) => set({ retriggerPolicy })}
+              options={RETRIGGER}
+              className="grid gap-2 sm:grid-cols-2"
+            />
+          </div>
+        </>
+      )}
+      <div className="flex flex-wrap items-start gap-3">
+        <FieldBlock
+          label="Wait between actions (minutes)"
+          htmlFor="schedule-cooldown"
+          error={problems.cooldown}
+          hint={dof ? "Items that arrive sooner are handled together after the wait." : undefined}
+          className="w-56"
+        >
+          <Input id="schedule-cooldown" type="number" min={0} value={f.cooldownMin} onChange={(e) => set({ cooldownMin: e.target.value })} />
+        </FieldBlock>
+        <FieldBlock label="Act at most (times a day)" htmlFor="schedule-cap" error={problems.cap} hint="Days are counted in UTC." className="w-56">
+          <Input id="schedule-cap" type="number" min={1} value={f.maxTriggersPerDay} onChange={(e) => set({ maxTriggersPerDay: e.target.value })} />
+        </FieldBlock>
+        {!dof && (
+          <FieldBlock
+            label="Give up on a check after (seconds)"
+            htmlFor="schedule-timeout"
+            error={problems.timeout}
+            hint={
+              f.checkKind === "command" ? "5 to 300. A command that runs longer counts as couldn't run." : "5 to 300. No answer in time counts as a problem."
+            }
+            className="w-56"
+          >
+            <Input id="schedule-timeout" type="number" min={5} max={300} value={f.checkTimeoutS} onChange={(e) => set({ checkTimeoutS: e.target.value })} />
+          </FieldBlock>
+        )}
+      </div>
+    </fieldset>
+  )
+}
+
+function RepeatFields({
+  value: r,
+  onChange,
+  unreadable,
+  tooOften,
+  minMinutes,
+  hint,
+}: {
+  value: Repeat
+  onChange: (r: Repeat) => void
+  unreadable: boolean
+  tooOften: string | null
+  minMinutes: number
+  hint: string
+}) {
+  const set = (patch: Partial<Repeat>) => onChange({ ...r, ...patch })
+  return (
+    <div className="space-y-3">
+      <FieldBlock label="Repeats" htmlFor="schedule-preset" hint={hint}>
+        <NativeSelect
+          id="schedule-preset"
+          className="w-full"
+          value={r.preset}
+          onChange={(e) =>
+            set({
+              preset: e.target.value as Repeat["preset"],
+              interval: e.target.value === "minutes" ? String(minMinutes) : "1",
+              raw: r.preset === "custom" ? r.raw : ruleFromRepeat(r),
+            })
+          }
+        >
+          {PRESETS.map(([value, label]) => (
+            <NativeSelectOption key={value} value={value}>
+              {label}
+            </NativeSelectOption>
+          ))}
+        </NativeSelect>
+      </FieldBlock>
+      {r.preset === "custom" ? (
+        <FieldBlock
+          label="Rule"
+          htmlFor="schedule-rrule"
+          hint="An iCalendar repeat rule, for example FREQ=WEEKLY;BYDAY=MO,TH;BYHOUR=9;BYMINUTE=30."
+          error={unreadable ? "This rule can't be read. An example that can: FREQ=WEEKLY;BYDAY=MO,TH;BYHOUR=9;BYMINUTE=30." : null}
+        >
+          <Input id="schedule-rrule" className="font-mono text-[0.8125rem]" value={r.raw} onChange={(e) => set({ raw: e.target.value })} spellCheck={false} />
+        </FieldBlock>
+      ) : (
+        <div className="flex flex-wrap items-start gap-3">
+          {(r.preset === "minutes" || r.preset === "hourly" || r.preset === "daily") && (
+            <FieldBlock
+              label={r.preset === "minutes" ? "Every (minutes)" : r.preset === "hourly" ? "Every (hours)" : "Every (days)"}
+              htmlFor="schedule-interval"
+              className={r.preset === "minutes" ? "w-36" : "w-28"}
+              error={tooOften}
+            >
+              <Input
+                id="schedule-interval"
+                type="number"
+                min={1}
+                max={r.preset === "minutes" ? 59 : r.preset === "hourly" ? 23 : 365}
+                value={r.interval}
+                onChange={(e) => set({ interval: e.target.value })}
+              />
+            </FieldBlock>
+          )}
+          {r.preset === "monthly" && (
+            <FieldBlock label="Day of the month" htmlFor="schedule-monthday" hint="1 to 28, so every month has it." className="w-44">
+              <Input id="schedule-monthday" type="number" min={1} max={28} value={r.monthDay} onChange={(e) => set({ monthDay: e.target.value })} />
+            </FieldBlock>
+          )}
+          {r.preset === "minutes" ? null : r.preset === "hourly" ? (
+            <FieldBlock label="At minute" htmlFor="schedule-minute" className="w-28">
+              <Input id="schedule-minute" type="number" min={0} max={59} value={r.minute} onChange={(e) => set({ minute: e.target.value })} />
+            </FieldBlock>
+          ) : (
+            <FieldBlock label="At" htmlFor="schedule-time" className="w-36">
+              <Input id="schedule-time" type="time" value={r.time} onChange={(e) => set({ time: e.target.value })} />
+            </FieldBlock>
+          )}
+        </div>
+      )}
+      {r.preset === "weekly" && (
+        <fieldset>
+          <legend className="mb-1.5 text-sm font-medium">On</legend>
+          <div className="flex flex-wrap gap-1.5">
+            {WEEKDAYS.map(([id, short, long]) => {
+              const on = r.days.includes(id)
+              return (
+                <label
+                  key={id}
+                  className={cn(
+                    "flex h-8 min-w-11 cursor-pointer items-center justify-center rounded-lg border px-2 text-sm has-focus-visible:ring-2 has-focus-visible:ring-ring",
+                    on && "border-primary bg-primary font-medium text-primary-foreground",
+                  )}
+                >
+                  <input
+                    type="checkbox"
+                    className="sr-only"
+                    checked={on}
+                    aria-label={long}
+                    onChange={() => set({ days: WEEKDAYS.map(([day]) => day).filter((day) => (day === id ? !on : r.days.includes(day))) })}
+                  />
+                  <span aria-hidden>{short}</span>
+                </label>
+              )
+            })}
+          </div>
+        </fieldset>
+      )}
+    </div>
+  )
+}
+
+const SKILL_VERSIONS = [
+  ["pinned", "Trust this exact version", "Recommended. Skips the extra safety review of the skill, and the schedule turns itself off if the file changes."],
+  ["live", "Always use the latest file", "Picks up edits by itself, but each run treats the skill like any other workspace file."],
+] as const
+
+function SkillField({ f, set, workspace }: { f: Form; set: (patch: Partial<Form>) => void; workspace: Workspace }) {
+  const db = useDb()
+  const [preview, setPreview] = React.useState(false)
+  const skills = React.useMemo(
+    () => discoverWorkspaceContext(db, workspace, null, { includeDisabledWorkspace: true }).skills.filter((s) => s.source === "workspace" && !!s.canonicalPath),
+    [db, workspace],
+  )
+  const skill = f.skillPath ? (skills.find((s) => s.canonicalPath === f.skillPath) ?? null) : null
+  const changed = !!skill && !!f.skillSha256 && skill.sha256 !== f.skillSha256
+  const choose = (path: string) => set({ skillPath: path, skillSha256: skills.find((s) => s.canonicalPath === path)?.sha256 ?? null })
+  return (
+    <div className="space-y-3">
+      <FieldBlock
+        label="Workspace skill (optional)"
+        htmlFor="schedule-skill"
+        hint="Each run also follows a skill from this workspace's files. Personal skills can't be used by schedules."
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <NativeSelect id="schedule-skill" className="min-w-0 flex-1" value={f.skillPath} onChange={(e) => choose(e.target.value)}>
+            <NativeSelectOption value="">No skill</NativeSelectOption>
+            {f.skillPath && !skill && <NativeSelectOption value={f.skillPath}>{f.skillPath} (can't be read)</NativeSelectOption>}
+            {skills.map((s) => (
+              <NativeSelectOption key={s.canonicalPath} value={s.canonicalPath!}>
+                {s.userInvocable ? `/${s.handle}` : s.name} · {s.canonicalPath}
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+          {skill && (
+            <Button type="button" variant="outline" size="sm" onClick={() => setPreview(true)}>
+              <EyeIcon /> Preview
+            </Button>
+          )}
+        </div>
+      </FieldBlock>
+      {f.skillPath && !workspace.loadWorkspaceInstructions && (
+        <Callout tone="amber" title="Workspace files are turned off">
+          Runs can't use a workspace skill while “Load instructions and skills from workspace files” is off. Choose No skill, or turn it back on in Workspace
+          settings.
+        </Callout>
+      )}
+      {f.skillPath && !skill && (
+        <Callout tone="amber" title="The skill file can't be read">
+          <span className="font-mono">{f.skillPath}</span> is missing or can't be read. Choose another skill, or No skill.
+        </Callout>
+      )}
+      {skill && (
+        <div className="space-y-1.5">
+          <Label id="schedule-skill-version-label">Skill version</Label>
+          <RadioCards
+            idPrefix="schedule-skill-version"
+            aria-labelledby="schedule-skill-version-label"
+            value={f.skillSha256 ? "pinned" : "live"}
+            onChange={(v) => set({ skillSha256: v === "pinned" ? skill.sha256 : null })}
+            options={SKILL_VERSIONS}
+            className="grid gap-2 sm:grid-cols-2"
+          />
+          {f.skillSha256 && !changed && (
+            <p className="text-xs text-muted-foreground">
+              Trusted version <span className="font-mono">{shortHash(f.skillSha256)}</span>.
+            </p>
+          )}
+          {changed && (
+            <Callout
+              tone="amber"
+              title="The skill file changed"
+              action={
+                <Button type="button" size="sm" variant="outline" onClick={() => set({ skillSha256: skill.sha256 })}>
+                  <RefreshCwIcon /> Trust {shortHash(skill.sha256)}
+                </Button>
+              }
+            >
+              This schedule trusts version <span className="font-mono">{shortHash(f.skillSha256!)}</span>, but the file is now{" "}
+              <span className="font-mono">{shortHash(skill.sha256)}</span>. Preview it before you trust the new version.
+            </Callout>
+          )}
+        </div>
+      )}
+      <SkillPreviewSheet open={preview} onOpenChange={setPreview} skill={skill} workspace={workspace} />
+    </div>
+  )
+}
+
+export function ScheduleForm({ workspace, schedule, onDone }: { workspace: Workspace; schedule: Schedule | null; onDone: () => void }) {
+  const db = useDb()
+  const [f, setF] = React.useState(() => initial(schedule))
+  const set = (patch: Partial<Form>) => setF((old) => ({ ...old, ...patch }))
+  const check = f.checkKind !== "none"
+  const script = f.mode === "script"
+  const execution = f.mode === "execution"
+  const spec = { rrule: ruleFromRepeat(f.repeat), dtstart: `${f.date}T${startTime(f.repeat, schedule?.dtstart.slice(11, 16) || undefined)}:00`, tzid: f.tzid }
+  const dateProblem = f.date && !/^\d{4}-\d\d-\d\d$/.test(f.date) ? "Type a start date with a four-digit year." : null
+  const unreadable = f.repeat.preset === "custom" && !repeatProblem(f.repeat) && !!f.date && !dateProblem && !ruleReadable(spec)
+  const fastest = check ? db.config.limits.min_check_interval_min : db.config.limits.min_schedule_interval_min
+  const tooOften =
+    f.repeat.preset === "minutes" && whole(f.repeat.interval, 1, 59) && Number(f.repeat.interval) < fastest
+      ? `${check ? "With a check" : "Without a check"}, a schedule can run at most once every ${plural(fastest, "minute")}.`
+      : null
+  const problem = repeatProblem(f.repeat) ?? dateProblem ?? (unreadable ? "This repeat rule can't be read. Check the rule above." : null)
+  const upcoming = problem ? [] : nextRuns(spec, 5)
+  const credentials = usableCredentials(db, workspace)
+  const gone = execution ? unavailableAccess(db, workspace, f.credentialIds, f.mcpServerIds) : []
+  const promptBytes = bytes(f.prompt)
+  const promptSize = `${promptBytes < 1024 ? "Under 1" : (promptBytes / 1024).toFixed(1)} KB of 32 KB`
+  const promptProblem = promptBytes > 32 * 1024 ? `${promptSize}. Shorten it.` : null
+  const runtimeProblem = script || whole(f.maxRuntimeMin, 1, MAX_RUNTIME) ? null : `Type a whole number of minutes from 1 to ${MAX_RUNTIME}.`
+  const clash = execution && envClashes(credentials.filter((c) => f.credentialIds.includes(c.id))).length > 0
+  const checkClash = f.checkKind === "command" && envClashes(credentials.filter((c) => f.checkCredentialIds.includes(c.id))).length > 0
+  const problems = checkProblems(f)
+  const checkProblem = Object.values(problems).some(Boolean) || checkClash
+  const zones = React.useMemo(() => timeZones(f.tzid), [f.tzid])
+  const setKind = (checkKind: CheckKind) => {
+    const patch: Partial<Form> = { checkKind }
+    if (checkKind === "none" && script) patch.mode = "plan"
+    if (checkKind === "web_site" && !f.checkWebSiteId) patch.checkWebSiteId = sitesOf(db, workspace.id)[0]?.id ?? ""
+    if (checkKind === "dof" && !f.checkDofId) patch.checkDofId = dataSources(db, workspace)[0]?.id ?? ""
+    set(patch)
+  }
+  const save = async () => {
+    const body = {
+      name: f.name.trim(),
+      prompt: script ? "" : f.prompt,
+      mode: f.mode,
+      credentialIds: execution ? f.credentialIds : [],
+      mcpServerIds: execution ? f.mcpServerIds : [],
+      ...spec,
+      maxRuntimeMin: whole(f.maxRuntimeMin, 1, MAX_RUNTIME) ? Number(f.maxRuntimeMin) : 30,
+      enabled: f.enabled,
+      skillPath: script ? null : f.skillPath || null,
+      skillSha256: script || !f.skillPath ? null : f.skillSha256,
+      ...checkFields(f),
+    }
+    const switching = !!schedule && script && schedule.mode !== "script"
+    if (switching && schedule.activeSessionId && !(await confirm(STOP_RUN))) return null
+    const r = await saveSchedule(workspace.id, schedule?.id ?? null, body, switching && !!schedule.activeSessionId)
+    if (r.ok || r.code !== "schedule_running" || !switching) return r
+    return (await confirm(STOP_RUN)) ? saveSchedule(workspace.id, schedule.id, body, true) : null
+  }
+  const modes = check ? [...MODES, NOTIFY] : MODES
+  const found = whenFound(f.checkKind)
+  const missing = [
+    !f.name.trim() && "a name",
+    f.checkKind === "http" && !f.url.trim() && "the address to check",
+    f.checkKind === "command" && !f.checkCommand.trim() && "the command to run",
+    problems.pick && (f.checkKind === "dof" ? "a data source" : "a web app"),
+    !script && !f.prompt.trim() && "what each run should do",
+  ].filter((x) => typeof x === "string")
+  return (
+    <DialogForm
+      title={schedule ? "Edit schedule" : "New schedule"}
+      description={
+        script
+          ? `A schedule runs its check by itself at the times you set. With Notify only, the AI never runs. ${found}, the Workspace Admins get a notification.`
+          : `A schedule ${check ? `runs its check by itself at the times you set and starts a session only ${found.toLowerCase()}` : "starts a session by itself at the times you set"}, and nobody can reply to a run. ${execution ? "An Execution run acts right away with the instructions and access you choose here; no person reviews it first." : "A Plan run only reads and researches; if it proposes a plan, that plan waits for a person to approve it."}`
+      }
+      submitLabel={schedule ? "Save changes" : "Create schedule"}
+      canSubmit={
+        !!f.name.trim() && (script || !!f.prompt.trim()) && !!f.date && !clash && !problem && !tooOften && !runtimeProblem && !promptProblem && !checkProblem
+      }
+      save={save}
+      onSaved={() => {
+        toast.success(schedule ? "Schedule updated" : "Schedule created")
+        onDone()
+      }}
+      onCancel={onDone}
+    >
+      <FieldBlock label="Name" htmlFor="schedule-name">
+        <Input
+          id="schedule-name"
+          value={f.name}
+          onChange={(e) => set({ name: e.target.value })}
+          maxLength={64}
+          placeholder="Weekly dependency report"
+          autoFocus={!schedule}
+        />
+      </FieldBlock>
+      <div className="space-y-3">
+        <div>
+          <Label id="schedule-check-label">Check first (optional)</Label>
+          <p id="schedule-check-hint" className="mt-0.5 text-xs text-muted-foreground">
+            A check runs without the AI and costs nothing. With a check, the schedule acts only when the check finds a problem.
+          </p>
+        </div>
+        <RadioCards
+          idPrefix="schedule-check"
+          aria-labelledby="schedule-check-label"
+          aria-describedby="schedule-check-hint"
+          value={f.checkKind}
+          onChange={setKind}
+          options={KINDS}
+          className="grid gap-2 sm:grid-cols-2"
+        />
+        <CheckFields f={f} set={set} workspace={workspace} credentials={credentials} problems={problems} />
+        {checkClash && (
+          <p role="alert" className="text-xs text-destructive">
+            Two of the credentials for the command set the same variable. Untick one of them.
+          </p>
+        )}
+        {check && <TriggerFields f={f} set={set} problems={problems} />}
+      </div>
+      <div className="space-y-1.5">
+        <Label id="schedule-mode-label">{check ? found : "Each run starts in"}</Label>
+        <RadioCards idPrefix="schedule-mode" aria-labelledby="schedule-mode-label" value={f.mode} onChange={(mode) => set({ mode })} options={modes} />
+      </div>
+      {!script && (
+        <FieldBlock
+          label="What each run should do"
+          htmlFor="schedule-prompt"
+          hint={`Write it so the agent can finish without asking anything.${check ? " Each run is also shown what the check found." : ""} ${promptSize}.`}
+          error={promptProblem}
+        >
+          <Textarea
+            id="schedule-prompt"
+            value={f.prompt}
+            onChange={(e) => set({ prompt: e.target.value })}
+            rows={5}
+            placeholder={
+              check ? "Find out why the check failed and fix it." : "Check for outdated dependencies and write a summary to reports/dependencies.md."
+            }
+          />
+        </FieldBlock>
+      )}
+      {!script && <SkillField f={f} set={set} workspace={workspace} />}
+      {execution && (
+        <div>
+          <p className="mb-2 text-sm font-medium">Access for each run</p>
+          <ResourceChecklist
+            credentials={credentials}
+            connectors={usableConnectors(db, workspace)}
+            credentialIds={f.credentialIds}
+            mcpServerIds={f.mcpServerIds}
+            onChange={(credentialIds, mcpServerIds) => set({ credentialIds, mcpServerIds })}
+            empty="No credentials or connectors are turned on for this workspace. You can turn them on in Workspace settings, under Data & access."
+          />
+          <Gone
+            items={gone}
+            fallback="schedule-preset"
+            onRemove={(id) => set({ credentialIds: f.credentialIds.filter((x) => x !== id), mcpServerIds: f.mcpServerIds.filter((x) => x !== id) })}
+          />
+        </div>
+      )}
+      <RepeatFields
+        value={f.repeat}
+        onChange={(repeat) => set({ repeat })}
+        unreadable={unreadable}
+        tooOften={tooOften}
+        minMinutes={fastest}
+        hint={`Without a check, at most once every ${plural(db.config.limits.min_schedule_interval_min, "minute")}; with a check, as often as every ${db.config.limits.min_check_interval_min === 1 ? "minute" : plural(db.config.limits.min_check_interval_min, "minute")}.`}
+      />
+      <div className="flex flex-wrap gap-3">
+        <FieldBlock label="Starting on" htmlFor="schedule-date" error={dateProblem} className="w-40">
+          <Input id="schedule-date" type="date" value={f.date} onChange={(e) => set({ date: e.target.value })} />
+        </FieldBlock>
+        <FieldBlock label="Time zone" htmlFor="schedule-zone" className="min-w-0 flex-1">
+          <NativeSelect id="schedule-zone" className="w-full" value={f.tzid} onChange={(e) => set({ tzid: e.target.value })}>
+            {zones.map((zone) => (
+              <NativeSelectOption key={zone} value={zone}>
+                {zone.replaceAll("_", " ")}
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </FieldBlock>
+      </div>
+      <div role="status" className="rounded-lg border bg-muted/30 px-3 py-2.5 text-sm">
+        {upcoming.length ? (
+          <>
+            <p className="font-medium">{describeRule(spec)}</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {check ? "Next checks" : "Next runs"}: {upcoming.map((run) => runTime(run, f.tzid)).join(" · ")}
+            </p>
+          </>
+        ) : (
+          <p className="text-destructive">
+            {problem ??
+              (f.date
+                ? `${/COUNT=|UNTIL=/i.test(spec.rrule) ? NO_RUNS : "No runs: the repeat rule never matches a date"}. Check the rule and the start date.`
+                : "Choose a start date.")}
+          </p>
+        )}
+      </div>
+      {!script && (
+        <FieldBlock
+          label="Time limit per run (minutes)"
+          htmlFor="schedule-runtime"
+          hint="A run that takes longer is stopped."
+          error={runtimeProblem}
+          className="w-56"
+        >
+          <Input
+            id="schedule-runtime"
+            type="number"
+            min={1}
+            max={MAX_RUNTIME}
+            value={f.maxRuntimeMin}
+            onChange={(e) => set({ maxRuntimeMin: e.target.value })}
+          />
+        </FieldBlock>
+      )}
+      <label className="flex items-center gap-2.5 text-sm">
+        <Switch checked={f.enabled} onCheckedChange={(enabled) => set({ enabled })} />
+        Turned on
+      </label>
+      {missing.length > 0 && (
+        <p className="text-xs text-muted-foreground">
+          Still needed to {schedule ? "save" : "create"} the schedule: {listAnd(missing)}.
+        </p>
+      )}
+    </DialogForm>
+  )
+}
+
+const MODE_NAME = { plan: "Plan", execution: "Execution", script: "Notify only" } as const
+
+/** Read-only summary of a proposed schedule with an editable prompt, as the approval card shows it. */
 export function ScheduleFields({
   workspaceId,
   value,
   onChange,
   idPrefix,
-  compact,
   readOnly,
 }: {
   workspaceId: ID
@@ -60,471 +1038,87 @@ export function ScheduleFields({
 }) {
   const db = useDb()
   const w = db.workspaces.find((x) => x.id === workspaceId)
-  const [form, setForm] = React.useState<RuleForm>(() => formFromRule(value.rrule))
-  const [previewOpen, setPreviewOpen] = React.useState(false)
-  const set = (patch: Partial<ScheduleSpec>) => onChange({ ...value, ...patch })
-  const setRule = (patch: Partial<RuleForm>) => {
-    const next = { ...form, ...patch }
-    setForm(next)
-    set({ rrule: ruleFromForm(next) })
-  }
-  const creds = db.credentials.filter((c) => w?.enabledCredentialIds.includes(c.id))
-  const mcp = db.mcpServers.filter((m) => w?.enabledMcpServerIds.includes(m.id))
-  const size = new Blob([value.prompt]).size
-
-  const wsSkills = React.useMemo(() => {
-    if (!w) return []
-    const ctx = discoverWorkspaceContext(db, w, null, { includeDisabledWorkspace: true })
-    return ctx.skills.filter((s) => s.source === "workspace" && !!s.canonicalPath)
-  }, [db, w])
-
-  const selectedPath = value.skillPath ?? ""
-  const selectedSkill = selectedPath ? (wsSkills.find((s) => s.canonicalPath === selectedPath) ?? null) : null
-  const skillHashMismatch = !!selectedPath && !!value.skillSha256 && !!selectedSkill && selectedSkill.sha256 !== value.skillSha256
-  const skillVersionMode: "pinned" | "live" = value.skillSha256 ? "pinned" : "live"
-
-  const chooseSkill = (v: string) => {
-    if (v === "__none") {
-      set({ skillPath: null, skillSha256: null })
-      return
-    }
-    const found = wsSkills.find((s) => s.canonicalPath === v)
-    set({ skillPath: v, skillSha256: found ? found.sha256 : null })
-  }
-
+  const s = value
+  const script = s.mode === "script"
+  const names = (credentialIds: ID[], mcpServerIds: ID[], none: string) =>
+    [...db.credentials.filter((c) => credentialIds.includes(c.id)), ...db.mcpServers.filter((m) => mcpServerIds.includes(m.id))]
+      .map((r) => r.name)
+      .join(", ") || none
+  const promptBytes = bytes(s.prompt)
+  const promptProblem = !script && (!s.prompt.trim() || promptBytes > 32 * 1024)
   return (
-    <div className="space-y-5">
-      <fieldset disabled={readOnly} className="min-w-0 space-y-5">
-        <FieldBlock label="Name" htmlFor={`${idPrefix}-name`}>
-          <Input id={`${idPrefix}-name`} value={value.name} onChange={(e) => set({ name: e.target.value })} placeholder="Nightly dependency audit" />
-        </FieldBlock>
-        <FieldBlock label="Mode">
-          <RadioGroup
-            value={value.mode}
-            disabled={readOnly}
-            onValueChange={(v) => set({ mode: v as "plan" | "execution", ...(v === "plan" ? { credentialIds: [], mcpServerIds: [] } : {}) })}
-            className="grid gap-2 sm:grid-cols-2"
-          >
-            {(
-              [
-                ["plan", "Plan", "Read-only research. Stops at a plan for you to approve before anything changes."],
-                ["execution", "Execution", "Runs unattended with the credentials you select below."],
-              ] as const
-            ).map(([v, label, desc]) => (
-              <label
-                key={v}
-                htmlFor={`${idPrefix}-mode-${v}`}
-                className={cn(
-                  "flex items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50",
-                  readOnly ? "cursor-not-allowed opacity-70" : "cursor-pointer",
-                )}
-              >
-                <RadioGroupItem id={`${idPrefix}-mode-${v}`} value={v} className="mt-0.5" />
-                <span>
-                  <span className="font-medium">{label}</span>
-                  <span className="block text-xs text-muted-foreground">{desc}</span>
-                </span>
-              </label>
-            ))}
-          </RadioGroup>
-        </FieldBlock>
-        <FieldBlock
-          label="Prompt"
-          htmlFor={`${idPrefix}-prompt`}
-          hint={`${(size / 1024).toFixed(1)} KB of 32 KB. ${selectedPath ? "Passed alongside the selected skill on every run." : "Each run starts from this exact prompt."}`}
-          error={size > 32 * 1024 ? "The prompt must be 32 KB or smaller." : null}
-        >
+    <div className="space-y-3">
+      <dl className="grid gap-x-6 gap-y-1.5 text-sm sm:grid-cols-[auto_1fr]">
+        <dt className="text-muted-foreground">Name</dt>
+        <dd className="font-medium break-words">{s.name}</dd>
+        <dt className="text-muted-foreground">Check first</dt>
+        <dd className="break-words">{s.checkKind === "none" ? CHECK_KIND_LABEL.none : `${CHECK_KIND_LABEL[s.checkKind]}: ${checkSummary(db, s)}`}</dd>
+        {s.checkKind !== "none" && (
+          <>
+            <dt className="text-muted-foreground">When to act</dt>
+            <dd>{triggerText(s)}</dd>
+          </>
+        )}
+        {s.checkKind === "command" && (
+          <>
+            <dt className="text-muted-foreground">Command uses</dt>
+            <dd>{names(s.checkCredentialIds, [], "No credentials")}</dd>
+          </>
+        )}
+        <dt className="text-muted-foreground">{s.checkKind === "none" ? "Each run starts in" : whenFound(s.checkKind)}</dt>
+        <dd>
+          <ModeBadge mode={s.mode} />
+          <span className="sr-only">{MODE_NAME[s.mode]}</span>
+        </dd>
+        <dt className="text-muted-foreground">Repeats</dt>
+        <dd>
+          {describeRule(s)}, starting {startText(s.dtstart)}
+        </dd>
+        <dt className="text-muted-foreground">{s.checkKind === "none" ? "Next runs" : "Next checks"}</dt>
+        <dd>
+          {nextRuns(s, 5)
+            .map((run) => runTime(run, s.tzid))
+            .join(" · ") || (ruleReadable(s) ? NO_RUNS : "None")}
+        </dd>
+        {!script && (
+          <>
+            <dt className="text-muted-foreground">Time limit</dt>
+            <dd>{s.maxRuntimeMin} minutes per run</dd>
+            <dt className="text-muted-foreground">Access</dt>
+            <dd>{names(s.credentialIds, s.mcpServerIds, "No credentials or connectors")}</dd>
+          </>
+        )}
+        {s.skillPath && (
+          <>
+            <dt className="text-muted-foreground">Skill</dt>
+            <dd className="break-words">
+              <span className="font-mono text-[0.8125rem]">{s.skillPath}</span>
+              <span className="text-muted-foreground"> · {s.skillSha256 ? `trusted version ${shortHash(s.skillSha256)}` : "always the latest file"}</span>
+              {w && !w.loadWorkspaceInstructions && <span className="block text-xs text-amber-800 dark:text-amber-300">Workspace files are turned off.</span>}
+            </dd>
+          </>
+        )}
+      </dl>
+      {script ? (
+        <p className="text-sm text-muted-foreground">Notify only: the AI never runs. {whenFound(s.checkKind)}, the Workspace Admins get a notification.</p>
+      ) : (
+        <div className="space-y-1.5">
+          <Label htmlFor={`${idPrefix}-prompt`}>What each run is told to do</Label>
           <Textarea
             id={`${idPrefix}-prompt`}
-            value={value.prompt}
-            onChange={(e) => set({ prompt: e.target.value })}
-            rows={compact ? 4 : 5}
-            placeholder="What should the agent do on every run?"
+            value={s.prompt}
+            onChange={(e) => onChange({ ...s, prompt: e.target.value })}
+            rows={5}
+            readOnly={readOnly}
+            aria-invalid={promptProblem}
+            aria-describedby={`${idPrefix}-prompt-note`}
           />
-        </FieldBlock>
-      </fieldset>
-      <FieldBlock
-        label="Workspace skill (optional)"
-        htmlFor={`${idPrefix}-skill`}
-        hint="Run a reusable skill from this workspace on every run. Personal skills cannot be used on schedules."
-      >
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Select value={selectedPath || "__none"} disabled={readOnly} onValueChange={chooseSkill}>
-              <SelectTrigger id={`${idPrefix}-skill`} className="min-w-0 flex-1">
-                <SelectValue placeholder="None — run prompt only" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="__none">None — run prompt only</SelectItem>
-                {selectedPath && !selectedSkill && (
-                  <SelectItem value={selectedPath} className="font-mono text-xs">
-                    Unavailable: {selectedPath}
-                  </SelectItem>
-                )}
-                {wsSkills.map((sk) => (
-                  <SelectItem key={sk.canonicalPath!} value={sk.canonicalPath!}>
-                    <span className="font-mono">{sk.userInvocable ? `/${sk.handle}` : sk.name}</span>
-                    <span className="ml-2 text-xs text-muted-foreground">{sk.canonicalPath}</span>
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            {selectedSkill && (
-              <Button type="button" variant="outline" size="sm" onClick={() => setPreviewOpen(true)}>
-                <EyeIcon /> Preview
-              </Button>
-            )}
-          </div>
-
-          {selectedPath && w && !w.loadWorkspaceInstructions && (
-            <Callout tone="amber" title="Workspace files are turned off">
-              This schedule can't run with a workspace skill while “Load instructions and skills from workspace files” is off. Choose “None” above or turn it
-              back on in Workspace settings.
-            </Callout>
-          )}
-
-          {selectedPath && !selectedSkill && (
-            <Callout tone="amber" title="Skill file unavailable">
-              <span className="font-mono">{selectedPath}</span> is missing or unreadable. Pick another skill or choose “None”.
-            </Callout>
-          )}
-
-          {selectedPath && selectedSkill && (
-            <div className="space-y-2 rounded-lg border bg-muted/25 p-3">
-              <RadioGroup
-                value={skillVersionMode}
-                disabled={readOnly}
-                onValueChange={(v) => set({ skillSha256: v === "pinned" ? selectedSkill.sha256 : null })}
-                className="grid gap-2 sm:grid-cols-2"
-                aria-label="Skill version mode"
-              >
-                <label
-                  htmlFor={`${idPrefix}-sk-pin`}
-                  className={cn(
-                    "flex items-start gap-2.5 rounded-lg border bg-background p-2.5 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/40",
-                    readOnly ? "cursor-not-allowed opacity-70" : "cursor-pointer",
-                  )}
-                >
-                  <RadioGroupItem id={`${idPrefix}-sk-pin`} value="pinned" className="mt-0.5" />
-                  <span>
-                    <span className="flex items-center gap-1 font-medium">
-                      <ShieldCheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
-                      Trust this exact version
-                    </span>
-                    <span className="block text-xs text-muted-foreground">
-                      Recommended. Trusted by safety checks; pauses automatically if the file changes.
-                    </span>
-                  </span>
-                </label>
-                <label
-                  htmlFor={`${idPrefix}-sk-live`}
-                  className={cn(
-                    "flex items-start gap-2.5 rounded-lg border bg-background p-2.5 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/40",
-                    readOnly ? "cursor-not-allowed opacity-70" : "cursor-pointer",
-                  )}
-                >
-                  <RadioGroupItem id={`${idPrefix}-sk-live`} value="live" className="mt-0.5" />
-                  <span>
-                    <span className="font-medium">Always use latest file</span>
-                    <span className="block text-xs text-muted-foreground">Picks up edits automatically, but runs with standard safety checks.</span>
-                  </span>
-                </label>
-              </RadioGroup>
-
-              {skillVersionMode === "pinned" && !skillHashMismatch && (
-                <p className="text-xs text-muted-foreground">
-                  Trusted version <span className="font-mono">{shortHash(value.skillSha256!)}</span>.
-                </p>
-              )}
-
-              {skillHashMismatch && (
-                <Callout
-                  tone="amber"
-                  title="Skill file changed"
-                  action={
-                    !readOnly ? (
-                      <Button type="button" size="sm" variant="outline" onClick={() => set({ skillSha256: selectedSkill.sha256 })}>
-                        <RefreshCwIcon /> Trust latest ({shortHash(selectedSkill.sha256)})
-                      </Button>
-                    ) : undefined
-                  }
-                >
-                  This schedule trusted version <span className="font-mono">{shortHash(value.skillSha256!)}</span>, while the file on disk is now{" "}
-                  <span className="font-mono">{shortHash(selectedSkill.sha256)}</span>. Preview the file before trusting the updated version.
-                </Callout>
-              )}
-            </div>
-          )}
+          <p id={`${idPrefix}-prompt-note`} className={cn("text-xs text-muted-foreground", promptProblem && "text-destructive")}>
+            {readOnly ? "Only a Workspace Admin can change this." : "You can change the prompt before approving."}{" "}
+            {`${promptBytes < 1024 ? "Under 1" : (promptBytes / 1024).toFixed(1)} KB of 32 KB.`}
+          </p>
         </div>
-        <SkillPreviewSheet open={previewOpen} onOpenChange={setPreviewOpen} skill={selectedSkill} workspace={w ?? null} />
-      </FieldBlock>
-      <fieldset disabled={readOnly} className="min-w-0 space-y-5">
-        {value.mode === "execution" ? (
-          <FieldBlock label="Credentials & connectors" hint="Unattended runs cannot ask for more access, so select everything the task needs.">
-            <div className="rounded-lg border p-2.5">
-              <ResourceChecklist
-                credentials={creds}
-                mcpServers={mcp}
-                credentialIds={value.credentialIds}
-                mcpServerIds={value.mcpServerIds}
-                onChange={(c, m) => set({ credentialIds: c, mcpServerIds: m })}
-                disabled={readOnly}
-              />
-            </div>
-          </FieldBlock>
-        ) : (
-          <p className="text-xs text-muted-foreground">Plan-mode schedules never use credentials or connectors.</p>
-        )}
-        <fieldset className="space-y-3">
-          <legend className="text-sm font-medium">Repeat</legend>
-          <div className="flex flex-wrap items-end gap-3">
-            <div className="space-y-1.5">
-              <label htmlFor={`${idPrefix}-preset`} className="text-xs text-muted-foreground">
-                Frequency
-              </label>
-              <Select value={form.preset} disabled={readOnly} onValueChange={(v) => setRule({ preset: v as RuleForm["preset"], raw: value.rrule })}>
-                <SelectTrigger id={`${idPrefix}-preset`} className="w-36">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="hourly">Hourly</SelectItem>
-                  <SelectItem value="daily">Daily</SelectItem>
-                  <SelectItem value="weekly">Weekly</SelectItem>
-                  <SelectItem value="monthly">Monthly</SelectItem>
-                  <SelectItem value="custom">Custom rule (advanced)</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            {(form.preset === "hourly" || form.preset === "daily") && (
-              <div className="space-y-1.5">
-                <label htmlFor={`${idPrefix}-interval`} className="text-xs text-muted-foreground">
-                  Every
-                </label>
-                <div className="flex items-center gap-1.5">
-                  <Input
-                    id={`${idPrefix}-interval`}
-                    type="number"
-                    min={1}
-                    value={form.interval}
-                    onChange={(e) => setRule({ interval: Math.max(1, Number(e.target.value) || 1) })}
-                    className="w-20"
-                  />
-                  <span className="text-sm text-muted-foreground">{form.preset === "hourly" ? "hour(s)" : "day(s)"}</span>
-                </div>
-              </div>
-            )}
-            {form.preset === "monthly" && (
-              <div className="space-y-1.5">
-                <label htmlFor={`${idPrefix}-mday`} className="text-xs text-muted-foreground">
-                  Day of month
-                </label>
-                <Input
-                  id={`${idPrefix}-mday`}
-                  type="number"
-                  min={1}
-                  max={28}
-                  value={form.monthDay}
-                  onChange={(e) => setRule({ monthDay: Number(e.target.value) || 1 })}
-                  className="w-20"
-                />
-              </div>
-            )}
-            {form.preset !== "custom" && (
-              <div className="space-y-1.5">
-                <label htmlFor={`${idPrefix}-time`} className="text-xs text-muted-foreground">
-                  {form.preset === "hourly" ? "At minute" : "At"}
-                </label>
-                {form.preset === "hourly" ? (
-                  <Input
-                    id={`${idPrefix}-time`}
-                    type="number"
-                    min={0}
-                    max={59}
-                    value={Number(form.time.split(":")[1])}
-                    onChange={(e) => setRule({ time: `00:${String(Math.min(59, Math.max(0, Number(e.target.value) || 0))).padStart(2, "0")}` })}
-                    className="w-20"
-                  />
-                ) : (
-                  <Input
-                    id={`${idPrefix}-time`}
-                    type="time"
-                    value={form.time}
-                    onChange={(e) => setRule({ time: e.target.value || "09:00" })}
-                    className="w-28"
-                  />
-                )}
-              </div>
-            )}
-          </div>
-          {form.preset === "weekly" && (
-            <ToggleGroup
-              type="multiple"
-              variant="outline"
-              disabled={readOnly}
-              value={form.days}
-              onValueChange={(v) => v.length && setRule({ days: v })}
-              aria-label="Days of the week"
-              className="flex-wrap"
-            >
-              {WEEKDAYS.map((dday) => (
-                <ToggleGroupItem key={dday.id} value={dday.id} className="px-2.5">
-                  {dday.label}
-                </ToggleGroupItem>
-              ))}
-            </ToggleGroup>
-          )}
-          {form.preset === "custom" && (
-            <FieldBlock
-              label="Recurrence rule (iCalendar format)"
-              htmlFor={`${idPrefix}-raw`}
-              hint={`Minimum interval is ${db.config.limits.min_schedule_interval_min} minutes.`}
-            >
-              <Input
-                id={`${idPrefix}-raw`}
-                value={form.raw}
-                onChange={(e) => setRule({ raw: e.target.value })}
-                className="font-mono text-[0.8125rem]"
-                placeholder="FREQ=WEEKLY;BYDAY=MO,TH;BYHOUR=9;BYMINUTE=0"
-              />
-            </FieldBlock>
-          )}
-        </fieldset>
-        <div className="grid gap-4 sm:grid-cols-3">
-          <FieldBlock label="Starting" htmlFor={`${idPrefix}-start`}>
-            <Input id={`${idPrefix}-start`} type="datetime-local" value={value.dtstart} onChange={(e) => set({ dtstart: e.target.value })} />
-          </FieldBlock>
-          <FieldBlock label="Time zone" htmlFor={`${idPrefix}-tz`}>
-            <Select value={value.tzid} disabled={readOnly} onValueChange={(v) => set({ tzid: v })}>
-              <SelectTrigger id={`${idPrefix}-tz`} className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {[...new Set([value.tzid, ...TIMEZONES])].map((tz) => (
-                  <SelectItem key={tz} value={tz}>
-                    {tz}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </FieldBlock>
-          <FieldBlock label="Stop each run after (minutes)" htmlFor={`${idPrefix}-rt`}>
-            <Input
-              id={`${idPrefix}-rt`}
-              type="number"
-              min={1}
-              value={value.maxRuntimeMin}
-              onChange={(e) => set({ maxRuntimeMin: Number(e.target.value) || 0 })}
-            />
-          </FieldBlock>
-        </div>
-        <NextFirings rrule={value.rrule} dtstart={value.dtstart} tzid={value.tzid} />
-      </fieldset>
+      )}
     </div>
-  )
-}
-
-export function ScheduleDialog({
-  open,
-  onOpenChange,
-  workspaceId,
-  schedule,
-}: {
-  open: boolean
-  onOpenChange: (o: boolean) => void
-  workspaceId: ID
-  schedule: Schedule | null
-}) {
-  const db = useDb()
-  const me = useMe()
-  const blank = React.useCallback(
-    (): ScheduleSpec => ({
-      name: "",
-      prompt: "",
-      mode: "plan",
-      credentialIds: [],
-      mcpServerIds: [],
-      rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
-      dtstart: `${new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)}T09:00`,
-      tzid: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
-      maxRuntimeMin: 30,
-      skillPath: null,
-      skillSha256: null,
-    }),
-    [],
-  )
-  const [spec, setSpec] = React.useState<ScheduleSpec>(blank)
-  const [error, setError] = React.useState<string | null>(null)
-  const [key, setKey] = React.useState(0)
-
-  React.useEffect(() => {
-    if (!open) return
-    setSpec(
-      schedule
-        ? {
-            name: schedule.name,
-            prompt: schedule.prompt,
-            mode: schedule.mode,
-            credentialIds: schedule.credentialIds,
-            mcpServerIds: schedule.mcpServerIds,
-            rrule: schedule.rrule,
-            dtstart: schedule.dtstart,
-            tzid: schedule.tzid,
-            maxRuntimeMin: schedule.maxRuntimeMin,
-            skillPath: schedule.skillPath,
-            skillSha256: schedule.skillSha256,
-          }
-        : blank(),
-    )
-    setError(null)
-    setKey((k) => k + 1)
-  }, [open, schedule, blank])
-
-  const live = validateSchedule(db, { ...spec, workspaceId, enabled: schedule?.enabled ?? true })
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault()
-    const r = saveSchedule(
-      {
-        ...spec,
-        skillPath: spec.skillPath ?? null,
-        skillSha256: spec.skillPath ? (spec.skillSha256 ?? null) : null,
-        id: schedule?.id ?? null,
-        workspaceId,
-        enabled: schedule?.enabled ?? true,
-      },
-      me.id,
-    )
-    if (!r.ok) return setError(r.error)
-    toast.success(schedule ? "Schedule updated" : "Schedule created")
-    onOpenChange(false)
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[92svh] flex-col gap-0 p-0 sm:max-w-2xl">
-        <DialogHeader className="border-b px-5 py-4">
-          <DialogTitle>{schedule ? "Edit schedule" : "New schedule"}</DialogTitle>
-          <DialogDescription>Scheduled runs are unattended: they cannot be chatted with, and they close automatically when finished.</DialogDescription>
-        </DialogHeader>
-        <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-            <ScheduleFields key={key} idPrefix="sch" workspaceId={workspaceId} value={spec} onChange={(v) => (setSpec(v), setError(null))} />
-            {error && (
-              <div className="mt-4">
-                <Callout tone="rose" title="Could not save">
-                  {error}
-                </Callout>
-              </div>
-            )}
-          </div>
-          <DialogFooter className="mx-0 mb-0 items-center border-t px-5 py-3">
-            {live && spec.name && spec.prompt && <p className="mr-auto text-xs text-destructive">{live}</p>}
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit">{schedule ? "Save changes" : "Create schedule"}</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
   )
 }

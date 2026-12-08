@@ -7,28 +7,21 @@ import { CopyButton } from "@/components/shared"
 import { confirm } from "@/lib/store"
 import { cn } from "@/lib/utils"
 
-/** External links always ask before leaving the Console (agent output may contain attacker-chosen URLs). */
-export async function openExternal(href: string) {
-  let host = href
-  try {
-    host = new URL(href).host
-  } catch {
-    // keep raw value
-  }
-  const okd = await confirm({
+export async function openExternal(href: string): Promise<void> {
+  const confirmed = await confirm({
     title: "Open external link?",
     description: (
       <>
         <p>
-          You are about to leave hortus and open <span className="font-medium text-foreground">{host}</span>.
+          You are about to leave hortus and open <span className="font-medium text-foreground">{URL.canParse(href) ? new URL(href).host : href}</span>.
         </p>
         <p className="rounded-md bg-muted px-2 py-1.5 font-mono text-xs break-all text-foreground">{href}</p>
-        <p>Links in agent output can come from untrusted content. Check the address before continuing.</p>
+        <p>Links in the agent's replies can come from content it read. Check the address before you continue.</p>
       </>
     ),
     confirmText: "Open link",
   })
-  if (okd) window.open(href, "_blank", "noopener,noreferrer")
+  if (confirmed) window.open(href, "_blank", "noopener,noreferrer")
 }
 
 function nodeText(node: React.ReactNode): string {
@@ -38,11 +31,20 @@ function nodeText(node: React.ReactNode): string {
   return ""
 }
 
-/** Renders markdown heading level `n` as a real heading `base + n - 1` levels deep, so agent text never outranks the page's own headings. */
-function heading(n: number, base: number) {
-  const Tag = `h${Math.min(6, base + n - 1)}` as "h2"
-  return function MdHeading({ children: kids }: { children?: React.ReactNode }) {
-    return <Tag data-md-h={n}>{kids}</Tag>
+const bare = (url: string) =>
+  url
+    .trim()
+    .replace(/^(https?:\/\/|mailto:)/i, "")
+    .replace(/\/$/, "")
+
+function heading(level: number, base: number) {
+  const Tag = `h${Math.min(6, base + level - 1)}` as "h2"
+  return function MarkdownHeading({ children, className }: { children?: React.ReactNode; className?: string }) {
+    return (
+      <Tag data-md-h={level} className={className}>
+        {children}
+      </Tag>
+    )
   }
 }
 
@@ -56,40 +58,60 @@ export const Markdown = React.memo(function Markdown({ children, className, head
           h2: heading(2, headingBase),
           h3: heading(3, headingBase),
           h4: heading(4, headingBase),
-          a({ href, children: kids }) {
-            const external = !!href && /^https?:\/\//i.test(href)
-            if (!external) return <a href={href}>{kids}</a>
+          a({ href, children: label }) {
+            const target = href && !href.startsWith("#") && bare(nodeText(label)) !== bare(href) && <span className="break-all"> ({href})</span>
+            if (!href || !/^https?:\/\//i.test(href))
+              return (
+                <span>
+                  {label}
+                  {target}
+                </span>
+              )
             return (
-              <a
-                href={href}
-                rel="noopener noreferrer"
-                onClick={(e) => {
-                  e.preventDefault()
-                  void openExternal(href!)
-                }}
-              >
-                {kids}
-                <ExternalLinkIcon className="ml-0.5 inline size-3 align-[-1px] opacity-60" aria-label="(external link)" />
-              </a>
+              <>
+                <a
+                  href={href}
+                  rel="noopener noreferrer"
+                  onClick={(e) => {
+                    e.preventDefault()
+                    void openExternal(href)
+                  }}
+                >
+                  {label}
+                  <ExternalLinkIcon className="ml-0.5 inline size-3 align-[-1px] opacity-60" aria-label="(external link)" />
+                </a>
+                {target}
+              </>
             )
           },
-          pre({ children: kids }) {
+          pre({ children: code }) {
             return (
               <div className="group/code relative">
-                <pre tabIndex={0}>{kids}</pre>
+                <pre tabIndex={0}>{code}</pre>
                 <CopyButton
-                  text={nodeText(kids)}
+                  text={nodeText(code)}
                   label="Copy code"
-                  className="absolute top-1.5 right-1.5 bg-muted opacity-0 group-focus-within/code:opacity-100 group-hover/code:opacity-100 focus-visible:opacity-100"
+                  className="absolute top-1.5 right-1.5 bg-muted opacity-0 group-focus-within/code:opacity-100 group-hover/code:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
                 />
               </div>
             )
           },
-          // Images in agent output are never auto-loaded: they could leak data through the URL.
+          table({ children: rows }) {
+            return (
+              <div
+                tabIndex={0}
+                role="region"
+                aria-label="Table"
+                className="my-3 overflow-x-auto rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <table>{rows}</table>
+              </div>
+            )
+          },
           img({ src, alt }) {
             return (
               <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
-                [image blocked: {alt || (typeof src === "string" ? src : "untitled")}]
+                [image not loaded: {alt || (typeof src === "string" ? src : "untitled")}]
               </span>
             )
           },

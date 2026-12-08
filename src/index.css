@@ -63,7 +63,7 @@
   --muted-foreground: oklch(0.556 0 0);
   --accent: oklch(0.97 0 0);
   --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
+  --destructive: oklch(0.505 0.213 27.518);
   --border: oklch(0.922 0 0);
   --input: oklch(0.922 0 0);
   --ring: oklch(0.708 0 0);
@@ -154,20 +154,46 @@
 
 :root {
   --brand: oklch(0.55 0.13 150);
+  --brand-foreground: oklch(1 0 0);
   --bubble: oklch(0.955 0 0);
 }
 .dark {
   --brand: oklch(0.74 0.15 150);
+  --brand-foreground: oklch(0.2 0.04 150);
   --bubble: oklch(0.255 0 0);
 }
 
 @theme inline {
   --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
   --color-bubble: var(--bubble);
   --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 }
 
-/* Markdown rendered inside chat messages and plan previews */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
+}
+
+.skip-link {
+  position: absolute;
+  left: 0.5rem;
+  top: -3rem;
+  z-index: 100;
+  background: var(--background);
+  color: var(--foreground);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+}
+.skip-link:focus {
+  top: 0.5rem;
+}
+
 .md {
   font-size: 0.9375rem;
   line-height: 1.7;
@@ -251,10 +277,7 @@
 }
 .md table {
   border-collapse: collapse;
-  margin: 0.8em 0;
   font-size: 0.875rem;
-  display: block;
-  overflow-x: auto;
 }
 .md th,
 .md td {
@@ -265,68 +288,4 @@
 .md hr {
   border-color: var(--border);
   margin: 1.2em 0;
-}
-
-@keyframes shimmer {
-  0% {
-    background-position: 200% 0;
-  }
-  100% {
-    background-position: -200% 0;
-  }
-}
-.shimmer-text {
-  background: linear-gradient(90deg, var(--muted-foreground) 35%, var(--foreground) 50%, var(--muted-foreground) 65%);
-  background-size: 200% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: shimmer 2.2s linear infinite;
-}
-@keyframes caret-blink {
-  50% {
-    opacity: 0;
-  }
-}
-.stream-caret::after {
-  content: "";
-  display: inline-block;
-  width: 0.5em;
-  height: 1em;
-  margin-left: 2px;
-  vertical-align: -0.15em;
-  border-radius: 2px;
-  background: var(--foreground);
-  animation: caret-blink 1s steps(1) infinite;
-}
-@media (prefers-reduced-motion: reduce) {
-  .shimmer-text {
-    animation: none;
-    color: var(--muted-foreground);
-    background: none;
-  }
-  .stream-caret::after {
-    animation: none;
-  }
-  *,
-  *::before,
-  *::after {
-    scroll-behavior: auto !important;
-  }
-}
-
-.skip-link {
-  position: absolute;
-  left: 0.5rem;
-  top: -3rem;
-  z-index: 100;
-  background: var(--background);
-  color: var(--foreground);
-  border: 1px solid var(--border);
-  border-radius: 0.5rem;
-  padding: 0.5rem 0.75rem;
-  font-size: 0.875rem;
-}
-.skip-link:focus {
-  top: 0.5rem;
 }

@@ -1,5 +1,3 @@
-// Web app building blocks shared by the workspace Web apps page, workspace settings,
-// the request_web_site approval card and the admin panel.
 import {
   CirclePlayIcon,
   CircleStopIcon,
@@ -16,20 +14,19 @@ import {
 } from "lucide-react"
 import * as React from "react"
 import { Link } from "react-router"
-import { toast } from "sonner"
 
-import { FieldBlock } from "@/components/editors"
-import { Callout, CopyButton, DemoTag, EmptyState, Pill, RowMenu, toastResult, type Tone } from "@/components/shared"
+import { DialogForm, FieldBlock, FormDialog, RadioCards, useEdit } from "@/components/editors"
+import { ResourceChecklist } from "@/components/sessions"
+import { Callout, CopyButton, DemoTag, EmptyState, Pill, RowButton, RowMenu, toastResult, type Tone } from "@/components/shared"
 import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
-import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from "@/components/ui/input-group"
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
+import { InputGroup, InputGroupAddon } from "@/components/ui/input-group"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
+import { useBusy } from "@/hooks/use-busy"
 import {
   deleteSite,
   restartSite,
@@ -41,301 +38,244 @@ import {
   startWebSandbox,
   stopWebSandbox,
 } from "@/lib/actions"
+import { focusOrHeir } from "@/lib/focus"
 import { clockTime, fullTime, plural, relTime } from "@/lib/format"
-import { envCollisions, isMember, isSysAdmin, isWorkspaceAdmin, ownerLabel, workspaceAdmins } from "@/lib/perms"
-import { confirm, useDb, useMe } from "@/lib/store"
-import type { Db, ID, WebSite, WebSiteSpec, Workspace } from "@/lib/types"
+import { isMember, isSysAdmin, isWorkspaceAdmin, ownerLabel, unavailableAccess } from "@/lib/perms"
+import { confirm, getDb, useDb, useMe } from "@/lib/store"
+import { dismissToast, toast } from "@/lib/toast"
+import type { ID, WebSandbox, WebSite, WebSiteSpec, Workspace } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import {
-  canManageSites,
-  cwdError,
-  emptySiteSpec,
-  liveWebSandboxes,
-  SITE_NAME_RE,
+  canRestartSite,
+  emptySpec,
+  freePort,
+  hasProblems,
+  hostingOn,
+  MAX_LOG_LINES,
+  shortUrl,
   SITE_STATE_LABEL,
+  siteCredentials,
+  sitesOf,
   siteState,
   siteUrl,
-  subdomainError,
-  webErrorText,
-  webHostingOn,
+  specOf,
+  specProblems,
+  webAppsOn,
   webSandboxOf,
   type SiteState,
 } from "@/lib/web"
-
-/** Time of a log line; includes the date when it isn't from today. */
-const logTime = (iso: string) =>
-  new Date(iso).toDateString() === new Date().toDateString()
-    ? clockTime(iso)
-    : `${new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" })} ${clockTime(iso)}`
+import { webErrorText } from "@/lib/wording"
 
 const STATE_TONE: Record<SiteState, Tone> = {
   off: "neutral",
+  hosting_off: "neutral",
+  stopped: "amber",
   starting: "sky",
   running: "emerald",
+  restarting: "sky",
   crash_loop: "rose",
-  stopped: "amber",
-  hosting_off: "neutral",
 }
 
 export function SiteStatePill({ state }: { state: SiteState }) {
   return (
-    <Pill tone={STATE_TONE[state]} icon={state === "starting" ? <Spinner className="size-3" /> : undefined}>
+    <Pill tone={STATE_TONE[state]} icon={state === "starting" || state === "restarting" ? <Spinner decorative className="size-3" /> : undefined}>
       {SITE_STATE_LABEL[state]}
     </Pill>
   )
 }
 
-export function VisibilityPill({ visibility }: { visibility: WebSite["visibility"] }) {
+function VisibilityPill({ visibility }: { visibility: WebSite["visibility"] }) {
   return visibility === "public" ? (
-    <Pill tone="amber" icon={<GlobeIcon />} title="Anyone with the link can open it, without signing in.">
+    <Pill tone="amber" icon={<GlobeIcon aria-hidden />}>
       Public
     </Pill>
   ) : (
-    <Pill icon={<LockIcon />} title="Only members of this workspace can open it, after signing in to hortus.">
-      Private
-    </Pill>
+    <Pill icon={<LockIcon aria-hidden />}>Members only</Pill>
   )
 }
 
-// ───────────────────────── editor fields ─────────────────────────
+function Affixed({ before, after, ...input }: React.ComponentProps<"input"> & { before?: string; after?: string }) {
+  return (
+    <InputGroup>
+      {before && <InputGroupAddon className="font-mono text-xs font-normal">{before}</InputGroupAddon>}
+      <input
+        data-slot="input-group-control"
+        className="h-full min-w-0 flex-1 bg-transparent px-2.5 font-mono text-[0.8125rem] outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
+        {...input}
+      />
+      {after && (
+        <InputGroupAddon align="inline-end" className="max-w-[60%] min-w-0 font-mono text-xs font-normal">
+          <span className="truncate">{after}</span>
+        </InputGroupAddon>
+      )}
+    </InputGroup>
+  )
+}
 
-/** Editable web app settings, shared by the app dialog and the request_web_site approval card. */
+const VISIBILITY = [
+  ["private", "Workspace members", "People in this workspace, after signing in to hortus."],
+  ["public", "Anyone with the link", "No sign-in. Search engines and strangers can reach it."],
+] as const
+
 export function SiteFields({
-  workspaceId,
+  w,
   value,
   onChange,
-  idPrefix,
   siteId,
+  idPrefix,
+  disabled,
+  offered,
 }: {
-  workspaceId: ID
+  w: Workspace
   value: WebSiteSpec
   onChange: (v: WebSiteSpec) => void
-  idPrefix: string
   siteId?: ID
+  idPrefix: string
+  disabled?: boolean
+  offered?: ID[]
 }) {
   const db = useDb()
-  const w = db.workspaces.find((x) => x.id === workspaceId)
   const set = (patch: Partial<WebSiteSpec>) => onChange({ ...value, ...patch })
-  const creds = db.credentials.filter((c) => c.kind === "env" && w?.enabledCredentialIds.includes(c.id))
-  const chosen = db.credentials.filter((c) => value.credentialIds.includes(c.id))
-  const missing = value.credentialIds.filter((id) => !creds.some((c) => c.id === id))
-  const collisions = envCollisions(chosen)
-  const sub = value.subdomain.trim().toLowerCase()
-  const subTaken = !!sub && db.webSites.some((x) => x.id !== siteId && x.subdomain === sub)
-  const portTaken = db.webSites.find((x) => x.workspaceId === workspaceId && x.id !== siteId && x.port === value.port)
-  const base = db.config.web.base_domain ?? "apps.example.net"
-  const current = siteId ? db.webSites.find((x) => x.id === siteId) : undefined
-  const name = value.name.trim()
-  const nameError =
-    name && !SITE_NAME_RE.test(name)
-      ? "Use only letters, digits, - and _ (no spaces)."
-      : name && db.webSites.some((x) => x.workspaceId === workspaceId && x.id !== siteId && x.name === name)
-        ? "Another app in this workspace has this name."
-        : null
-  const [portText, setPortText] = React.useState(String(value.port))
-  React.useEffect(() => {
-    if (Number(portText) !== value.port) setPortText(Number.isFinite(value.port) && value.port > 0 ? String(value.port) : "")
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value.port])
-
+  const problems = specProblems(db, w, value, siteId)
+  const usable = siteCredentials(db, w).filter((c) => !offered || offered.includes(c.id))
+  const missing = unavailableAccess(db, w, value.credentialIds, [])
+  const base = db.config.web.base_domain ?? "your app domain"
   return (
-    <div className="space-y-5">
+    <>
       <FieldBlock
         label="Name"
         htmlFor={`${idPrefix}-name`}
-        hint="Letters, digits, - and _. Shown in lists and used by the agent to refer to the app."
-        error={nameError}
+        hint="Letters, digits, - and _. Shown in lists, and the agent uses it to refer to the app."
+        error={value.name.trim() ? problems.name : null}
       >
         <Input
           id={`${idPrefix}-name`}
-          aria-invalid={!!nameError}
           value={value.name}
           onChange={(e) => set({ name: e.target.value })}
-          placeholder="docs"
+          placeholder="dashboard"
           autoComplete="off"
+          spellCheck={false}
+          disabled={disabled}
         />
       </FieldBlock>
       <FieldBlock
         label="Start command"
-        htmlFor={`${idPrefix}-cmd`}
-        hint="Runs in the folder below and keeps running. The app must listen on localhost at the port below, which is also in the PORT environment variable."
+        htmlFor={`${idPrefix}-command`}
+        hint="Runs in the folder below and keeps running. The app must listen on the port below, which is also in the PORT environment variable."
+        error={value.command.trim() ? problems.command : null}
       >
         <Textarea
-          id={`${idPrefix}-cmd`}
+          id={`${idPrefix}-command`}
           value={value.command}
           onChange={(e) => set({ command: e.target.value })}
           rows={2}
           className="font-mono text-[0.8125rem]"
           placeholder="npm start"
           spellCheck={false}
+          disabled={disabled}
         />
       </FieldBlock>
-      <div className="grid gap-4 sm:grid-cols-[1fr_8rem]">
-        <FieldBlock label="Folder" htmlFor={`${idPrefix}-cwd`} error={cwdError(value.cwd)}>
-          <InputGroup>
-            <InputGroupAddon>
-              <InputGroupText className="font-mono text-xs">/workspace/</InputGroupText>
-            </InputGroupAddon>
-            <InputGroupInput
-              id={`${idPrefix}-cwd`}
-              value={value.cwd === "." ? "" : value.cwd}
-              onChange={(e) => set({ cwd: e.target.value.replace(/^\/+/, "") || "." })}
-              placeholder="(top folder)"
-              className="font-mono text-[0.8125rem]"
-              spellCheck={false}
-            />
-          </InputGroup>
-        </FieldBlock>
+      <div className="grid gap-5 sm:grid-cols-[1fr_9rem]">
         <FieldBlock
-          label="Port"
-          htmlFor={`${idPrefix}-port`}
-          error={!(value.port >= 1024 && value.port <= 65535) ? "Use 1024–65535" : portTaken ? `Used by ${portTaken.name}` : null}
+          label="Folder"
+          htmlFor={`${idPrefix}-cwd`}
+          hint="For example web or apps/dashboard. Leave empty for the top of the workspace."
+          error={problems.cwd}
         >
+          <Affixed
+            id={`${idPrefix}-cwd`}
+            before="/workspace/"
+            value={value.cwd === "." ? "" : value.cwd}
+            onChange={(e) => set({ cwd: e.target.value || "." })}
+            placeholder="(top folder)"
+            spellCheck={false}
+            autoComplete="off"
+            disabled={disabled}
+          />
+        </FieldBlock>
+        <FieldBlock label="Port" htmlFor={`${idPrefix}-port`} error={problems.port}>
           <Input
             id={`${idPrefix}-port`}
             type="number"
+            inputMode="numeric"
             min={1024}
             max={65535}
-            value={portText}
-            onChange={(e) => {
-              setPortText(e.target.value)
-              set({
-                port: e.target.value === "" ? NaN : Math.trunc(Number(e.target.value)),
-              })
-            }}
+            value={Number.isFinite(value.port) ? String(value.port) : ""}
+            onChange={(e) => set({ port: e.target.value === "" ? NaN : Number(e.target.value) })}
+            disabled={disabled}
           />
         </FieldBlock>
       </div>
       <FieldBlock
         label="Address"
-        htmlFor={`${idPrefix}-sub`}
-        hint={current ? "Changing it breaks links people already have." : "Leave empty to pick one from the name."}
-        error={subdomainError(sub) ?? (subTaken ? "This address is already taken." : null)}
+        htmlFor={`${idPrefix}-subdomain`}
+        hint={siteId ? "Changing it breaks links people already have." : "Leave empty to make one from the name."}
+        error={problems.subdomain}
       >
-        <InputGroup>
-          <InputGroupInput
-            id={`${idPrefix}-sub`}
-            value={value.subdomain}
-            onChange={(e) => set({ subdomain: e.target.value.toLowerCase() })}
-            placeholder={current?.subdomain ?? "automatic"}
-            className="font-mono text-[0.8125rem]"
-            spellCheck={false}
-            autoComplete="off"
-          />
-          <InputGroupAddon align="inline-end">
-            <InputGroupText className="font-mono text-xs">.{base}</InputGroupText>
-          </InputGroupAddon>
-        </InputGroup>
+        <Affixed
+          id={`${idPrefix}-subdomain`}
+          after={`.${base}`}
+          value={value.subdomain}
+          onChange={(e) => set({ subdomain: e.target.value.toLowerCase() })}
+          placeholder={siteId ? db.webSites.find((s) => s.id === siteId)?.subdomain : "automatic"}
+          spellCheck={false}
+          autoComplete="off"
+          disabled={disabled}
+        />
       </FieldBlock>
       <FieldBlock label="Who can open it">
-        <RadioGroup
-          aria-label="Who can open it"
+        <RadioCards
+          idPrefix={`${idPrefix}-visibility`}
           value={value.visibility}
-          onValueChange={(v) => set({ visibility: v as WebSiteSpec["visibility"] })}
+          onChange={(visibility) => set({ visibility })}
+          options={VISIBILITY}
           className="grid gap-2 sm:grid-cols-2"
-        >
-          {(
-            [
-              ["private", "Workspace members", "People in this workspace, after signing in to hortus.", <LockIcon key="i" />],
-              ["public", "Anyone with the link", "No sign-in. Search engines and strangers can reach it.", <GlobeIcon key="i" />],
-            ] as const
-          ).map(([v, label, desc, icon]) => (
-            <label
-              key={v}
-              htmlFor={`${idPrefix}-vis-${v}`}
-              className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50"
-            >
-              <RadioGroupItem id={`${idPrefix}-vis-${v}`} value={v} className="mt-0.5" />
-              <span>
-                <span className="flex items-center gap-1.5 font-medium [&_svg]:size-3.5">
-                  {icon} {label}
-                </span>
-                <span className="block text-xs text-muted-foreground">{desc}</span>
-              </span>
-            </label>
-          ))}
-        </RadioGroup>
-        {value.visibility === "public" && (
-          <div className="mt-2">
-            <Callout tone="amber" title="Public apps are on the open internet">
-              hortus limits traffic, but bugs in the app itself (such as missing logins or showing files it shouldn't) are exposed to everyone. Don't give a
-              public app credentials it doesn't need, and keep sensitive work in a separate workspace.
-            </Callout>
-          </div>
-        )}
+          disabled={disabled}
+        />
       </FieldBlock>
-      <FieldBlock
-        label="Credentials (optional)"
-        hint="Their values become environment variables for this app only. Only API key credentials turned on for this workspace can be used."
-      >
-        {creds.length === 0 && missing.length === 0 ? (
-          <p className="rounded-lg border border-dashed px-3 py-2.5 text-[0.8125rem] text-muted-foreground">
-            No API key credentials are turned on for this workspace.
-          </p>
-        ) : (
-          <ul className="divide-y rounded-lg border" aria-label="Credentials">
-            {creds.map((c) => {
-              const id = `${idPrefix}-cred-${c.id}`
-              return (
-                <li key={c.id} className="flex items-start gap-2.5 px-3 py-2">
-                  <Checkbox
-                    id={id}
-                    className="mt-0.5"
-                    checked={value.credentialIds.includes(c.id)}
-                    onCheckedChange={(on) =>
-                      set({
-                        credentialIds: on ? [...value.credentialIds, c.id] : value.credentialIds.filter((x) => x !== c.id),
-                      })
-                    }
-                  />
-                  <label htmlFor={id} className="min-w-0 flex-1 cursor-pointer text-sm">
-                    <span className="font-mono text-[0.8125rem] font-medium">{c.name}</span>
-                    <span className="block truncate font-mono text-xs text-muted-foreground">{c.env.map((e) => e.key).join(", ")}</span>
-                  </label>
-                </li>
+      {value.visibility === "public" && (
+        <Callout tone="amber" title="Public apps are on the open internet">
+          hortus limits how fast visitors can send requests, but mistakes in the app itself, such as a missing login or serving files it shouldn't, are open to
+          everyone. Don't give a public app credentials it doesn't need, and keep sensitive work in a separate workspace.
+        </Callout>
+      )}
+      <div className="space-y-1.5">
+        <p className="text-sm font-medium">Credentials (optional)</p>
+        <p className="text-xs text-muted-foreground">
+          Their values become environment variables for this app only.{" "}
+          {offered ? "Only the credentials the agent asked for can be used here." : "Only API key credentials turned on for this workspace can be used."}
+        </p>
+        <ResourceChecklist
+          credentials={usable}
+          connectors={[]}
+          credentialIds={value.credentialIds}
+          mcpServerIds={[]}
+          onChange={(credentialIds) => set({ credentialIds })}
+          disabled={disabled}
+          empty={offered ? "The agent didn't ask for any credentials." : "No API key credentials are turned on for this workspace."}
+        />
+        {missing.length > 0 && (
+          <Callout
+            tone="rose"
+            title={`${plural(missing.length, "credential")} no longer available`}
+            action={
+              !disabled && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => set({ credentialIds: value.credentialIds.filter((id) => !missing.some((m) => m.id === id)) })}
+                >
+                  Remove
+                </Button>
               )
-            })}
-            {missing.map((id) => (
-              <li key={id} className="flex items-center gap-2.5 px-3 py-2 text-sm text-muted-foreground">
-                <Checkbox
-                  checked
-                  onCheckedChange={() =>
-                    set({
-                      credentialIds: value.credentialIds.filter((x) => x !== id),
-                    })
-                  }
-                  aria-label="Remove unavailable credential"
-                />
-                {db.credentials.find((c) => c.id === id)?.name ?? "Deleted credential"} — not available in this workspace
-              </li>
-            ))}
-          </ul>
+            }
+          >
+            {missing.map((m) => m.name).join(", ")} can't be used in this workspace any more.
+          </Callout>
         )}
-        {collisions.length > 0 && (
-          <p className="mt-1.5 text-xs text-destructive">
-            {collisions[0].key} is set by both “{collisions[0].names[0]}” and “{collisions[0].names[1]}”. Pick only one.
-          </p>
-        )}
-      </FieldBlock>
-    </div>
-  )
-}
-
-/** Live problems that should block saving, mirroring the server's checks. */
-export function siteSpecProblems(db: Db, workspaceId: ID, v: WebSiteSpec, siteId?: ID): boolean {
-  const sub = v.subdomain.trim().toLowerCase()
-  const creds = db.credentials.filter((c) => v.credentialIds.includes(c.id))
-  const name = v.name.trim()
-  return (
-    !SITE_NAME_RE.test(name) ||
-    db.webSites.some((x) => x.workspaceId === workspaceId && x.id !== siteId && x.name === name) ||
-    !v.command.trim() ||
-    !!cwdError(v.cwd) ||
-    !!subdomainError(sub) ||
-    !(v.port >= 1024 && v.port <= 65535) ||
-    (!!sub && db.webSites.some((x) => x.id !== siteId && x.subdomain === sub)) ||
-    db.webSites.some((x) => x.workspaceId === workspaceId && x.id !== siteId && x.port === v.port) ||
-    envCollisions(creds).length > 0
+      </div>
+    </>
   )
 }
 
@@ -345,235 +285,313 @@ export const confirmPublic = () =>
     description: (
       <>
         <p>Anyone who has or guesses the link can open it without signing in, including people outside your organization.</p>
-        <p className="mt-2">
-          Check that the app has its own login if it shows anything private, and that it doesn't serve files it shouldn't from the workspace.
-        </p>
+        <p>Check that the app has its own login if it shows anything private, and that it doesn't serve files from the workspace it shouldn't.</p>
       </>
     ),
     confirmText: "Make public",
   })
 
-export function SiteDialog({ workspaceId, site, open, onClose }: { workspaceId: ID; site: WebSite | null; open: boolean; onClose: () => void }) {
+const confirmTurnOff = (site: WebSite) =>
+  confirm({
+    title: `Turn off ${site.name}?`,
+    description: "The app stops and its address shows “not found” until it's turned on again. Its settings and logs are kept.",
+    confirmText: "Turn off",
+  })
+
+function SiteForm({ w, site, onDone }: { w: Workspace; site: WebSite | null; onDone: () => void }) {
   const db = useDb()
   const me = useMe()
-  const [spec, setSpec] = React.useState<WebSiteSpec>(emptySiteSpec)
-  const [enabled, setEnabled] = React.useState(true)
-  const uidp = React.useId()
-
-  React.useEffect(() => {
-    if (!open) return
-    if (site) {
-      setSpec({
-        name: site.name,
-        subdomain: site.subdomain,
-        command: site.command,
-        port: site.port,
-        cwd: site.cwd,
-        visibility: site.visibility,
-        credentialIds: [...site.credentialIds],
-      })
-      setEnabled(site.enabled)
-    } else {
-      const used = new Set(db.webSites.filter((x) => x.workspaceId === workspaceId).map((x) => x.port))
-      let port = 3000
-      while (used.has(port)) port++
-      setSpec({ ...emptySiteSpec(), port })
-      setEnabled(true)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, site?.id])
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    const next = site && !spec.subdomain.trim() ? { ...spec, subdomain: site.subdomain } : spec
-    if (spec.visibility === "public" && site?.visibility !== "public" && !(await confirmPublic())) return
+  const id = React.useId()
+  const [spec, setSpec] = React.useState<WebSiteSpec>(() => (site ? specOf(site) : emptySpec(freePort(db, w.id))))
+  const [enabled, setEnabled] = React.useState(site?.enabled ?? true)
+  const ready = !hasProblems(specProblems(db, w, spec, site?.id))
+  const url = site && siteUrl(db, site)
+  const save = async () => {
+    const subdomain = spec.subdomain.trim().toLowerCase()
+    if (spec.visibility === "public" && site?.visibility !== "public" && !(await confirmPublic())) return null
     if (
       site &&
-      next.subdomain.trim().toLowerCase() !== site.subdomain &&
+      subdomain &&
+      subdomain !== site.subdomain &&
       !(await confirm({
         title: "Change the address?",
-        description: `Links to ${site.subdomain} will stop working. People need the new address.`,
+        description: `Links to ${url ? shortUrl(url) : site.subdomain} stop working. People need the new address.`,
         confirmText: "Change address",
       }))
     )
-      return
-    if (
-      site?.enabled &&
-      !enabled &&
-      !(await confirm({
-        title: `Turn off ${site.name}?`,
-        description: "The app stops and its address shows “not found” until it's turned on again.",
-        confirmText: "Turn off",
-      }))
-    )
-      return
-    const r = saveSite(workspaceId, site?.id ?? null, next, enabled, me.id)
-    if (toastResult(r, site ? "Saved" : enabled ? "App added. It's starting…" : "App added")) onClose()
+      return null
+    if (site?.enabled && !enabled && !(await confirmTurnOff(site))) return null
+    return saveSite(w.id, site?.id ?? null, { ...spec, subdomain: site && !subdomain ? site.subdomain : subdomain }, enabled, me.id)
   }
-
   return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
-        <form onSubmit={(e) => void submit(e)}>
-          <DialogHeader>
-            <DialogTitle>{site ? `Edit ${site.name}` : "New web app"}</DialogTitle>
-            <DialogDescription>Run a web app, API or dashboard from this workspace's files, at its own address.</DialogDescription>
-          </DialogHeader>
-          <div className="my-5">
-            <SiteFields idPrefix={uidp} workspaceId={workspaceId} value={spec} onChange={setSpec} siteId={site?.id} />
-          </div>
-          <div className="mb-5 flex items-start justify-between gap-4 rounded-lg border px-3 py-2.5">
-            <label htmlFor={`${uidp}-on`} className="text-sm">
-              <span className="font-medium">{site ? "Turned on" : "Start it now"}</span>
-              <span className="block text-xs text-muted-foreground">
-                {site?.enabled
-                  ? "Saving restarts the app if you changed how it starts. Changing the port or address closes open connections."
-                  : "When off, the app is saved but not running."}
-              </span>
-            </label>
-            <Switch id={`${uidp}-on`} checked={enabled} onCheckedChange={setEnabled} />
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="ghost" onClick={onClose}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={siteSpecProblems(db, workspaceId, spec, site?.id)}>
-              {site ? "Save" : "Add app"}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-// ───────────────────────── logs ─────────────────────────
-
-export function LogsDialog({ siteId, onClose }: { siteId: ID | null; onClose: () => void }) {
-  const db = useDb()
-  const site = db.webSites.find((x) => x.id === siteId)
-  const boxRef = React.useRef<HTMLDivElement>(null)
-  const stick = React.useRef(true)
-  const [errorsOnly, setErrorsOnly] = React.useState(false)
-  const lines = (site?.logs ?? []).filter((l) => !errorsOnly || l.stream === "err")
-  const count = lines.length
-  React.useEffect(() => {
-    stick.current = true
-  }, [siteId])
-  React.useEffect(() => {
-    const el = boxRef.current
-    if (el && stick.current) el.scrollTop = el.scrollHeight
-  }, [count, siteId, errorsOnly])
-  const state = site ? siteState(db, site) : "off"
-  const canRestart = !!site?.enabled && (state === "running" || state === "crash_loop")
-  return (
-    <Dialog open={!!site} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-3xl">
-        <DialogHeader>
-          <DialogTitle className="flex flex-wrap items-center gap-2">
-            Logs: {site?.name} {site && <SiteStatePill state={state} />}
-          </DialogTitle>
-          <DialogDescription>
-            What the app printed, newest at the bottom. Values of secret credentials are hidden. The last 2,000 lines are kept, even after a crash.
-          </DialogDescription>
-        </DialogHeader>
-        <label className="flex items-center gap-2 text-[0.8125rem]">
-          <Switch checked={errorsOnly} onCheckedChange={setErrorsOnly} /> Errors only
-        </label>
-        <div
-          ref={boxRef}
-          onScroll={(e) => {
-            const el = e.currentTarget
-            stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
-          }}
-          tabIndex={0}
-          role="log"
-          aria-live="polite"
-          aria-label={`Logs of ${site?.name ?? "app"}`}
-          className="max-h-[55dvh] min-h-48 overflow-auto rounded-lg border bg-zinc-950 px-3 py-2 font-mono text-xs leading-relaxed text-zinc-100 outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          {count === 0 ? (
-            <p className="text-zinc-400">{errorsOnly ? "No errors." : "Nothing yet."}</p>
-          ) : (
-            lines.map((l, i) => (
-              <div key={i} className="flex gap-3 whitespace-pre-wrap">
-                <span className="shrink-0 text-zinc-500 select-none" title={fullTime(l.at)}>
-                  {logTime(l.at)}
-                </span>
-                <span className={cn("min-w-0 break-all", l.stream === "err" && "text-rose-300")}>
-                  {l.stream === "err" && <span className="sr-only">Error: </span>}
-                  {l.text}
-                </span>
-              </div>
-            ))
-          )}
+    <DialogForm
+      title={site ? `Edit ${site.name}` : "New web app"}
+      description="Run a web app, API or dashboard from this workspace's files, at its own address."
+      submitLabel={site ? "Save" : "Add app"}
+      errorTitle={site ? "Could not save the app" : "Could not add the app"}
+      canSubmit={ready}
+      save={save}
+      onSaved={() => {
+        toast.success(site ? "Saved" : enabled ? "App added. It's starting…" : "App added")
+        onDone()
+      }}
+      onCancel={onDone}
+    >
+      <SiteFields w={w} value={spec} onChange={setSpec} siteId={site?.id} idPrefix={id} />
+      <div className="flex items-start justify-between gap-4 rounded-lg border px-3 py-2.5">
+        <div className="text-sm">
+          <label htmlFor={`${id}-on`} className="font-medium">
+            {site ? "Turned on" : "Start it now"}
+          </label>
+          <p id={`${id}-on-hint`} className="text-xs text-muted-foreground">
+            {site?.enabled
+              ? "Saving restarts the app if you changed how it starts. Changing the port or address closes open connections."
+              : "When off, the app is saved but doesn't run."}
+          </p>
         </div>
-        <DialogFooter className="flex-wrap gap-2 sm:justify-between">
-          <span className="flex items-center gap-2">
-            <DemoTag />
-            <Button variant="outline" size="sm" disabled={!site?.enabled || state !== "running"} onClick={() => site && simulateSiteCrash(site.id)}>
-              Simulate a crash
-            </Button>
-          </span>
-          <span className="flex items-center gap-2">
-            <CopyButton text={lines.map((l) => `${l.at}  ${l.text}`).join("\n")} label={errorsOnly ? "Copy errors" : "Copy logs"} />
-            <Button variant="outline" size="sm" disabled={!canRestart} onClick={() => site && toastResult(restartSite(site.id), "Restarting…")}>
-              <RotateCwIcon /> Restart app
-            </Button>
-          </span>
-        </DialogFooter>
-      </DialogContent>
+        <Switch id={`${id}-on`} checked={enabled} onCheckedChange={setEnabled} aria-describedby={`${id}-on-hint`} />
+      </div>
+    </DialogForm>
+  )
+}
+
+const logTime = (iso: string) =>
+  new Date(iso).toDateString() === new Date().toDateString()
+    ? clockTime(iso)
+    : `${new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" })} ${clockTime(iso)}`
+
+function LogsView({ site }: { site: WebSite }) {
+  const db = useDb()
+  const [busy, run] = useBusy()
+  const [errorsOnly, setErrorsOnly] = React.useState(false)
+  const box = React.useRef<HTMLDivElement>(null)
+  const stick = React.useRef(true)
+  const lines = site.logs.slice(-MAX_LOG_LINES)
+  const shown = errorsOnly ? lines.filter((l) => l.stream === "err") : lines
+  const state = siteState(db, site)
+  React.useLayoutEffect(() => {
+    if (box.current && stick.current) box.current.scrollTop = box.current.scrollHeight
+  }, [shown.length, errorsOnly])
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle className="flex flex-wrap items-center gap-2">
+          Logs of {site.name} <SiteStatePill state={state} />
+        </DialogTitle>
+        <DialogDescription>
+          What the app printed, newest at the bottom. Values of secret credentials are hidden. The last {MAX_LOG_LINES.toLocaleString("en")} lines are kept
+          until hortus restarts, even after a crash.
+        </DialogDescription>
+      </DialogHeader>
+      <label className="flex w-fit items-center gap-2 text-[0.8125rem]">
+        <Switch checked={errorsOnly} onCheckedChange={setErrorsOnly} /> Error output only
+      </label>
+      <div
+        ref={box}
+        tabIndex={0}
+        role="log"
+        aria-live="off"
+        aria-label={`Logs of ${site.name}`}
+        onScroll={(e) => {
+          const el = e.currentTarget
+          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+        }}
+        className="max-h-[55dvh] min-h-48 overflow-auto rounded-lg border bg-zinc-950 px-3 py-2 font-mono text-xs leading-relaxed text-zinc-100 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {shown.length === 0 ? (
+          <p className="text-zinc-400">{errorsOnly ? "No error output." : "Nothing yet."}</p>
+        ) : (
+          shown.map((l, i) => (
+            <div key={i} className="flex gap-3 whitespace-pre-wrap">
+              <span className="shrink-0 text-zinc-500 select-none" title={fullTime(l.at)}>
+                {logTime(l.at)}
+              </span>
+              <span className={cn("min-w-0 break-all", l.stream === "err" && "text-rose-300")}>
+                {l.stream === "err" && <span className="sr-only">Error output: </span>}
+                {l.text}
+              </span>
+            </div>
+          ))
+        )}
+      </div>
+      <DialogFooter className="flex-row flex-wrap gap-2 sm:justify-between">
+        <span className="flex items-center gap-2">
+          <DemoTag />
+          <Button variant="outline" size="sm" disabled={state !== "running"} onClick={() => simulateSiteCrash(site.id)}>
+            Simulate a crash
+          </Button>
+        </span>
+        <span className="flex flex-wrap items-center justify-end gap-2">
+          <CopyButton text={shown.map((l) => `${l.at}  ${l.text}`).join("\n")} label={errorsOnly ? "Copy error output" : "Copy logs"} />
+          <Button variant="outline" size="sm" aria-busy={busy} disabled={!canRestartSite(state)} onClick={() => void run(() => restartApp(site))}>
+            <RotateCwIcon /> Restart app
+          </Button>
+        </span>
+      </DialogFooter>
+    </>
+  )
+}
+
+async function restartApp(site: WebSite) {
+  const pending = toast.message(`Restarting ${site.name}…`)
+  const r = restartSite(site.id)
+  if (r.ok) await new Promise((resolve) => setTimeout(resolve, 2400))
+  dismissToast(pending)
+  if (!toastResult(r)) return
+  const db = getDb()
+  const now = db.webSites.find((s) => s.id === site.id)
+  const state = now ? siteState(db, now) : "off"
+  if (state === "running") toast.success(`${site.name} restarted`)
+  else if (state === "starting" || state === "restarting")
+    toast.message(`${site.name} restarted but isn't accepting connections yet. If it doesn't come up, check its logs.`)
+  else toast.error(`${site.name} stopped right after starting. Check its logs.`)
+}
+
+function LogsDialog({ site, onClose }: { site: WebSite | undefined; onClose: () => void }) {
+  return (
+    <Dialog open={!!site} onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="sm:max-w-3xl">{site && <LogsView site={site} />}</DialogContent>
     </Dialog>
   )
 }
 
-// ───────────────────────── list of apps ─────────────────────────
-
-export function WebSitesList({ w, showAdd = true }: { w: Workspace; showAdd?: boolean }) {
+function SiteRow({ site, w, onEdit, onLogs }: { site: WebSite; w: Workspace; onEdit: () => void; onLogs: () => void }) {
   const db = useDb()
   const me = useMe()
-  const admin = canManageSites(db, me, w)
-  const member = isMember(db, me, w)
-  const hosting = webHostingOn(db)
-  const sites = db.webSites.filter((x) => x.workspaceId === w.id)
-  const [editing, setEditing] = React.useState<WebSite | null>(null)
-  const [adding, setAdding] = React.useState(false)
-  const [logsOf, setLogsOf] = React.useState<ID | null>(null)
-  const full = sites.length >= db.config.web.max_sites_per_workspace
+  const [, run] = useBusy()
+  const admin = isWorkspaceAdmin(db, me, w)
+  const hosting = hostingOn(db)
+  const state = siteState(db, site)
+  const url = siteUrl(db, site)
+  const credentials = site.credentialIds.map((id) => db.credentials.find((c) => c.id === id)?.name ?? "a credential you can't see")
 
-  const toggle = async (site: WebSite, on: boolean) => {
-    if (!on) {
+  const setEnabled = (on: boolean) =>
+    run(async () => {
+      if (!on && !(await confirmTurnOff(site))) return
+      toastResult(setSiteEnabled(site.id, on), on ? "Turned on. It's starting…" : "Turned off")
+    })
+  const remove = () =>
+    run(async () => {
       const ok = await confirm({
-        title: `Turn off ${site.name}?`,
-        description: "The app stops and its address shows “not found” until it's turned on again. Its settings and logs are kept.",
-        confirmText: "Turn off",
+        title: `Delete ${site.name}?`,
+        description: "The app stops, its address stops working and its logs are deleted. Files in the workspace are not touched.",
+        confirmText: "Delete app",
+        destructive: true,
       })
       if (!ok) return
-    }
-    toastResult(setSiteEnabled(site.id, on), on ? "Turned on. It's starting…" : "Turned off")
-  }
-  const remove = async (site: WebSite) => {
-    const ok = await confirm({
-      title: `Delete ${site.name}?`,
-      description: "The app stops, its address stops working and its logs are deleted. Files in the workspace are not touched.",
-      confirmText: "Delete app",
-      destructive: true,
+      deleteSite(site.id)
+      toast.success("App deleted")
     })
-    if (!ok) return
-    deleteSite(site.id)
-    toast.success("App deleted")
-  }
 
-  const add = showAdd && admin && hosting && (
-    <Button
-      onClick={() => setAdding(true)}
-      disabled={full}
-      title={full ? `A workspace can have at most ${db.config.web.max_sites_per_workspace} web apps.` : undefined}
-    >
+  return (
+    <li className="flex flex-wrap items-start gap-3 px-4 py-3">
+      <GlobeIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
+      <div className="min-w-0 flex-1">
+        <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
+          <span className="break-all">{site.name}</span>
+          <VisibilityPill visibility={site.visibility} />
+          <SiteStatePill state={state} />
+        </p>
+        {url && (
+          <span className="mt-0.5 flex max-w-full items-center gap-0.5">
+            {state === "running" ? (
+              <a
+                href={url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-sky-700 underline-offset-2 hover:underline dark:text-sky-400"
+              >
+                <span className="truncate">{shortUrl(url)}</span>
+                <ExternalLinkIcon className="size-3 shrink-0" aria-hidden />
+                <span className="sr-only">(opens in a new tab)</span>
+              </a>
+            ) : (
+              <span className="truncate font-mono text-xs text-muted-foreground">{shortUrl(url)}</span>
+            )}
+            <CopyButton text={url} label={`Copy address of ${site.name}`} className="size-6" />
+          </span>
+        )}
+        <p className="mt-0.5 line-clamp-2 text-xs break-all text-muted-foreground" title={site.command}>
+          Port {site.port} · /workspace{site.cwd === "." ? "" : `/${site.cwd}`} · <span className="font-mono">{site.command}</span>
+        </p>
+        {credentials.length > 0 && <p className="mt-0.5 text-xs text-muted-foreground">Credentials: {credentials.join(", ")}</p>}
+        {state === "crash_loop" && (
+          <p className="mt-1 text-xs text-rose-700 dark:text-rose-300">
+            The app keeps exiting{site.exitCode != null ? ` (exit code ${site.exitCode})` : ""}, so hortus stopped restarting it. Check the logs, fix the
+            problem, then restart it.
+          </p>
+        )}
+        {!site.enabled && site.lastError && <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">{webErrorText(site.lastError)}</p>}
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <Button variant="outline" size="sm" aria-label={`Logs of ${site.name}`} onClick={onLogs}>
+          <ScrollTextIcon /> Logs
+        </Button>
+        <RowMenu label={`Actions for ${site.name}`}>
+          {url && state === "running" && (
+            <DropdownMenuItem asChild>
+              <a href={url} target="_blank" rel="noopener noreferrer">
+                <ExternalLinkIcon /> Open
+              </a>
+            </DropdownMenuItem>
+          )}
+          <DropdownMenuItem disabled={!canRestartSite(state)} onSelect={() => void run(() => restartApp(site))}>
+            <RotateCwIcon /> Restart app
+          </DropdownMenuItem>
+          {admin && (
+            <>
+              <DropdownMenuSeparator />
+              {hosting && (
+                <DropdownMenuItem onSelect={onEdit}>
+                  <PencilIcon /> Edit
+                </DropdownMenuItem>
+              )}
+              {(site.enabled || hosting) && (
+                <DropdownMenuItem onSelect={() => void setEnabled(!site.enabled)}>
+                  <PowerIcon /> {site.enabled ? "Turn off" : "Turn on"}
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem variant="destructive" onSelect={() => void remove()}>
+                <Trash2Icon /> Delete
+              </DropdownMenuItem>
+            </>
+          )}
+        </RowMenu>
+      </div>
+    </li>
+  )
+}
+
+function useStateChanges(states: [ID, string][]): string {
+  const key = JSON.stringify(states)
+  const previous = React.useRef<Map<ID, string> | null>(null)
+  const [changes, setChanges] = React.useState("")
+  React.useEffect(() => {
+    const now = JSON.parse(key) as [ID, string][]
+    const before = previous.current
+    previous.current = new Map(now)
+    const changed = before ? now.filter(([id, text]) => before.has(id) && before.get(id) !== text).map(([, text]) => text) : []
+    if (changed.length) setChanges(changed.join(" "))
+  }, [key])
+  return changes
+}
+
+export function WebSitesList({ w }: { w: Workspace }) {
+  const db = useDb()
+  const me = useMe()
+  const edit = useEdit<WebSite>()
+  const [logsOf, setLogsOf] = React.useState<ID | null>(null)
+  const admin = isWorkspaceAdmin(db, me, w)
+  const hosting = hostingOn(db)
+  const sites = sitesOf(db, w.id)
+  const changes = useStateChanges(sites.map((s) => [s.id, `${s.name}: ${SITE_STATE_LABEL[siteState(db, s)]}.`]))
+  const max = db.config.web.max_sites_per_workspace
+  const full = sites.length >= max
+  const add = admin && hosting && (
+    <Button onClick={() => edit.open()} disabled={full} aria-describedby={full ? `web-full-${w.id}` : undefined}>
       <PlusIcon /> New web app
     </Button>
   )
-
   return (
     <>
       {sites.length === 0 ? (
@@ -582,7 +600,7 @@ export function WebSitesList({ w, showAdd = true }: { w: Workspace; showAdd?: bo
           title="No web apps yet"
           description={
             !hosting
-              ? "Web hosting is turned off on this hortus server."
+              ? undefined
               : admin
                 ? "Add one here, or ask the agent in a session to host what it built."
                 : "Ask the agent in a session to host what it built. A Workspace Admin approves it."
@@ -591,282 +609,211 @@ export function WebSitesList({ w, showAdd = true }: { w: Workspace; showAdd?: bo
         />
       ) : (
         <>
-          {add && <div className="mb-3 flex justify-end">{add}</div>}
+          {add && (
+            <div className="mb-3 flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
+              {full && (
+                <p id={`web-full-${w.id}`} className="text-xs text-muted-foreground">
+                  A workspace can have at most {plural(max, "web app")}.
+                </p>
+              )}
+              {add}
+            </div>
+          )}
+          <p role="status" className="sr-only">
+            {changes}
+          </p>
           <ul className="divide-y rounded-xl border bg-card">
-            {sites.map((site) => {
-              const state = siteState(db, site)
-              const url = siteUrl(db, site)
-              const credNames = site.credentialIds.map((id) => db.credentials.find((c) => c.id === id)?.name ?? "deleted credential")
-              const canRestart = member && site.enabled && (state === "running" || state === "crash_loop")
-              return (
-                <li key={site.id} className="flex flex-wrap items-start gap-3 px-4 py-3">
-                  <GlobeIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                  <div className="min-w-0 flex-1">
-                    <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
-                      {site.name}
-                      <VisibilityPill visibility={site.visibility} />
-                      <SiteStatePill state={state} />
-                    </p>
-                    {url ? (
-                      <span className="mt-0.5 flex max-w-full items-center gap-0.5">
-                        {state === "running" ? (
-                          <a
-                            href={url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-xs text-sky-700 underline-offset-2 hover:underline dark:text-sky-400"
-                          >
-                            {url.replace(/^https?:\/\//, "")} <ExternalLinkIcon className="size-3 shrink-0" />
-                          </a>
-                        ) : (
-                          <span className="truncate font-mono text-xs text-muted-foreground">{url.replace(/^https?:\/\//, "")}</span>
-                        )}
-                        <CopyButton text={url} label={`Copy address of ${site.name}`} className="size-6" />
-                      </span>
-                    ) : null}
-                    <p className="mt-0.5 truncate text-xs text-muted-foreground" title={site.command}>
-                      Port {site.port} · /workspace
-                      {site.cwd === "." ? "" : `/${site.cwd}`} · <span className="font-mono">{site.command}</span>
-                    </p>
-                    {credNames.length > 0 && <p className="mt-0.5 text-xs text-muted-foreground">Credentials: {credNames.join(", ")}</p>}
-                    {state === "crash_loop" && (
-                      <p className="mt-1 text-xs text-rose-700 dark:text-rose-300">
-                        The app keeps exiting
-                        {site.exitCode != null ? ` (exit code ${site.exitCode})` : ""}, so hortus stopped restarting it. Check the logs, fix the problem, then
-                        restart it.
-                      </p>
-                    )}
-                    {!site.enabled && site.lastError && <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">{webErrorText(site.lastError)}</p>}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {member && (
-                      <Button variant="outline" size="sm" onClick={() => setLogsOf(site.id)}>
-                        <ScrollTextIcon /> Logs
-                      </Button>
-                    )}
-                    {(member || admin) && (
-                      <RowMenu label={`Actions for ${site.name}`}>
-                        {url && state === "running" && (
-                          <DropdownMenuItem asChild>
-                            <a href={url} target="_blank" rel="noopener noreferrer">
-                              <ExternalLinkIcon /> Open
-                            </a>
-                          </DropdownMenuItem>
-                        )}
-                        {member && (
-                          <DropdownMenuItem disabled={!canRestart} onSelect={() => toastResult(restartSite(site.id), "Restarting…")}>
-                            <RotateCwIcon /> Restart app
-                          </DropdownMenuItem>
-                        )}
-                        {admin && (
-                          <>
-                            <DropdownMenuSeparator />
-                            <DropdownMenuItem disabled={!hosting} onSelect={() => setEditing(site)}>
-                              <PencilIcon /> Edit
-                            </DropdownMenuItem>
-                            <DropdownMenuItem disabled={!site.enabled && !hosting} onSelect={() => void toggle(site, !site.enabled)}>
-                              <PowerIcon /> {site.enabled ? "Turn off" : "Turn on"}
-                            </DropdownMenuItem>
-                            <DropdownMenuItem variant="destructive" onSelect={() => void remove(site)}>
-                              <Trash2Icon /> Delete
-                            </DropdownMenuItem>
-                          </>
-                        )}
-                      </RowMenu>
-                    )}
-                  </div>
-                </li>
-              )
-            })}
+            {sites.map((site) => (
+              <SiteRow key={site.id} site={site} w={w} onEdit={() => edit.open(site)} onLogs={() => setLogsOf(site.id)} />
+            ))}
           </ul>
-          {!admin && member && (
+          {!admin && hosting && (
             <p className="mt-2 text-xs text-muted-foreground">
               Only Workspace Admins can add, change or turn off apps. Anyone in the workspace can restart them and read their logs.
             </p>
           )}
-          {!member && <p className="mt-2 text-xs text-muted-foreground">Logs and restarting are only available to members of this workspace.</p>}
         </>
       )}
-      <SiteDialog workspaceId={w.id} site={editing} open={adding || !!editing} onClose={() => (setAdding(false), setEditing(null))} />
-      <LogsDialog siteId={logsOf} onClose={() => setLogsOf(null)} />
+      <FormDialog {...edit.dialog}>
+        <SiteForm w={w} site={edit.item} onDone={edit.close} />
+      </FormDialog>
+      <LogsDialog site={sites.find((s) => s.id === logsOf)} onClose={() => setLogsOf(null)} />
     </>
   )
 }
 
-// ───────────────────────── web sandbox ─────────────────────────
-
-function sandboxSummary(db: Db, w: Workspace): { tone: Tone; label: string; detail: string } {
-  const vm = webSandboxOf(db, w.id)
-  const on = db.webSites.filter((x) => x.workspaceId === w.id && x.enabled).length
-  if (!vm || vm.status === "stopped") {
-    if (vm?.error) return { tone: "amber", label: "Stopped", detail: webErrorText(vm.error) }
+function sandboxSummary(box: WebSandbox | undefined, on: number | null): { tone: Tone; label: string; detail: string } {
+  if (!box || box.status === "stopped") {
+    if (box?.error) return { tone: "amber", label: "Stopped", detail: webErrorText(box.error) }
     return {
       tone: "neutral",
       label: "Not running",
       detail: on ? "Start it to bring the turned-on apps online." : "It starts by itself when an app is turned on.",
     }
   }
-  if (vm.status === "starting")
-    return {
-      tone: "sky",
-      label: "Starting",
-      detail: "Apps are reachable in a few seconds.",
-    }
-  return {
-    tone: "emerald",
-    label: "Running",
-    detail: `Since ${relTime(vm.since)} · ${plural(on, "app")} turned on`,
-  }
+  if (box.status === "starting") return { tone: "sky", label: "Starting", detail: "Apps are reachable in a few seconds." }
+  return { tone: "emerald", label: "Running", detail: `Since ${relTime(box.since)}${on === null ? "" : ` · ${plural(on, "app")} turned on`}` }
 }
 
-/** Status and Start / Restart / Stop controls for a workspace's web sandbox. */
+function SandboxButtons({ w, box, named }: { w: Workspace; box: WebSandbox | undefined; named?: boolean }) {
+  const db = useDb()
+  const me = useMe()
+  const [busy, run] = useBusy()
+  const member = isMember(db, me, w)
+  const admin = isWorkspaceAdmin(db, me, w)
+  const live = !!box && box.status !== "stopped"
+  const whose = member && !named ? "the web sandbox" : `the web sandbox of ${w.name}`
+  const wrap = React.useRef<HTMLSpanElement>(null)
+  const groupId = React.useId()
+  const toButton = () => {
+    const el = wrap.current
+    const target = el?.querySelector<HTMLElement>("button:not(:disabled)") ?? el?.closest("li, section")?.querySelector<HTMLElement>("a, h2")
+    if (target) focusOrHeir(target)
+  }
+  React.useEffect(() => {
+    if (document.activeElement === wrap.current) toButton()
+  }, [box?.status])
+
+  const start = () => run(async () => void toastResult(startWebSandbox(w.id), "Starting…"))
+  const restart = () =>
+    run(async () => {
+      const ok = await confirm({
+        title: `Restart ${whose}?`,
+        description:
+          "Every app in it restarts from scratch and is unavailable for a few seconds. To restart a single app, use Restart app in its menu instead.",
+        confirmText: "Restart",
+      })
+      if (ok) toastResult(restartWebSandbox(w.id), "Restarting…")
+    })
+  const stop = () =>
+    run(async () => {
+      const ok = await confirm({
+        title: `Stop ${whose}?`,
+        description: `Every app in it goes offline and open connections close. The apps stay turned on and come back when someone starts the sandbox again.${admin ? "" : " Its Workspace Admins are told that a System Admin stopped it."}`,
+        confirmText: "Stop",
+        destructive: true,
+      })
+      if (!ok) return
+      stopWebSandbox(w.id, me.id)
+      toast.success("Web sandbox stopped")
+    })
+
+  const label = (verb: string) => (member && !named ? undefined : `${verb} ${whose}`)
+  return (
+    <span
+      ref={wrap}
+      id={groupId}
+      tabIndex={-1}
+      className="flex shrink-0 flex-wrap items-center gap-1.5 outline-none"
+      onFocus={(e) => e.target === e.currentTarget && setTimeout(toButton)}
+    >
+      {!live ? (
+        <RowButton
+          key="start"
+          variant="outline"
+          size="sm"
+          heir={groupId}
+          aria-busy={busy}
+          disabled={webAppsOn(db, w) === 0}
+          aria-label={label("Start")}
+          onClick={() => void start()}
+        >
+          <CirclePlayIcon /> Start
+        </RowButton>
+      ) : (
+        <>
+          <RowButton
+            key="restart"
+            variant="outline"
+            size="sm"
+            heir={groupId}
+            aria-busy={busy}
+            disabled={box.status === "starting"}
+            aria-label={label("Restart")}
+            onClick={() => void restart()}
+          >
+            <RotateCwIcon /> Restart
+          </RowButton>
+          <RowButton key="stop" variant="outline" size="sm" heir={groupId} aria-busy={busy} aria-label={label("Stop")} onClick={() => void stop()}>
+            <CircleStopIcon /> Stop
+          </RowButton>
+        </>
+      )}
+    </span>
+  )
+}
+
 export function WebSandboxPanel({ w }: { w: Workspace }) {
   const db = useDb()
   const me = useMe()
+  const box = webSandboxOf(db, w.id)
+  const summary = sandboxSummary(box, webAppsOn(db, w))
   const can = isWorkspaceAdmin(db, me, w) || isSysAdmin(me)
-  const vmRunning = webSandboxOf(db, w.id)?.status === "running"
-  const vm = webSandboxOf(db, w.id)
-  const live = !!vm && vm.status !== "stopped"
-  const on = db.webSites.some((x) => x.workspaceId === w.id && x.enabled)
-  const sum = sandboxSummary(db, w)
-  const c = db.config.vm
-
-  const stop = async () => {
-    const ok = await confirm({
-      title: "Stop the web sandbox?",
-      description:
-        "Every app in this workspace goes offline and open connections close. The apps stay turned on and come back when you start the sandbox again.",
-      confirmText: "Stop",
-      destructive: true,
-    })
-    if (!ok) return
-    stopWebSandbox(w.id, me.id)
-    toast.success("Web sandbox stopped")
-  }
-  const restart = async () => {
-    const ok = await confirm({
-      title: "Restart the web sandbox?",
-      description:
-        "Every app in this workspace restarts from scratch and is unavailable for a few seconds. Use this if apps are stuck; to restart a single app, use Restart app in its menu instead.",
-      confirmText: "Restart",
-    })
-    if (ok) toastResult(restartWebSandbox(w.id), "Restarting…")
-  }
-
+  const { web_cpus: cpus, web_mem_mb: memMb } = db.config.vm
   return (
     <div className="rounded-xl border bg-card px-4 py-3">
       <div className="flex flex-wrap items-center gap-3">
-        <ServerIcon className="size-4 shrink-0 text-muted-foreground" />
+        <ServerIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
         <div className="min-w-0 flex-1">
-          <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
-            Web sandbox{" "}
-            <Pill tone={sum.tone} icon={vm?.status === "starting" ? <Spinner className="size-3" /> : undefined}>
-              {sum.label}
+          <h2 className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
+            Web sandbox
+            <Pill tone={summary.tone} icon={box?.status === "starting" ? <Spinner decorative className="size-3" /> : undefined}>
+              {summary.label}
             </Pill>
+          </h2>
+          <p className="text-xs text-muted-foreground">{summary.detail}</p>
+          <p role="status" className="sr-only">
+            Web sandbox: {summary.label}.
           </p>
-          <p className="text-xs text-muted-foreground">{sum.detail}</p>
         </div>
-        {can && webHostingOn(db) && (
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-            {!live ? (
-              <Button variant="outline" size="sm" disabled={!on} onClick={() => toastResult(startWebSandbox(w.id), "Starting…")}>
-                <CirclePlayIcon /> Start
-              </Button>
-            ) : (
-              <>
-                <Button variant="outline" size="sm" disabled={vm?.status === "starting"} onClick={() => void restart()}>
-                  <RotateCwIcon /> Restart
-                </Button>
-                <Button variant="outline" size="sm" onClick={() => void stop()}>
-                  <CircleStopIcon /> Stop
-                </Button>
-              </>
-            )}
-          </div>
-        )}
+        {can && hostingOn(db) && <SandboxButtons w={w} box={box} />}
       </div>
       <p className="mt-2 border-t pt-2 text-xs text-muted-foreground">
-        {can && vmRunning && (
-          <span className="float-right ml-2 inline-flex items-center gap-1.5">
-            <DemoTag />
-            <button type="button" className="underline underline-offset-2 hover:text-foreground" onClick={() => simulateWebSandboxCrash(w.id)}>
-              Simulate sandbox crash
-            </button>
-          </span>
-        )}
-        All apps in this workspace share one sandbox with {plural(c.web_cpus, "CPU core")} and{" "}
-        {c.web_mem_mb >= 1024 ? `${+(c.web_mem_mb / 1024).toFixed(1)} GB` : `${c.web_mem_mb} MB`} of memory. It can read and change /workspace, but not caches,
-        uploads or members' home folders.
+        All apps in this workspace share one sandbox with {plural(cpus, "CPU core")} and {memMb >= 1024 ? `${+(memMb / 1024).toFixed(1)} GB` : `${memMb} MB`} of
+        memory. It can read and change /workspace, but not caches, uploads or members' home folders.
       </p>
+      {can && box?.status === "running" && (
+        <p className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
+          <DemoTag />
+          <button type="button" className="underline underline-offset-2 hover:text-foreground" onClick={() => simulateWebSandboxCrash(w.id)}>
+            Simulate sandbox crash
+          </button>
+        </p>
+      )}
     </div>
   )
 }
 
-/** Server-wide list of running web sandboxes (System Admin overview). */
 export function WebSandboxesList() {
   const db = useDb()
-  const live = liveWebSandboxes(db)
-  if (live.length === 0) return <EmptyState icon={<ServerIcon />} title="No web sandboxes are running." />
+  const boxes = db.webSandboxes.filter((b) => (b.status !== "stopped" || b.error) && db.workspaces.some((w) => w.id === b.workspaceId))
+  if (boxes.length === 0) return <EmptyState icon={<ServerIcon />} title="No web sandboxes are running." />
   return (
     <ul className="divide-y rounded-xl border bg-card">
-      {live.map((vm) => {
-        const w = db.workspaces.find((x) => x.id === vm.workspaceId)
-        if (!w) return null
-        const apps = db.webSites.filter((x) => x.workspaceId === w.id && x.enabled)
-        const pub = apps.filter((x) => x.visibility === "public").length
+      {boxes.map((box) => {
+        const w = db.workspaces.find((x) => x.id === box.workspaceId)!
+        const summary = sandboxSummary(box, null)
+        const apps = sitesOf(db, w.id).filter((s) => s.enabled)
+        const publicApps = apps.filter((app) => app.visibility === "public").length
         return (
-          <li key={vm.workspaceId} className="flex flex-wrap items-center gap-3 px-4 py-3">
-            <ServerIcon className="size-4 shrink-0 text-muted-foreground" />
+          <li key={box.workspaceId} className="flex flex-wrap items-center gap-3 px-4 py-3">
+            <ServerIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
             <div className="min-w-0 flex-1">
               <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
-                <Link to={`/settings/workspace/${w.id}/web`} className="hover:underline">
+                <Link to={`/settings/workspace/${w.id}/web`} className="break-all hover:underline">
                   {w.name}
                 </Link>
-                <Pill tone={vm.status === "running" ? "emerald" : "sky"}>{vm.status === "running" ? "Running" : "Starting"}</Pill>
-                {pub > 0 && <Pill tone="amber">{pub} public</Pill>}
+                <Pill tone={summary.tone}>{summary.label}</Pill>
+                {publicApps > 0 && <Pill tone="amber">{publicApps} public</Pill>}
               </p>
               <p className="text-xs text-muted-foreground">
-                {ownerLabel(db, w)} · {apps.map((a) => a.name).join(", ") || "no apps"} · since {relTime(vm.since)}
+                {ownerLabel(db, w)} · {apps.map((app) => app.name).join(", ") || "no apps turned on"} · {summary.detail}
               </p>
             </div>
-            <AdminSandboxButtons w={w} />
+            {hostingOn(db) && <SandboxButtons w={w} box={box} named />}
           </li>
         )
       })}
     </ul>
-  )
-}
-
-function AdminSandboxButtons({ w }: { w: Workspace }) {
-  const db = useDb()
-  const me = useMe()
-  const stop = async () => {
-    const ok = await confirm({
-      title: `Stop the web sandbox of ${w.name}?`,
-      description: `All of its apps go offline until a Workspace Admin or System Admin starts it again.${workspaceAdmins(db, w).includes(me.id) ? "" : " Its Workspace Admins are notified that a System Admin stopped it."}`,
-      confirmText: "Stop",
-      destructive: true,
-    })
-    if (!ok) return
-    stopWebSandbox(w.id, me.id)
-    toast.success("Web sandbox stopped")
-  }
-  const restart = async () => {
-    const ok = await confirm({
-      title: `Restart the web sandbox of ${w.name}?`,
-      description: "All of its apps restart from scratch and are unavailable for a few seconds.",
-      confirmText: "Restart",
-    })
-    if (ok) toastResult(restartWebSandbox(w.id), "Restarting…")
-  }
-  return (
-    <span className="flex items-center gap-1.5">
-      <Button variant="outline" size="sm" onClick={() => void restart()}>
-        <RotateCwIcon /> Restart
-      </Button>
-      <Button variant="outline" size="sm" onClick={() => void stop()}>
-        <CircleStopIcon /> Stop
-      </Button>
-    </span>
   )
 }

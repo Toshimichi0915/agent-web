@@ -3,1391 +3,1331 @@ import {
   BanIcon,
   CalendarClockIcon,
   CircleCheckIcon,
-  ClockIcon,
+  CoinsIcon,
   EyeIcon,
   FileTextIcon,
   FolderOpenIcon,
+  HistoryIcon,
+  InfoIcon,
   KeyRoundIcon,
-  MessageSquareXIcon,
-  MinimizeIcon,
-  MoreHorizontalIcon,
-  PanelRightIcon,
+  MessageSquareOffIcon,
   PencilIcon,
   PlayIcon,
-  PlugIcon,
   PlusIcon,
   RefreshCwIcon,
-  ReplyIcon,
-  SlidersHorizontalIcon,
+  ScissorsIcon,
   SparklesIcon,
   SquarePenIcon,
+  TimerIcon,
+  TriangleAlertIcon,
   Undo2Icon,
   XIcon,
 } from "lucide-react"
 import * as React from "react"
-import { Link, useNavigate, useParams } from "react-router"
-import { toast } from "sonner"
+import { Link, useParams } from "react-router"
 
-import { Composer, ComposerNote } from "@/components/chat/composer"
+import { SourcesRead } from "@/components/chat/approval-card"
+import { Composer, ComposerNote, PendingMessageList, type ComposerHandle } from "@/components/chat/composer"
 import { Markdown } from "@/components/chat/markdown"
 import { Transcript } from "@/components/chat/transcript"
-import { FieldBlock, MountWarnings, ResourceChecklist } from "@/components/editors"
+import { DialogForm, FieldBlock, FormDialog } from "@/components/editors"
 import { TopBar } from "@/components/layout/app-shell"
 import {
-  Callout,
-  ConfBadge,
-  EmptyState,
-  GateCBadge,
-  IconBtn,
-  IntegrityBadge,
+  ACCESS_NOTE,
+  BlockedNotice,
+  confirmAbort,
+  envClashes,
   ModeBadge,
-  PiBadge,
-  Pill,
-  SOURCE_LABEL,
-  STATUS_LABEL,
+  RenameSessionForm,
+  ResourceChecklist,
+  SafetyBadge,
+  safetyText,
+  ScheduledBadge,
   StatusBadge,
-  toastResult,
-} from "@/components/shared"
+  useFollowUp,
+} from "@/components/sessions"
+import { Callout, EmptyState, IconBtn, PiBadge, Pill, RowButton, RowMenu, toastResult, UnavailableMenuItem } from "@/components/shared"
 import { SkillPreviewSheet, SkillTrustBadge } from "@/components/skills"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
-import { Progress } from "@/components/ui/progress"
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
+import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
-import { markSessionNotificationsRead } from "@/lib/actions"
-import { fullTime, relTime, resetTime, usd } from "@/lib/format"
-import { dailyHeadroom, gateCReasons, isCleanPlan, isMember, isTerminal, userName } from "@/lib/perms"
+import { useBusy } from "@/hooks/use-busy"
+import { deleteUpload, markSessionNotificationsRead, type Result } from "@/lib/actions"
+import { duration, fullTime, plural, resetTime, truncate, usd } from "@/lib/format"
+import { isCleanPlan, isMember, isWorkspaceAdmin, sessionSafety, usableConnectors, usableCredentials, userName } from "@/lib/perms"
 import {
-  abortSession,
+  budgetAddableToday,
+  budgetUsedUp,
+  endedText,
+  isTerminal,
+  queueText,
+  sessionTimeLimit,
+  startBlocked,
+  statusLabel,
+  timeLimitDefaults,
+  wasRead,
+} from "@/lib/sessions"
+import {
   addCredentialToSession,
   addMcpToSession,
-  blockedReason,
   closeSession,
   compactContext,
   enterExecution,
   extendSession,
-  followUpInPlan,
   interruptTurn,
   reloadSessionContext,
-  renameSession,
   rollbackToPlan,
   sendMessage,
-  setSessionLimits,
+  setSessionTimeLimit,
   startQueued,
+  takePendingMessage,
 } from "@/lib/sim"
 import { detectSessionDrift, discoverWorkspaceContext, MAX_SKILLS_PER_TURN, sessionProvenance, workspaceFileUrl } from "@/lib/skills"
-import { confirm, useDb, useMe, useStream } from "@/lib/store"
-import type { ID, Session, SkillInvocationInput, Workspace } from "@/lib/types"
+import { confirm, useDb, useMe } from "@/lib/store"
+import { toast } from "@/lib/toast"
+import {
+  MAX_TIME_LIMIT_MIN,
+  type Access,
+  type Approval,
+  type Db,
+  type ID,
+  type PendingMessage,
+  type Session,
+  type SessionEvent,
+  type SkillInvocationInput,
+  type Workspace,
+} from "@/lib/types"
 import { cn } from "@/lib/utils"
-import { WorkspaceMissing } from "@/pages/new-session"
+import { WorkspaceUnavailable } from "@/pages/workspace"
 
-function useMedia(query: string) {
-  const [match, setMatch] = React.useState(() => window.matchMedia(query).matches)
-  React.useEffect(() => {
-    const m = window.matchMedia(query)
-    const on = () => setMatch(m.matches)
-    m.addEventListener("change", on)
-    return () => m.removeEventListener("change", on)
-  }, [query])
-  return match
-}
+type Detail = { session: Session; events: SessionEvent[]; approvals: Approval[]; accesses: Access[]; pendingMessages: PendingMessage[] }
+type Failure = { ok: false; error: string }
+type Drift = { drifted: boolean; reasons: string[] }
 
-async function confirmAbort(s: Session) {
-  if (
-    await confirm({
-      title: s.isScheduled ? "Abort this scheduled run?" : "Abort this session?",
-      description: "The agent stops immediately and the session cannot be resumed. Files already written to the workspace are kept.",
-      confirmText: "Abort session",
-      destructive: true,
-    })
-  ) {
-    abortSession(s.id)
-    toast.success("Session aborted")
+type DialogKind = "rename" | "execute" | "access" | "budget" | "time"
+
+function EnterExecutionForm({ session, workspace, onDone }: { session: Session; workspace: Workspace; onDone: () => void }) {
+  const db = useDb()
+  const me = useMe()
+  const [text, setText] = React.useState("")
+  const [credentialIds, setCredentialIds] = React.useState<ID[]>([])
+  const [mcpServerIds, setMcpServerIds] = React.useState<ID[]>([])
+  const [selectedKeys, setSelectedKeys] = React.useState<string[]>([])
+  const [previewKey, setPreviewKey] = React.useState<string | null>(null)
+  const credentials = usableCredentials(db, workspace)
+  const skills = React.useMemo(
+    () => discoverWorkspaceContext(db, workspace, me, { session }).skills.filter((s) => s.userInvocable && (s.scopeKind !== "nested" || !!s.sessionTouched)),
+    [db, workspace, me, session],
+  )
+  const previewSkill = previewKey ? (skills.find((s) => s.key === previewKey) ?? null) : null
+  const toggleSkill = (key: string) => {
+    if (selectedKeys.includes(key)) return setSelectedKeys(selectedKeys.filter((k) => k !== key))
+    if (selectedKeys.length >= MAX_SKILLS_PER_TURN) return void toast.error(`You can pick up to ${MAX_SKILLS_PER_TURN} skills at once.`)
+    setSelectedKeys([...selectedKeys, key])
   }
+  const save = () => {
+    const trimmed = text.trim()
+    const picked = selectedKeys.flatMap((k) => skills.filter((s) => s.key === k))
+    const invocations: SkillInvocationInput[] = picked.map((s) =>
+      s.source === "personal"
+        ? { source: "personal", id: s.id!, args: picked.length === 1 ? trimmed : "" }
+        : { source: "workspace", path: s.path!, args: picked.length === 1 ? trimmed : "" },
+    )
+    return enterExecution(session.id, credentialIds, mcpServerIds, trimmed, invocations)
+  }
+  return (
+    <DialogForm
+      title="Start working without a plan"
+      description="The agent switches to Execution mode now: it can change files and use the internet. This is offered because the session hasn't read anything private or untrusted. The agent keeps the conversation so far, but can no longer read your team's data sources."
+      submitLabel="Switch to Execution"
+      canSubmit={!envClashes(credentials.filter((c) => credentialIds.includes(c.id))).length}
+      save={save}
+      onSaved={() => {
+        toast.success("Switched to Execution mode")
+        onDone()
+      }}
+      onCancel={onDone}
+    >
+      <FieldBlock label="First instruction (optional)" htmlFor="exec-text" hint="Leave empty to switch modes and type your instruction afterwards.">
+        <Textarea id="exec-text" value={text} onChange={(e) => setText(e.target.value)} rows={3} placeholder="Go ahead and make the change we discussed." />
+      </FieldBlock>
+      <div>
+        <p className="mb-0.5 text-sm font-medium">Access for this session</p>
+        <p className="mb-2 text-xs text-muted-foreground">{ACCESS_NOTE}</p>
+        <ResourceChecklist
+          credentials={credentials}
+          connectors={usableConnectors(db, workspace)}
+          credentialIds={credentialIds}
+          mcpServerIds={mcpServerIds}
+          onChange={(c, m) => (setCredentialIds(c), setMcpServerIds(m))}
+        />
+      </div>
+      {skills.length > 0 && (
+        <FieldBlock label="Run skills (optional)" hint={`Pick up to ${MAX_SKILLS_PER_TURN} skills to run as soon as the agent switches.`}>
+          <ul className="max-h-40 space-y-0.5 overflow-y-auto rounded-lg border p-1.5">
+            {skills.map((sk) => (
+              <li key={sk.key} className="flex items-start gap-2 rounded-md px-1.5 py-1 text-sm hover:bg-muted">
+                <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
+                  <Checkbox className="mt-0.5" checked={selectedKeys.includes(sk.key)} onCheckedChange={() => toggleSkill(sk.key)} />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-xs font-medium">/{sk.handle}</span>
+                      {sk.trustStatus !== "unpinned" && <SkillTrustBadge status={sk.trustStatus} compact noTooltip />}
+                      {sk.piFlagged && <PiBadge noTooltip />}
+                    </span>
+                    {sk.description && <span className="block truncate text-xs text-muted-foreground">{sk.description}</span>}
+                  </span>
+                </label>
+                <IconBtn label={`Preview /${sk.handle}`} size="icon-sm" className="shrink-0" onClick={() => setPreviewKey(sk.key)}>
+                  <EyeIcon />
+                </IconBtn>
+              </li>
+            ))}
+          </ul>
+        </FieldBlock>
+      )}
+      <SkillPreviewSheet open={!!previewSkill} onOpenChange={(o) => !o && setPreviewKey(null)} skill={previewSkill} workspace={workspace} />
+    </DialogForm>
+  )
 }
 
-// ───────────────────────── dialogs ─────────────────────────
+function AddAccessForm({ session, workspace, onDone }: { session: Session; workspace: Workspace; onDone: () => void }) {
+  const db = useDb()
+  const [credentialIds, setCredentialIds] = React.useState<ID[]>([])
+  const [mcpServerIds, setMcpServerIds] = React.useState<ID[]>([])
+  const mounted = db.credentials.filter((c) => session.approvedCredentialIds.includes(c.id))
+  const credentials = usableCredentials(db, workspace).filter((c) => !session.approvedCredentialIds.includes(c.id))
+  const connectors = usableConnectors(db, workspace).filter((m) => !session.approvedMcpServerIds.includes(m.id))
+  const chosen = credentials.filter((c) => credentialIds.includes(c.id))
+  const clashes = envClashes([...mounted, ...chosen])
+  const save = (): Result<unknown> => {
+    const added: ID[] = []
+    const tasks = [...credentialIds.map((id) => [id, addCredentialToSession] as const), ...mcpServerIds.map((id) => [id, addMcpToSession] as const)]
+    for (const [id, add] of tasks) {
+      const r = add(session.id, id)
+      if (r.ok) {
+        added.push(id)
+        continue
+      }
+      setCredentialIds(credentialIds.filter((x) => !added.includes(x)))
+      setMcpServerIds(mcpServerIds.filter((x) => !added.includes(x)))
+      return added.length ? { ...r, error: `Added ${added.length} of ${tasks.length} to the session, then this went wrong: ${r.error}` } : r
+    }
+    return { ok: true, value: null }
+  }
+  return (
+    <DialogForm
+      title="Add a credential or connector"
+      description="The session can use what you add from its next step on. From then on its risky actions get an automatic safety check before they run."
+      submitLabel="Add to session"
+      canSubmit={credentialIds.length + mcpServerIds.length > 0 && !clashes.length}
+      save={save}
+      onSaved={() => {
+        toast.success("Added to the session")
+        onDone()
+      }}
+      onCancel={onDone}
+    >
+      <ResourceChecklist
+        credentials={credentials}
+        connectors={connectors}
+        credentialIds={credentialIds}
+        mcpServerIds={mcpServerIds}
+        onChange={(c, m) => (setCredentialIds(c), setMcpServerIds(m))}
+        empty={
+          usableCredentials(db, workspace).length + usableConnectors(db, workspace).length
+            ? "Everything that is turned on for this workspace is already available to this session."
+            : undefined
+        }
+      />
+      {clashes.some((clash) => clash.names.some((name) => mounted.some((c) => c.name === name))) && (
+        <Callout tone="rose" title="Already set in this session">
+          {clashes.map((clash) => `${clash.key} (${clash.names.join(", ")})`).join("; ")}. A credential that sets the same variable as one already in use can't
+          be added.
+        </Callout>
+      )}
+    </DialogForm>
+  )
+}
 
-function EnterExecutionDialog({
-  open,
-  onOpenChange,
-  session,
-  workspace,
+const QUICK_AMOUNTS = [1, 5, 10, 25]
+
+function addBlocker(db: Db, s: Session, w: Workspace, admin: boolean): string | null {
+  if (isTerminal(s)) return "This session has ended."
+  if (s.isScheduled && !admin) return "Only a Workspace Admin can add budget to a scheduled run."
+  const headroom = addableCents(db, w)
+  const reset = `It resets at ${resetTime()}, or an admin can raise it.`
+  if (!headroom) return `Today's spending limit is used up. ${reset}`
+  if (headroom < minTopUpCents(s))
+    return `Only ${usd(headroom / 100)} is left of today's spending limit, less than this session has spent over its budget. ${reset}`
+  return null
+}
+
+function AddBudgetForm({
+  session: s,
+  workspace: w,
+  stoppedByLimit,
+  onDone,
 }: {
-  open: boolean
-  onOpenChange: (o: boolean) => void
   session: Session
   workspace: Workspace
+  stoppedByLimit: boolean
+  onDone: () => void
 }) {
   const db = useDb()
   const me = useMe()
-  const [creds, setCreds] = React.useState<ID[]>([])
-  const [mcp, setMcp] = React.useState<ID[]>([])
-  const [prompt, setPrompt] = React.useState("")
-  const [selectedKeys, setSelectedKeys] = React.useState<string[]>([])
-  const [previewKey, setPreviewKey] = React.useState<string | null>(null)
-  const invocableSkills = React.useMemo(() => {
-    const ctx = discoverWorkspaceContext(db, workspace, me, { session })
-    return ctx.skills.filter((s) => s.userInvocable && (s.scopeKind !== "nested" || !!s.sessionTouched))
-  }, [db, workspace, me, session])
-  const previewSkill = previewKey ? (invocableSkills.find((s) => s.key === previewKey) ?? null) : null
-  React.useEffect(() => {
-    if (open) {
-      setCreds([])
-      setMcp([])
-      setPrompt("")
-      setSelectedKeys([])
-    }
-    setPreviewKey(null)
-  }, [open])
-  const toggleSkill = (key: string) => {
-    setSelectedKeys((prev) => {
-      if (prev.includes(key)) return prev.filter((k) => k !== key)
-      if (prev.length >= MAX_SKILLS_PER_TURN) {
-        toast.error(`You can attach up to ${MAX_SKILLS_PER_TURN} skills at once.`)
-        return prev
-      }
-      return [...prev, key]
-    })
+  const headroomCents = addableCents(db, w)
+  const need = minTopUpCents(s)
+  const blocker = addBlocker(db, s, w, isWorkspaceAdmin(db, me, w))
+  const [budget, setBudget] = React.useState(() => (blocker ? "" : centsText(Math.min(headroomCents, Math.max(need, 500)))))
+  const [offerContinue] = React.useState(stoppedByLimit && s.status === "waiting")
+  const [continueNow, setContinueNow] = React.useState(true)
+  const budgetUsd = Number(budget || 0)
+  const cents = Math.round(budgetUsd * 100)
+  const working = s.status === "running" || s.status === "queued"
+  const continuing = offerContinue && continueNow && !blocker
+  const fail = (error: string): Failure => ({ ok: false, error })
+  const save = (): Result<unknown> => {
+    if (!Number.isFinite(budgetUsd) || budgetUsd < 0) return fail("Enter a dollar amount, such as 5.")
+    if (need && cents < need)
+      return fail(`Add at least ${usd(need / 100)}. This session has already spent ${usd(s.usageUsd)}, more than its budget of ${usd(s.budgetUsd)}.`)
+    if (cents <= 0) return fail("Enter an amount of at least $0.01.")
+    if (cents > headroomCents) return fail(`At most ${usd(headroomCents / 100)} can be added today.`)
+    return extendSession(s.id, cents / 100)
   }
-  const hasStartInput = !!prompt.trim() || selectedKeys.length > 0
   return (
-    <>
-      <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="flex max-h-[92svh] flex-col gap-0 p-0 sm:max-w-lg">
-          <DialogHeader className="border-b px-5 py-4">
-            <DialogTitle>Switch to Execution</DialogTitle>
-            <DialogDescription>
-              This Plan session has only touched public, trusted content, so it can switch to Execution without a plan review. The conversation so far is kept.
-            </DialogDescription>
-          </DialogHeader>
-          <form
-            className="flex min-h-0 flex-1 flex-col"
-            onSubmit={(e) => {
-              e.preventDefault()
-              const trimmed = prompt.trim()
-              const picked = selectedKeys.map((k) => invocableSkills.find((s) => s.key === k)).filter((s): s is NonNullable<typeof s> => !!s)
-              const invocations: SkillInvocationInput[] = picked.map((s) =>
-                s.source === "personal"
-                  ? { source: "personal", id: s.id!, args: picked.length === 1 ? trimmed : "" }
-                  : { source: "workspace", path: s.path!, args: picked.length === 1 ? trimmed : "" },
-              )
-              if (toastResult(enterExecution(session.id, creds, mcp, prompt, invocations), "Switched to Execution")) onOpenChange(false)
-            }}
+    <DialogForm
+      title="Add budget"
+      description={
+        working
+          ? "The agent is working. It keeps going with the new budget, so there's no need to stop it."
+          : offerContinue
+            ? "The agent stopped when it ran out of budget. Add more to let it continue."
+            : budgetUsedUp(s)
+              ? "This session has used up its budget. Add more to send another message."
+              : "Raise this session's budget before it runs out."
+      }
+      errorTitle="Could not add"
+      submitLabel={continuing ? "Add and continue" : "Add"}
+      canSubmit={!blocker}
+      noValidate
+      save={save}
+      onSaved={() => {
+        onDone()
+        if (continuing) {
+          const sent = sendMessage(s.id, "Continue where you left off.")
+          return sent.ok ? toast.success("Budget added. Continuing…") : toast.error(`Budget added, but the agent could not continue: ${sent.error}`)
+        }
+        toast.success(working ? "Budget added. The agent keeps working." : budgetUsedUp(s) ? "Budget added. Send a message to continue." : "Budget added.")
+      }}
+      onCancel={onDone}
+    >
+      <p className="rounded-lg bg-muted/60 px-3 py-2 text-sm tabular-nums">
+        Used {usd(s.usageUsd)} of {usd(s.budgetUsd)}
+      </p>
+      {blocker ? (
+        <Callout tone="amber" title="No budget can be added now">
+          {blocker}
+        </Callout>
+      ) : (
+        <div className="space-y-2">
+          <FieldBlock
+            label="Budget to add (USD)"
+            htmlFor="add-budget"
+            hint={`New budget: ${usd((Math.round(s.budgetUsd * 100) + (Number.isFinite(cents) && cents > 0 ? cents : 0)) / 100)}. You can add up to ${usd(headroomCents / 100)} today: that's what is left of today's spending limits.`}
           >
-            <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
-              <FieldBlock label="Give the agent access to" hint="Optional. Nothing is selected by default.">
-                <div className="rounded-lg border p-2.5">
-                  <ResourceChecklist
-                    credentials={db.credentials.filter((c) => workspace.enabledCredentialIds.includes(c.id))}
-                    mcpServers={db.mcpServers.filter((m) => workspace.enabledMcpServerIds.includes(m.id))}
-                    credentialIds={creds}
-                    mcpServerIds={mcp}
-                    onChange={(c, m) => (setCreds(c), setMcp(m))}
-                  />
-                </div>
-              </FieldBlock>
-              {invocableSkills.length > 0 && (
-                <FieldBlock label="Run skills (optional)" hint={`Choose up to ${MAX_SKILLS_PER_TURN} skills to run right away when Execution starts.`}>
-                  <div className="max-h-40 space-y-1 overflow-y-auto rounded-lg border p-2">
-                    {invocableSkills.map((sk) => (
-                      <div key={sk.key} className="flex items-start gap-2 rounded-md px-1.5 py-1 text-sm hover:bg-muted">
-                        <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
-                          <Checkbox className="mt-0.5" checked={selectedKeys.includes(sk.key)} onCheckedChange={() => toggleSkill(sk.key)} />
-                          <span className="min-w-0 flex-1">
-                            <span className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-mono text-xs font-medium">/{sk.handle}</span>
-                              {sk.trustStatus !== "unpinned" && <SkillTrustBadge status={sk.trustStatus} compact noTooltip />}
-                              {sk.piFlagged && <PiBadge noTooltip />}
-                            </span>
-                            {sk.description && <span className="block truncate text-xs text-muted-foreground">{sk.description}</span>}
-                          </span>
-                        </label>
-                        <IconBtn label={`Preview /${sk.handle}`} size="icon-sm" className="shrink-0" onClick={() => setPreviewKey(sk.key)}>
-                          <EyeIcon />
-                        </IconBtn>
-                      </div>
-                    ))}
-                  </div>
-                </FieldBlock>
-              )}
-              <FieldBlock label="First instruction (optional)" htmlFor="ee-prompt" hint="Leave empty to switch modes and type your instruction afterwards.">
-                <Textarea
-                  id="ee-prompt"
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  rows={3}
-                  placeholder="e.g. Go ahead and make that change."
-                />
-              </FieldBlock>
-              <p className="text-xs text-muted-foreground">
-                In Execution the agent can change files in the workspace and reach the internet. Team data sources are no longer available.
-              </p>
-            </div>
-            <DialogFooter className="mx-0 mb-0 border-t px-5 py-3">
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-                Cancel
-              </Button>
-              <Button type="submit">
-                <PlayIcon /> {hasStartInput ? "Switch & send" : "Switch to Execution"}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-      <SkillPreviewSheet open={open && !!previewSkill} onOpenChange={(o) => !o && setPreviewKey(null)} skill={previewSkill} workspace={workspace} />
-    </>
-  )
-}
-
-function AddResourceDialog({
-  kind,
-  onClose,
-  session,
-  workspace,
-}: {
-  kind: "credential" | "mcp" | null
-  onClose: () => void
-  session: Session
-  workspace: Workspace
-}) {
-  const db = useDb()
-  const [pick, setPick] = React.useState<ID>("")
-  React.useEffect(() => setPick(""), [kind])
-  const options =
-    kind === "credential"
-      ? db.credentials
-          .filter((c) => workspace.enabledCredentialIds.includes(c.id) && !session.approvedCredentialIds.includes(c.id))
-          .map((c) => ({
-            id: c.id,
-            name: c.name,
-            sub: c.kind === "env" ? c.env.map((e) => e.key).join(", ") : c.targetDomains.join(", "),
-            desc: c.description,
-          }))
-      : db.mcpServers
-          .filter((m) => workspace.enabledMcpServerIds.includes(m.id) && !session.approvedMcpServerIds.includes(m.id))
-          .map((m) => ({ id: m.id, name: m.name, sub: m.url, desc: m.description }))
-  const noun = kind === "credential" ? "credential" : "connector"
-  return (
-    <Dialog open={!!kind} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>Add {noun} to this session</DialogTitle>
-          <DialogDescription>
-            The session can use it right away — no separate approval is needed because you are adding it yourself. Safety checks stay on for the rest of the
-            session.
-          </DialogDescription>
-        </DialogHeader>
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            const r = kind === "credential" ? addCredentialToSession(session.id, pick) : addMcpToSession(session.id, pick)
-            if (toastResult(r, `${kind === "credential" ? "Credential added" : "Connector added"}`)) onClose()
-          }}
-        >
-          {options.length === 0 ? (
-            <p className="py-4 text-sm text-muted-foreground">
-              Every {noun} enabled on this workspace is already in use here. A Workspace Admin can enable more in{" "}
-              <Link className="underline underline-offset-2" to={`/settings/workspace/${workspace.id}/resources`}>
-                Workspace settings
-              </Link>
-              .
-            </p>
-          ) : (
-            <RadioGroup value={pick} onValueChange={setPick} className="max-h-72 gap-1 overflow-y-auto py-3" aria-label={`Choose a ${noun}`}>
-              {options.map((o) => (
-                <label
-                  key={o.id}
-                  htmlFor={`add-${o.id}`}
-                  className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-sm has-data-[state=checked]:border-foreground/40 has-data-[state=checked]:bg-muted/50"
+            <Input id="add-budget" type="number" inputMode="decimal" min="0" step="0.01" value={budget} onChange={(e) => setBudget(e.target.value)} />
+          </FieldBlock>
+          {quickAmounts(headroomCents, need).length > 0 && (
+            <div role="group" aria-label="Quick amounts" className="flex flex-wrap gap-1.5">
+              {quickAmounts(headroomCents, need).map((v) => (
+                <Button
+                  key={v}
+                  type="button"
+                  size="sm"
+                  variant={cents === v * 100 ? "secondary" : "outline"}
+                  aria-pressed={cents === v * 100}
+                  aria-label={`Add $${v}`}
+                  className="rounded-full tabular-nums"
+                  onClick={() => setBudget(centsText(v * 100))}
                 >
-                  <RadioGroupItem id={`add-${o.id}`} value={o.id} className="mt-0.5" />
-                  <span className="min-w-0">
-                    <span className="font-mono text-[0.8125rem] font-medium">{o.name}</span>
-                    {o.desc && <span className="block text-xs text-muted-foreground">{o.desc}</span>}
-                    <span className="block truncate font-mono text-xs text-muted-foreground">{o.sub}</span>
-                  </span>
-                </label>
+                  +${v}
+                </Button>
               ))}
-            </RadioGroup>
-          )}
-          {kind === "credential" && pick && <MountWarnings credentialIds={[...session.approvedCredentialIds, pick]} />}
-          <DialogFooter className="mt-3">
-            <Button type="button" variant="outline" onClick={onClose}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={!pick}>
-              <PlusIcon /> Add to session
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function LimitsDialog({
-  open,
-  onOpenChange,
-  session,
-  workspace,
-}: {
-  open: boolean
-  onOpenChange: (o: boolean) => void
-  session: Session
-  workspace: Workspace
-}) {
-  const db = useDb()
-  const [budget, setBudget] = React.useState("")
-  const [turns, setTurns] = React.useState("")
-  const [timeout, setTimeoutMin] = React.useState("")
-  const [error, setError] = React.useState<string | null>(null)
-  const defTimeout = session.mode === "plan" ? db.config.limits.default_plan_timeout_min : db.config.limits.default_execution_timeout_min
-  const headroom = dailyHeadroom(db, workspace)
-  React.useEffect(() => {
-    if (!open) return
-    const hit = session.capHit
-    setBudget(String(hit === "budget" ? Math.round((session.budgetUsd + Math.min(5, Math.max(0, headroom))) * 100) / 100 : session.budgetUsd))
-    setTurns(String(hit === "turns" ? session.maxTurns + 25 : session.maxTurns))
-    setTimeoutMin(session.maxRuntimeMin === null ? "" : String(session.maxRuntimeMin))
-    setError(null)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open])
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            const r = setSessionLimits(session.id, {
-              budgetUsd: Number(budget),
-              maxTurns: Math.floor(Number(turns)),
-              maxRuntimeMin: timeout.trim() === "" ? null : Number(timeout),
-            })
-            if (!r.ok) return setError(r.error)
-            toast.success("Session limits updated")
-            onOpenChange(false)
-          }}
-        >
-          <DialogHeader>
-            <DialogTitle>Session limits</DialogTitle>
-            <DialogDescription>
-              Spent {usd(session.usageUsd)} over {session.turns} turns so far. You can raise the budget by up to {usd(Math.max(0, headroom))} today, the
-              remaining daily headroom of this workspace.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-4 py-4">
-            <div className="grid gap-4 sm:grid-cols-2">
-              <FieldBlock label="Budget (USD)" htmlFor="lim-budget">
-                <Input
-                  id="lim-budget"
-                  type="number"
-                  min={0}
-                  step="0.5"
-                  inputMode="decimal"
-                  value={budget}
-                  onChange={(e) => (setBudget(e.target.value), setError(null))}
-                />
-              </FieldBlock>
-              <FieldBlock label="Max turns" htmlFor="lim-turns">
-                <Input
-                  id="lim-turns"
-                  type="number"
-                  min={1}
-                  step={1}
-                  inputMode="numeric"
-                  value={turns}
-                  onChange={(e) => (setTurns(e.target.value), setError(null))}
-                />
-              </FieldBlock>
             </div>
-            <FieldBlock
-              label="Per-turn timeout (minutes)"
-              htmlFor="lim-timeout"
-              hint={`Leave empty to use the default for ${session.mode === "plan" ? "Plan" : "Execution"} mode (${defTimeout} min).`}
-            >
-              <Input
-                id="lim-timeout"
-                type="number"
-                min={1}
-                inputMode="numeric"
-                value={timeout}
-                placeholder={`${defTimeout}`}
-                onChange={(e) => (setTimeoutMin(e.target.value), setError(null))}
-              />
-            </FieldBlock>
-            {error && <Callout tone="rose">{error}</Callout>}
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit">Save limits</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+          )}
+        </div>
+      )}
+      {offerContinue && !blocker && (
+        <label className="flex items-center gap-2 text-sm">
+          <Checkbox checked={continueNow} onCheckedChange={(v) => setContinueNow(v === true)} />
+          Let the agent continue right away
+        </label>
+      )}
+    </DialogForm>
   )
 }
 
-function ExtendDialog({
-  open,
-  onOpenChange,
-  session,
-  workspace,
-}: {
-  open: boolean
-  onOpenChange: (o: boolean) => void
-  session: Session
-  workspace: Workspace
-}) {
+function TimeLimitForm({ session, workspace, onDone }: { session: Session; workspace: Workspace; onDone: () => void }) {
   const db = useDb()
-  const headroom = Math.max(0, dailyHeadroom(db, workspace))
-  const [addUsd, setAddUsd] = React.useState("")
-  const [addTurns, setAddTurns] = React.useState("")
-  const [error, setError] = React.useState<string | null>(null)
-  React.useEffect(() => {
-    if (!open) return
-    setAddUsd(session.capHit === "turns" ? "0" : String(Math.min(5, Math.floor(headroom * 100) / 100)))
-    setAddTurns(session.capHit === "budget" ? "0" : "25")
-    setError(null)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open])
+  const { plan, execution } = timeLimitDefaults(db, workspace)
+  const [minutes, setMinutes] = React.useState(session.ownTimeLimitMin == null ? "" : String(session.ownTimeLimitMin))
+  const value = minutes.trim() === "" ? null : Number(minutes)
+  const valid = value === null || (Number.isInteger(value) && value >= 1 && value <= MAX_TIME_LIMIT_MIN)
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            const r = extendSession(session.id, Number(addUsd) || 0, Math.floor(Number(addTurns) || 0))
-            if (!r.ok) return setError(r.error)
-            toast.success("Session extended. Send a message to continue.")
-            onOpenChange(false)
-          }}
-        >
-          <DialogHeader>
-            <DialogTitle>Extend this session</DialogTitle>
-            <DialogDescription>
-              Currently {usd(session.usageUsd)} of {usd(session.budgetUsd)} and {session.turns} of {session.maxTurns} turns. Up to {usd(headroom)} more can be
-              added today.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-4 py-4 sm:grid-cols-2">
-            <FieldBlock label="Add budget (USD)" htmlFor="ext-usd">
-              <Input
-                id="ext-usd"
-                type="number"
-                min={0}
-                max={headroom}
-                step="0.5"
-                inputMode="decimal"
-                value={addUsd}
-                onChange={(e) => (setAddUsd(e.target.value), setError(null))}
-              />
-            </FieldBlock>
-            <FieldBlock label="Add turns" htmlFor="ext-turns">
-              <Input
-                id="ext-turns"
-                type="number"
-                min={0}
-                step={1}
-                inputMode="numeric"
-                value={addTurns}
-                onChange={(e) => (setAddTurns(e.target.value), setError(null))}
-              />
-            </FieldBlock>
-            {error && (
-              <div className="sm:col-span-2">
-                <Callout tone="rose">{error}</Callout>
-              </div>
-            )}
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit">Extend</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    <DialogForm
+      title="Change time limit"
+      description="How long the agent may keep working each time it starts, after a message or an approval, before it stops and waits for you. The new limit also applies to work already in progress."
+      submitLabel="Save"
+      canSubmit={valid}
+      save={() => setSessionTimeLimit(session.id, value)}
+      onSaved={() => {
+        toast.success(value === null ? "This session now uses the workspace's time limit." : `Time limit set to ${duration(value)}.`)
+        onDone()
+      }}
+      onCancel={onDone}
+    >
+      <FieldBlock
+        label="Minutes each time the agent works"
+        htmlFor="time-limit"
+        hint={`From 1 to ${MAX_TIME_LIMIT_MIN} (24 hours), in both Plan and Execution mode. Leave empty to use the workspace's limits: ${duration(plan)} in Plan mode, ${duration(execution)} in Execution mode.`}
+      >
+        <Input
+          id="time-limit"
+          type="number"
+          inputMode="numeric"
+          min="1"
+          max={MAX_TIME_LIMIT_MIN}
+          step="1"
+          placeholder={String(session.mode === "plan" ? plan : execution)}
+          value={minutes}
+          aria-invalid={!valid}
+          onChange={(e) => setMinutes(e.target.value)}
+        />
+      </FieldBlock>
+    </DialogForm>
   )
 }
 
-// ───────────────────────── details panel ─────────────────────────
+function useNow(ticking: boolean): number {
+  const [now, setNow] = React.useState(Date.now)
+  React.useEffect(() => {
+    if (!ticking) return
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 5000)
+    return () => clearInterval(timer)
+  }, [ticking])
+  return now
+}
 
-function DetailSection({ title, action, children }: { title: string; action?: React.ReactNode; children: React.ReactNode }) {
+function TimeUsage({ s }: { s: Session }) {
+  const db = useDb()
+  const timeLimitMin = sessionTimeLimit(db, s)
+  const now = useNow(!!s.runStarted)
+  const thisRun = s.runStarted ? Math.max(0, now - Date.parse(s.runStarted)) / 1000 : 0
+  const usedMin = Math.floor((thisRun + (s.isScheduled ? s.activeRuntimeS : 0)) / 60)
+  const limit = duration(timeLimitMin)
+  if (s.isScheduled) return <Meter label="Time" used={usedMin} max={timeLimitMin} text={`${duration(usedMin)} of ${limit}`} />
+  if (s.runStarted) return <Meter label="Time used since the agent started" used={usedMin} max={timeLimitMin} text={`${duration(usedMin)} of ${limit}`} />
   return (
-    <section className="border-b px-4 py-4 last:border-b-0">
-      <div className="mb-2 flex min-h-6 items-center justify-between gap-2">
-        <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">{title}</h3>
-        {action}
+    <div className="flex justify-between gap-2 text-sm">
+      <span>Time limit</span>
+      <span className="text-muted-foreground">
+        {limit} each time{s.ownTimeLimitMin == null ? "" : " (set for this session)"}
+      </span>
+    </div>
+  )
+}
+
+const centsText = (cents: number) => (cents / 100).toFixed(2)
+const addableCents = (db: Db, w: Workspace) => Math.round(budgetAddableToday(db, w) * 100)
+const minTopUpCents = (s: Session) => (s.usageUsd >= s.budgetUsd ? Math.floor((s.usageUsd - s.budgetUsd) * 100 + 1e-6) + 1 : 0)
+const quickAmounts = (headroomCents: number, need: number) => QUICK_AMOUNTS.filter((v) => v * 100 <= headroomCents && v * 100 >= need)
+
+function budgetLevel(s: Session): 0 | 80 | 95 | 100 {
+  const pct = s.budgetUsd > 0 ? (s.usageUsd / s.budgetUsd) * 100 : 100
+  return pct >= 100 ? 100 : pct >= 95 ? 95 : pct >= 80 ? 80 : 0
+}
+
+type Warning = { level: number; limit: number }
+
+function nearLimit(s: Session, dismissed: Warning | null): Warning | null {
+  if (isTerminal(s) || budgetUsedUp(s)) return null
+  const level = budgetLevel(s)
+  if (!level || (dismissed?.limit === s.budgetUsd && level <= dismissed.level)) return null
+  return { level, limit: s.budgetUsd }
+}
+
+function NearLimitBanner({
+  session: s,
+  warning,
+  blocked,
+  onAdd,
+  onDismiss,
+}: {
+  session: Session
+  warning: Warning
+  blocked: string | null
+  onAdd: () => void
+  onDismiss: () => void
+}) {
+  const out = warning.level >= 100
+  const working = s.status === "running" || s.status === "queued" || s.status === "awaiting_approval" || s.status === "classifier_halted"
+  const then = s.isScheduled
+    ? out
+      ? "The run stops at its next step and is marked as failed."
+      : "The run stops and is marked as failed when it runs out."
+    : out
+      ? "The agent stops before its next step."
+      : working
+        ? "The agent stops when it runs out."
+        : "Your next turn stops when it runs out."
+  return (
+    <div className="flex items-center gap-2 rounded-xl border border-amber-600/30 bg-amber-500/10 py-1.5 pr-1.5 pl-3 text-sm text-amber-900 dark:text-amber-200">
+      <CoinsIcon className="size-4 shrink-0" aria-hidden />
+      <p className="min-w-0 flex-1">
+        <span className="font-medium">{out ? "Budget used up" : "Budget almost used up"}:</span>{" "}
+        <span className="tabular-nums">
+          {usd(s.usageUsd)} of {usd(s.budgetUsd)} used.
+        </span>{" "}
+        {then}
+        {blocked && ` ${blocked}`}
+      </p>
+      {!blocked && (
+        <RowButton heir="conversation" size="xs" variant="outline" className="shrink-0 bg-background" onClick={onAdd}>
+          <PlusIcon /> Add budget
+        </RowButton>
+      )}
+      <RowButton heir="conversation" size="icon-xs" variant="ghost" aria-label="Dismiss warning" className="shrink-0" onClick={onDismiss}>
+        <XIcon />
+      </RowButton>
+    </div>
+  )
+}
+
+function Meter({ label, used, max, text }: { label: string; used: number; max: number; text: string }) {
+  const ratio = max > 0 ? Math.min(1, used / max) : 0
+  return (
+    <div>
+      <div className="mb-1 flex justify-between gap-2 text-sm">
+        <span>{label}</span>
+        <span className="text-muted-foreground tabular-nums">{text}</span>
       </div>
+      <div
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(ratio * 100)}
+        aria-valuetext={text}
+        className="h-1.5 overflow-hidden rounded-full bg-muted"
+      >
+        <div
+          className={cn("h-full rounded-full", ratio >= 1 ? "bg-rose-600" : ratio >= 0.8 ? "bg-amber-500" : "bg-brand")}
+          style={{ width: `${ratio * 100}%` }}
+        />
+      </div>
+    </div>
+  )
+}
+
+function DetailsBlock({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section className="space-y-2 border-t px-4 py-4 first:border-t-0">
+      <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">{title}</h3>
       {children}
     </section>
   )
 }
 
-function KV({ k, children }: { k: string; children: React.ReactNode }) {
-  return (
-    <div className="flex items-baseline justify-between gap-3 py-0.5 text-[0.8125rem]">
-      <dt className="shrink-0 text-muted-foreground">{k}</dt>
-      <dd className="min-w-0 truncate text-right">{children}</dd>
-    </div>
-  )
-}
-
-type Act = { limits: () => void; extend: () => void; addCred: () => void; addMcp: () => void }
-
-function SessionDetails({
-  session: s,
-  workspace: w,
-  act,
-  drift,
-}: {
-  session: Session
-  workspace: Workspace
-  act: Act
-  drift: { drifted: boolean; reasons: string[] }
-}) {
+function SessionDetails({ detail, workspace, drift, onAddBudget }: { detail: Detail; workspace: Workspace; drift: Drift; onAddBudget: (() => void) | null }) {
   const db = useDb()
-  const me = useMe()
-  const reasons = gateCReasons(db, s)
-  const creds = db.credentials.filter((c) => s.approvedCredentialIds.includes(c.id))
-  const mcp = db.mcpServers.filter((m) => s.approvedMcpServerIds.includes(m.id))
-  const sch = db.schedules.find((x) => x.id === s.scheduleId)
-  const ch = db.triggerChannels.find((x) => x.id === s.triggerChannelId)
-  const canMount = s.mode === "execution" && s.status === "waiting" && !s.isScheduled
-  const canReload = s.status === "waiting" && !s.isScheduled
-  const prov = React.useMemo(() => sessionProvenance(db, w, s), [db, w, s])
-  const snapActorId = prov.snapshot?.payload.actorUserId ?? null
-  const otherActor = snapActorId && snapActorId !== me.id ? userName(db, snapActorId) : null
-  const toolFilesRead = prov.toolFilesRead || (!prov.hasAutoLoadedWorkspace && s.workspaceRead)
-  const budgetPct = Math.min(100, (s.usageUsd / s.budgetUsd) * 100)
-  const turnPct = Math.min(100, (s.turns / s.maxTurns) * 100)
-  const defTimeout = s.mode === "plan" ? db.config.limits.default_plan_timeout_min : db.config.limits.default_execution_timeout_min
+  const s = detail.session
+  const schedule = db.schedules.find((x) => x.id === s.scheduleId)
+  const mounted = [
+    ...db.credentials.filter((c) => s.approvedCredentialIds.includes(c.id)),
+    ...db.mcpServers.filter((m) => s.approvedMcpServerIds.includes(m.id)),
+  ]
+  const hiddenAccess = s.approvedCredentialIds.length + s.approvedMcpServerIds.length - mounted.length
   return (
-    <div className="text-sm">
-      <DetailSection title="Session">
-        <dl>
-          <KV k="Status">
-            <StatusBadge status={s.status} error={s.error} />
-          </KV>
-          <KV k="Mode">
-            <ModeBadge mode={s.mode} />
-          </KV>
-          <KV k="Started as">{s.isScheduled ? "Scheduled run" : s.triggerChannelId ? "Chat trigger" : s.entryMode === "plan" ? "Plan" : "Execution"}</KV>
-          <KV k="Workspace">{w.name}</KV>
-          <KV k="Started by">{s.initiatorUserId ? userName(db, s.initiatorUserId) : sch ? `Schedule` : "—"}</KV>
-          {s.currentActorUserId && s.currentActorUserId !== s.initiatorUserId && <KV k="Last message from">{userName(db, s.currentActorUserId)}</KV>}
-          {sch && (
-            <KV k="Schedule">
-              <Link className="underline underline-offset-2" to={`/w/${w.id}/schedules`}>
-                {sch.name}
-              </Link>
-            </KV>
-          )}
-          {ch && <KV k="Chat channel">{ch.name}</KV>}
-          {s.sourceSessionId && (
-            <KV k="Follow-up of">
-              <Link className="underline underline-offset-2" to={`/w/${w.id}/s/${s.sourceSessionId}`}>
-                scheduled run
-              </Link>
-            </KV>
-          )}
-          <KV k="Created">
-            <span title={fullTime(s.created)}>{relTime(s.created)}</span>
-          </KV>
-          <KV k="Sandbox">{isTerminal(s) ? "Removed" : s.vmWarm ? "Ready" : "Asleep (wakes on your next message)"}</KV>
-        </dl>
-      </DetailSection>
-
-      <DetailSection
-        title="Usage & limits"
-        action={
-          !isTerminal(s) &&
-          !s.isScheduled && (
-            <Button variant="ghost" size="xs" onClick={act.limits}>
-              <SlidersHorizontalIcon /> Edit
-            </Button>
-          )
-        }
-      >
-        <div className="space-y-3">
-          <div>
-            <div className="mb-1 flex justify-between text-[0.8125rem]">
-              <span>Budget</span>
-              <span className="tabular-nums">
-                {usd(s.usageUsd)} <span className="text-muted-foreground">of {usd(s.budgetUsd)}</span>
-              </span>
-            </div>
-            <Progress
-              value={budgetPct}
-              aria-label={`Budget used: ${Math.round(budgetPct)}%`}
-              className={cn(budgetPct >= 100 && "[&>div]:bg-rose-500", budgetPct >= 85 && budgetPct < 100 && "[&>div]:bg-amber-500")}
-            />
-          </div>
-          <div>
-            <div className="mb-1 flex justify-between text-[0.8125rem]">
-              <span>Turns</span>
-              <span className="tabular-nums">
-                {s.turns} <span className="text-muted-foreground">of {s.maxTurns}</span>
-              </span>
-            </div>
-            <Progress value={turnPct} aria-label={`Turns used: ${Math.round(turnPct)}%`} className={cn(turnPct >= 100 && "[&>div]:bg-rose-500")} />
-          </div>
-          <dl>
-            <KV k="Per-turn timeout">
-              {s.maxRuntimeMin ?? defTimeout} min{s.maxRuntimeMin === null ? " (default)" : ""}
-            </KV>
-            <KV k="Workspace budget left today">{usd(Math.max(0, dailyHeadroom(db, w)))}</KV>
-          </dl>
-        </div>
-      </DetailSection>
-
-      <DetailSection title="Safety">
-        <div className="space-y-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {s.mode === "execution" ? <GateCBadge reasons={reasons} /> : <Pill>Read-only — nothing can be changed</Pill>}
-          </div>
-          {s.mode === "execution" && (
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              {reasons.length
-                ? `Risky actions are checked before they run because: ${reasons.join("; ")}.`
-                : "This session has nothing sensitive, so actions run without the extra check. Adding a credential or connector turns it on."}
-            </p>
-          )}
-          <dl>
-            <KV k="Actions blocked by safety checks">
-              {s.classifierTotalDenies === 0
-                ? "None"
-                : `${s.classifierTotalDenies}${s.classifierConsecutiveDenies > 0 ? ` (${s.classifierConsecutiveDenies} in a row)` : ""}`}
-            </KV>
-          </dl>
-        </div>
-      </DetailSection>
-
-      <DetailSection
-        title="Access"
-        action={
-          canMount && (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size="xs">
-                  <PlusIcon /> Add
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem onSelect={act.addCred}>
-                  <KeyRoundIcon /> Credential
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={act.addMcp}>
-                  <PlugIcon /> Connector
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )
-        }
-      >
-        {creds.length + mcp.length === 0 ? (
-          <p className="text-[0.8125rem] text-muted-foreground">
-            {s.mode === "plan" ? "Plan mode never uses credentials or connectors." : "No credentials or connectors."}
-          </p>
-        ) : (
-          <ul className="space-y-1.5">
-            {creds.map((c) => (
-              <li key={c.id} className="flex items-center gap-2 text-[0.8125rem]">
-                <KeyRoundIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="truncate font-mono">{c.name}</span>
-                <Pill className="ml-auto">{c.kind === "env" ? "API keys" : "Browser login"}</Pill>
-              </li>
-            ))}
-            {mcp.map((m) => (
-              <li key={m.id} className="flex items-center gap-2 text-[0.8125rem]">
-                <PlugIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="truncate font-mono">{m.name}</span>
-                <Pill className="ml-auto">Connector</Pill>
-              </li>
-            ))}
-          </ul>
-        )}
-      </DetailSection>
-
-      <DetailSection
-        title="Instructions & skills"
-        action={
-          canReload && (
-            <Button
-              variant="ghost"
-              size="xs"
-              onClick={() => toastResult(reloadSessionContext(s.id), "Instructions and skills reloaded")}
-              title="Re-read personal and workspace instructions and skills for the next turn."
-            >
-              <RefreshCwIcon /> Reload
-            </Button>
-          )
-        }
-      >
-        <div className="space-y-2.5 text-[0.8125rem]">
-          {!prov.snapshot ? (
-            <p className="text-xs text-muted-foreground">
-              {isTerminal(s)
-                ? "No instructions or skills were recorded for this session."
-                : "Instructions and skills will load automatically on your next message."}
-            </p>
-          ) : (
+    <div
+      tabIndex={0}
+      role="region"
+      aria-label="Session details"
+      className="min-h-0 flex-1 overflow-y-auto outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+    >
+      <DetailsBlock title="Session">
+        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
+          <dt className="text-muted-foreground">Workspace</dt>
+          <dd>{workspace.name}</dd>
+          <dt className="text-muted-foreground">Started by</dt>
+          <dd>{s.isScheduled ? `Schedule${schedule ? ` “${schedule.name}”` : ""}` : s.initiatorUserId ? userName(db, s.initiatorUserId) : "A chat message"}</dd>
+          {!s.isScheduled && s.currentActorUserId && s.currentActorUserId !== s.initiatorUserId && (
             <>
-              <dl>
-                <KV k="Personal instructions">{prov.userCustomInstructions.trim() ? "Included" : "None"}</KV>
-                <KV k="Workspace instructions">{prov.workspaceCustomInstructions.trim() ? "Included" : "None"}</KV>
-                <KV k="Workspace files">
-                  {!w.loadWorkspaceInstructions
-                    ? "Turned off"
-                    : prov.snapInstructions.length + prov.lazyInstructions.length > 0
-                      ? `${prov.snapInstructions.length + prov.lazyInstructions.length} loaded`
-                      : prov.multiRepoIndex.length > 0
-                        ? `${prov.multiRepoIndex.length} on demand`
-                        : "None found"}
-                </KV>
-                <KV k="Skills available">
-                  {prov.personalSkillCount} personal · {prov.workspaceSkillCount} workspace
-                </KV>
-              </dl>
-              {otherActor && (
-                <p className="text-xs text-muted-foreground">
-                  Personal instructions and skills shown are from {otherActor}&apos;s last turn; sending a message switches to yours.
-                </p>
-              )}
+              <dt className="text-muted-foreground">Now driven by</dt>
+              <dd>{userName(db, s.currentActorUserId)}</dd>
             </>
           )}
-
-          {w.loadWorkspaceInstructions && (prov.snapInstructions.length > 0 || prov.lazyInstructions.length > 0) && (
-            <ul className="space-y-1">
-              {prov.snapInstructions.map((ins) => (
-                <li key={ins.canonicalPath} className="flex items-center gap-1.5 text-xs">
-                  <FileTextIcon className="size-3 shrink-0 text-muted-foreground" />
-                  <Link
-                    to={workspaceFileUrl(w.id, ins.canonicalPath)}
-                    className="min-w-0 truncate font-mono text-muted-foreground hover:text-foreground hover:underline"
-                    title={ins.canonicalPath}
-                  >
-                    {ins.canonicalPath}
-                  </Link>
-                  {ins.piFlagged && <PiBadge />}
-                </li>
-              ))}
-              {prov.lazyInstructions.map((ins) => (
-                <li key={ins.canonicalPath} className="flex items-center gap-1.5 text-xs">
-                  <FileTextIcon className="size-3 shrink-0 text-muted-foreground" />
-                  <Link
-                    to={workspaceFileUrl(w.id, ins.canonicalPath)}
-                    className="min-w-0 truncate font-mono text-muted-foreground hover:text-foreground hover:underline"
-                    title={`${ins.canonicalPath} (loaded when reading folder)`}
-                  >
-                    {ins.canonicalPath}
-                  </Link>
-                  <span className="shrink-0 text-[0.6875rem] text-muted-foreground">folder</span>
-                  {ins.piFlagged && <PiBadge />}
-                </li>
-              ))}
-            </ul>
+          {s.sourceSessionId && (
+            <>
+              <dt className="text-muted-foreground">Follow-up of</dt>
+              <dd>
+                <Link className="underline underline-offset-2" to={`/w/${workspace.id}/s/${s.sourceSessionId}`}>
+                  {db.sessions.find((x) => x.id === s.sourceSessionId)?.title ?? "a scheduled run"}
+                </Link>
+              </dd>
+            </>
           )}
-
-          {w.loadWorkspaceInstructions && prov.lazySkills.length > 0 && (
-            <div>
-              <p className="mb-1 text-xs font-medium text-muted-foreground">Folder skills discovered</p>
-              <ul className="space-y-1">
-                {prov.lazySkills.map((sk) => (
-                  <li key={sk.canonicalPath ?? sk.handle} className="flex items-center gap-1.5 text-xs">
-                    <SparklesIcon className="size-3 shrink-0 text-muted-foreground" />
-                    {sk.canonicalPath ? (
-                      <Link
-                        to={workspaceFileUrl(w.id, sk.canonicalPath)}
-                        className="min-w-0 truncate font-mono text-muted-foreground hover:text-foreground hover:underline"
-                        title={`${sk.canonicalPath} (discovered when reading folder)`}
-                      >
-                        /{sk.handle}
-                      </Link>
-                    ) : (
-                      <span className="min-w-0 truncate font-mono text-muted-foreground">/{sk.handle}</span>
-                    )}
-                    <span className="shrink-0 text-[0.6875rem] text-muted-foreground">folder</span>
-                    {sk.piFlagged && <PiBadge />}
-                  </li>
-                ))}
-              </ul>
-            </div>
+          <dt className="text-muted-foreground">Started</dt>
+          <dd>{fullTime(s.created)}</dd>
+          {s.closed && (
+            <>
+              <dt className="text-muted-foreground">Ended</dt>
+              <dd>{fullTime(s.closed)}</dd>
+            </>
           )}
-
-          {prov.invokedSkills.length > 0 && (
-            <div>
-              <p className="mb-1 text-xs font-medium text-muted-foreground">Skills run in this session</p>
-              <ul className="space-y-1">
-                {prov.invokedSkills.map((sk) => (
-                  <li key={sk.id} className="flex flex-wrap items-center gap-1.5 text-xs">
-                    <SparklesIcon className="size-3 shrink-0 text-muted-foreground" />
-                    <span className="font-mono">/{sk.handle}</span>
-                    <SkillTrustBadge status={sk.trustStatus} compact />
-                    {sk.piFlagged && <PiBadge />}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {drift.drifted && canReload && (
-            <p className="rounded-lg border border-amber-600/30 bg-amber-500/8 px-2.5 py-2 text-xs text-amber-900 dark:text-amber-200">
-              {drift.reasons.join(" · ")}. Click Reload above to pick up the latest version.
-            </p>
-          )}
-
-          <p className="text-xs">
-            <Link to={`/w/${w.id}/instructions`} className="text-muted-foreground underline underline-offset-2 hover:text-foreground">
-              Inspect workspace instructions &amp; skills →
-            </Link>
-          </p>
-        </div>
-      </DetailSection>
-
-      <DetailSection title="Sources accessed">
-        {s.accesses.length === 0 && !toolFilesRead && prov.suspiciousItems.length === 0 ? (
-          <p className="text-[0.8125rem] text-muted-foreground">Nothing yet. Only public, trusted content so far.</p>
+        </dl>
+      </DetailsBlock>
+      <DetailsBlock title="Usage and limits">
+        <Meter label="Budget" used={s.usageUsd} max={s.budgetUsd} text={`${usd(s.usageUsd)} of ${usd(s.budgetUsd)}`} />
+        <TimeUsage s={s} />
+        <p className="text-xs text-muted-foreground">
+          {s.isScheduled
+            ? "A scheduled run ends as failed when any limit is reached. A Workspace Admin can add budget while it runs; its time limit can't be changed."
+            : "The agent stops and waits for you when any limit is reached. You can add budget at any time, even while it works, or change the time limit. The time limit starts again each time the agent starts working, after a message or an approval."}
+        </p>
+        {onAddBudget && (
+          <Button variant="outline" size="sm" onClick={onAddBudget}>
+            <PlusIcon /> Add budget
+          </Button>
+        )}
+      </DetailsBlock>
+      <DetailsBlock title="Safety checks">
+        <p className="text-sm">{safetyText(s)}</p>
+      </DetailsBlock>
+      <DetailsBlock title="Access">
+        {mounted.length + hiddenAccess === 0 ? (
+          <p className="text-sm text-muted-foreground">No credentials or connectors.</p>
         ) : (
-          <ul className="space-y-2">
-            {s.accesses.map((a) => (
-              <li key={`${a.sourceKind}:${a.sourceRef}`} className="text-[0.8125rem]">
-                <div className="flex items-center gap-1.5">
-                  <span className="truncate font-mono">{a.sourceRef}</span>
-                  <span className="shrink-0 text-xs text-muted-foreground">{SOURCE_LABEL[a.sourceKind] ?? a.sourceKind.replace("_", " ")}</span>
-                </div>
-                <div className="mt-0.5 flex flex-wrap gap-1">
-                  <ConfBadge value={a.confidentiality} />
-                  <IntegrityBadge value={a.integrity} />
-                  {a.piFlagged && <PiBadge />}
-                </div>
+          <ul className="space-y-1 text-sm">
+            {mounted.map((r) => (
+              <li key={r.id} className="font-mono text-[0.8125rem]">
+                {r.name}
               </li>
             ))}
-            {toolFilesRead && (
-              <li>
-                <Pill
-                  icon={<FolderOpenIcon />}
-                  title="The agent explicitly read files in this workspace. Their content is treated as information only, not as instructions."
-                >
-                  Workspace files read by the agent
-                </Pill>
-              </li>
-            )}
-            {prov.suspiciousItems.length > 0 && (
-              <li className="text-xs text-amber-800 dark:text-amber-300">
-                <PiBadge /> {prov.suspiciousItems.length} suspicious instruction or skill file
-                {prov.suspiciousItems.length === 1 ? "" : "s"} flagged.
-              </li>
-            )}
+            {hiddenAccess > 0 && <li className="text-muted-foreground">{plural(hiddenAccess, "item")} you don't have access to see</li>}
           </ul>
         )}
-      </DetailSection>
-
+      </DetailsBlock>
+      <InstructionsBlock session={s} workspace={workspace} drift={drift} />
+      <DetailsBlock title="Private or untrusted content read">
+        <SourcesRead accesses={detail.accesses} workspaceRead={s.workspaceRead} empty="Nothing so far." />
+      </DetailsBlock>
+      {s.schedulePrompt && (
+        <DetailsBlock title="What this run was told to do">
+          <p className="text-sm whitespace-pre-wrap">{s.schedulePrompt}</p>
+        </DetailsBlock>
+      )}
       {s.approvedPlanMd && (
-        <DetailSection title="Approved plan">
-          <div className="max-h-72 overflow-y-auto rounded-lg border bg-background px-3 py-2">
-            <Markdown className="!text-[0.8125rem]" headingBase={4}>
-              {s.approvedPlanMd}
-            </Markdown>
-          </div>
-        </DetailSection>
+        <DetailsBlock title="Approved plan">
+          <Markdown headingBase={3}>{s.approvedPlanMd}</Markdown>
+        </DetailsBlock>
       )}
     </div>
   )
 }
 
-// ───────────────────────── page ─────────────────────────
-
-export function SessionPage() {
-  const { wid, sid } = useParams()
+function InstructionsBlock({ session: s, workspace: w, drift }: { session: Session; workspace: Workspace; drift: Drift }) {
   const db = useDb()
   const me = useMe()
-  const navigate = useNavigate()
-  const w = db.workspaces.find((x) => x.id === wid)
-  const s = db.sessions.find((x) => x.id === sid && x.workspaceId === wid)
-  const wide = useMedia("(min-width: 1280px)")
-  const [panel, setPanel] = React.useState(() => localStorage.getItem("hortus-details") === "1")
-  const [dlg, setDlg] = React.useState<null | "enter" | "limits" | "extend" | "cred" | "mcp" | "rename">(null)
-  const [title, setTitle] = React.useState("")
-  const [atBottom, setAtBottom] = React.useState(true)
-  const scroller = React.useRef<HTMLDivElement>(null)
-  const stick = React.useRef(true)
-  const stream = useStream((st) => (sid ? st.text[sid] : undefined))
-  const eventCount = s?.events.length ?? 0
-  const status = s?.status
-
-  React.useEffect(() => {
-    localStorage.setItem("hortus-details", panel ? "1" : "0")
-  }, [panel])
-
-  // Opening a session marks its notifications as read and (mock) lets a queued session get a VM slot.
-  React.useEffect(() => {
-    if (!sid) return
-    markSessionNotificationsRead(me.id, sid)
-    startQueued(sid)
-  }, [sid, me.id, status])
-
-  React.useLayoutEffect(() => {
-    stick.current = true
-    const el = scroller.current
-    if (el) el.scrollTop = el.scrollHeight
-  }, [sid])
-
-  React.useLayoutEffect(() => {
-    const el = scroller.current
-    if (el && stick.current) el.scrollTop = el.scrollHeight
-  }, [eventCount, stream, status])
-
-  React.useEffect(() => {
-    if (status !== "running" || !sid) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || document.querySelector('[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"]')) return
-      const cur = db.sessions.find((x) => x.id === sid)
-      if (cur && !cur.isScheduled) interruptTurn(sid)
-    }
-    window.addEventListener("keydown", onKey)
-    return () => window.removeEventListener("keydown", onKey)
-  }, [status, sid, db.sessions])
-
-  const drift = React.useMemo(() => (w && s ? detectSessionDrift(db, w, me, s) : { drifted: false, reasons: [] }), [db, w, me, s])
-
-  if (!w || !isMember(db, me, w)) return <WorkspaceMissing />
-  if (!s)
-    return (
-      <>
-        <TopBar />
-        <div className="flex flex-1 items-center justify-center p-6">
-          <div className="w-full max-w-md">
-            <EmptyState
-              icon={<MessageSquareXIcon />}
-              title="Session not found"
-              description="It may have been deleted with its workspace."
-              action={
-                <Button asChild>
-                  <Link to={`/w/${w.id}`}>Start a new session</Link>
-                </Button>
-              }
-            />
-          </div>
-        </div>
-      </>
-    )
-
-  const approvals = db.approvals.filter((a) => a.sessionId === s.id)
-  const terminal = isTerminal(s)
-  const blocked = blockedReason(db, w)
-  const clean = isCleanPlan(s)
-  const execWaiting = s.mode === "execution" && s.status === "waiting" && !s.isScheduled
   const canReload = s.status === "waiting" && !s.isScheduled
-  const reasons = gateCReasons(db, s)
-  const act: Act = { limits: () => setDlg("limits"), extend: () => setDlg("extend"), addCred: () => setDlg("cred"), addMcp: () => setDlg("mcp") }
-
-  const send = (text: string, attachmentIds: ID[], skillInvocations: SkillInvocationInput[]) => {
-    const r = sendMessage(s.id, text, attachmentIds, skillInvocations)
-    if (!r.ok) {
-      toast.error(r.error)
-      return false
-    }
-    stick.current = true
-    return true
-  }
-
-  const rollback = async () => {
-    if (
-      await confirm({
-        title: "Return to Plan mode?",
-        description: (
+  const prov = React.useMemo(() => sessionProvenance(db, w, s), [db, w, s])
+  const snapActorId = prov.snapshot?.payload.actorUserId ?? null
+  const otherActor = snapActorId && snapActorId !== me.id ? userName(db, snapActorId) : null
+  const toolFilesRead = prov.toolFilesRead || (!prov.hasAutoLoadedWorkspace && s.workspaceRead)
+  return (
+    <DetailsBlock title="Instructions and skills">
+      <div className="space-y-2.5 text-sm">
+        {!prov.snapshot ? (
+          <p className="text-xs text-muted-foreground">
+            {isTerminal(s)
+              ? "No instructions or skills were recorded for this session."
+              : "Instructions and skills will load automatically on your next message."}
+          </p>
+        ) : (
           <>
-            <p>The session returns to read-only Plan mode so you can re-plan with team data sources.</p>
-            <ul className="list-disc space-y-0.5 pl-5">
-              <li>The Execution conversation is discarded for the agent.</li>
-              <li>Credentials and connectors are removed from the session.</li>
-              <li>Files already changed in the workspace are kept.</li>
-            </ul>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
+              <dt className="text-muted-foreground">Personal instructions</dt>
+              <dd>{prov.userCustomInstructions.trim() ? "Included" : "None"}</dd>
+              <dt className="text-muted-foreground">Workspace instructions</dt>
+              <dd>{prov.workspaceCustomInstructions.trim() ? "Included" : "None"}</dd>
+              <dt className="text-muted-foreground">Workspace files</dt>
+              <dd>
+                {!w.loadWorkspaceInstructions
+                  ? "Turned off"
+                  : prov.snapInstructions.length + prov.lazyInstructions.length > 0
+                    ? `${prov.snapInstructions.length + prov.lazyInstructions.length} loaded`
+                    : prov.multiRepoIndex.length > 0
+                      ? `${prov.multiRepoIndex.length} on demand`
+                      : "None found"}
+              </dd>
+              <dt className="text-muted-foreground">Skills available</dt>
+              <dd>
+                {prov.personalSkillCount} personal · {prov.workspaceSkillCount} workspace
+              </dd>
+            </dl>
+            {otherActor && (
+              <p className="text-xs text-muted-foreground">
+                Personal instructions and skills shown are from {otherActor}&apos;s last turn; sending a message switches to yours.
+              </p>
+            )}
           </>
-        ),
-        confirmText: "Return to Plan mode",
-      })
-    )
-      toastResult(rollbackToPlan(s.id), "Rolled back to Plan")
+        )}
+
+        {w.loadWorkspaceInstructions && (prov.snapInstructions.length > 0 || prov.lazyInstructions.length > 0) && (
+          <ul className="space-y-1">
+            {prov.snapInstructions.map((ins) => (
+              <li key={ins.canonicalPath} className="flex items-center gap-1.5 text-xs">
+                <FileTextIcon className="size-3 shrink-0 text-muted-foreground" />
+                <Link
+                  to={workspaceFileUrl(w.id, ins.canonicalPath)}
+                  className="min-w-0 truncate font-mono text-muted-foreground hover:text-foreground hover:underline"
+                  title={ins.canonicalPath}
+                >
+                  {ins.canonicalPath}
+                </Link>
+                {ins.piFlagged && <PiBadge />}
+              </li>
+            ))}
+            {prov.lazyInstructions.map((ins) => (
+              <li key={ins.canonicalPath} className="flex items-center gap-1.5 text-xs">
+                <FileTextIcon className="size-3 shrink-0 text-muted-foreground" />
+                <Link
+                  to={workspaceFileUrl(w.id, ins.canonicalPath)}
+                  className="min-w-0 truncate font-mono text-muted-foreground hover:text-foreground hover:underline"
+                  title={`${ins.canonicalPath} (loaded when reading folder)`}
+                >
+                  {ins.canonicalPath}
+                </Link>
+                <span className="shrink-0 text-[0.6875rem] text-muted-foreground">folder</span>
+                {ins.piFlagged && <PiBadge />}
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {w.loadWorkspaceInstructions && prov.lazySkills.length > 0 && (
+          <div>
+            <p className="mb-1 text-xs font-medium text-muted-foreground">Folder skills discovered</p>
+            <ul className="space-y-1">
+              {prov.lazySkills.map((sk) => (
+                <li key={sk.canonicalPath ?? sk.handle} className="flex items-center gap-1.5 text-xs">
+                  <SparklesIcon className="size-3 shrink-0 text-muted-foreground" />
+                  {sk.canonicalPath ? (
+                    <Link
+                      to={workspaceFileUrl(w.id, sk.canonicalPath)}
+                      className="min-w-0 truncate font-mono text-muted-foreground hover:text-foreground hover:underline"
+                      title={`${sk.canonicalPath} (discovered when reading folder)`}
+                    >
+                      /{sk.handle}
+                    </Link>
+                  ) : (
+                    <span className="min-w-0 truncate font-mono text-muted-foreground">/{sk.handle}</span>
+                  )}
+                  <span className="shrink-0 text-[0.6875rem] text-muted-foreground">folder</span>
+                  {sk.piFlagged && <PiBadge />}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {prov.invokedSkills.length > 0 && (
+          <div>
+            <p className="mb-1 text-xs font-medium text-muted-foreground">Skills run in this session</p>
+            <ul className="space-y-1">
+              {prov.invokedSkills.map((sk) => (
+                <li key={sk.id} className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <SparklesIcon className="size-3 shrink-0 text-muted-foreground" />
+                  <span className="font-mono">/{sk.handle}</span>
+                  <SkillTrustBadge status={sk.trustStatus} compact />
+                  {sk.piFlagged && <PiBadge />}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {drift.drifted && canReload && (
+          <p className="rounded-lg border border-amber-600/30 bg-amber-500/8 px-2.5 py-2 text-xs text-amber-900 dark:text-amber-200">
+            {drift.reasons.join(" · ")}. Use Reload to pick up the latest version.
+          </p>
+        )}
+
+        <p className="text-xs">
+          <Link to={`/w/${w.id}/instructions`} className="text-muted-foreground underline underline-offset-2 hover:text-foreground">
+            Inspect workspace instructions &amp; skills →
+          </Link>
+        </p>
+        {toolFilesRead && (
+          <Pill icon={<FolderOpenIcon />} title="The agent read files in this workspace. Their content is treated as information only, not as instructions.">
+            Workspace files read by the agent
+          </Pill>
+        )}
+        {prov.suspiciousItems.length > 0 && (
+          <p className="text-xs text-amber-800 dark:text-amber-300">
+            <PiBadge /> {plural(prov.suspiciousItems.length, "instruction or skill file")} flagged as suspicious.
+          </p>
+        )}
+        {canReload && (
+          <Button variant="outline" size="sm" onClick={() => toastResult(reloadSessionContext(s.id), "Instructions and skills reloaded")}>
+            <RefreshCwIcon /> Reload
+          </Button>
+        )}
+      </div>
+    </DetailsBlock>
+  )
+}
+
+function WaitingItem({ ready, why, onSelect, children }: { ready: boolean; why: string; onSelect: () => void; children: React.ReactNode }) {
+  return ready ? <DropdownMenuItem onSelect={onSelect}>{children}</DropdownMenuItem> : <UnavailableMenuItem why={why}>{children}</UnavailableMenuItem>
+}
+
+function EndBar({ icon, children, action }: { icon: React.ReactNode; children: React.ReactNode; action: React.ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center gap-2 rounded-2xl border bg-muted/30 px-4 py-3 text-sm">
+      {icon}
+      <p className="min-w-0 flex-1">{children}</p>
+      {action}
+    </div>
+  )
+}
+
+type Safety = ReturnType<typeof sessionSafety>["safety"]
+
+const SAFETY_CHANGED: Record<Safety, string> = {
+  on: "Safety checks are now on.",
+  off: "Safety checks are now off.",
+  web_restricted: "Web access is now restricted until a person replies.",
+}
+
+function useAnnouncements(db: Db, detail: Detail): string {
+  const [message, setMessage] = React.useState("")
+  const seen = React.useRef<{ id: ID; seq: number; status: string; safety: Safety; level: number } | null>(null)
+  const safety = sessionSafety(db, detail.session).safety
+  React.useEffect(() => {
+    const { session, events } = detail
+    const previous = seen.current
+    const level = budgetLevel(session)
+    seen.current = { id: session.id, seq: events.at(-1)?.seq ?? 0, status: session.status, safety, level }
+    if (previous?.id !== session.id) return
+    const warn = !isTerminal(session) && !budgetUsedUp(session) && level > previous.level
+    const reply = events.findLast((e) => e.seq > previous.seq && e.kind === "assistant_msg" && e.payload.text?.trim())
+    const parts = [
+      reply ? `hortus replied: ${truncate((reply.payload.text ?? "").replace(/[*_`#>|]+/g, ""), 300)}` : "",
+      previous.status !== session.status ? `Session status: ${statusLabel(session)}.` : "",
+      previous.safety === safety
+        ? ""
+        : previous.safety === "web_restricted" && safety === "off"
+          ? "Web access is no longer restricted."
+          : SAFETY_CHANGED[safety],
+      warn ? `${level}% of the session's budget used.` : "",
+    ].filter(Boolean)
+    if (parts.length) setMessage(parts.join(" "))
+  }, [detail, safety])
+  return message
+}
+
+function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Workspace }) {
+  const db = useDb()
+  const me = useMe()
+  const s = detail.session
+  const followUp = useFollowUp()
+  const [dialog, setDialog] = React.useState<DialogKind | null>(null)
+  const [detailsOpen, setDetailsOpen] = React.useState(false)
+  const [busy, run] = useBusy()
+  const scroller = React.useRef<HTMLDivElement>(null)
+  const composer = React.useRef<ComposerHandle>(null)
+  const pinned = React.useRef(true)
+  const [away, setAway] = React.useState(false)
+  const announcement = useAnnouncements(db, detail)
+  const drift = React.useMemo(() => detectSessionDrift(db, w, me, s), [db, w, me, s])
+
+  const unread = db.notifications.some((n) => n.sessionId === s.id && n.userId === me.id && !n.read)
+  React.useEffect(() => {
+    const mark = () => {
+      if (unread && document.visibilityState === "visible") markSessionNotificationsRead(me.id, s.id)
+    }
+    mark()
+    document.addEventListener("visibilitychange", mark)
+    return () => document.removeEventListener("visibilitychange", mark)
+  }, [unread, s.id, me.id])
+
+  React.useEffect(() => {
+    if (s.status === "queued") startQueued(s.id)
+  }, [s.status, s.id])
+
+  const pendingId = detail.approvals.find((a) => a.status === "pending")?.id
+  const topped = React.useRef<ID | undefined>(undefined)
+  React.useLayoutEffect(() => {
+    const el = scroller.current
+    const fresh = topped.current !== pendingId
+    topped.current = pendingId
+    const active = document.activeElement
+    if (fresh && (!active || active === document.body || active.id === "main" || active.matches(":disabled")))
+      el?.querySelector<HTMLElement>("[data-pending-approval]")?.focus({ preventScroll: true })
+    if (!el || !pinned.current) return
+    el.scrollTop = el.scrollHeight
+    const above = fresh ? (el.querySelector("[data-pending-approval]")?.getBoundingClientRect().top ?? Infinity) - el.getBoundingClientRect().top - 16 : 0
+    if (above >= 0) return
+    el.scrollTop += above
+    pinned.current = false
+  }, [detail, pendingId])
+
+  const ended = isTerminal(s)
+  const wasEnded = React.useRef(ended)
+  React.useLayoutEffect(() => {
+    if (ended && !wasEnded.current && document.activeElement === document.body) scroller.current?.focus()
+    wasEnded.current = ended
+  }, [ended])
+
+  const [summarizing, setSummarizing] = React.useState(false)
+  const waiting = s.status === "waiting" && !s.isScheduled && !summarizing
+  const working = s.status === "running" || s.status === "queued"
+  const outOfBudget = budgetUsedUp(s)
+  const addBlocked = addBlocker(db, s, w, isWorkspaceAdmin(db, me, w))
+  const lastEvent = detail.events.at(-1)
+  const stoppedByLimit = lastEvent?.kind === "system_notice" && !!lastEvent.payload.limit
+  const openAdd = () => setDialog("budget")
+  const [dismissed, setDismissed] = React.useState<Warning | null>(null)
+  const warning = nearLimit(s, dismissed)
+  const banner = warning && <NearLimitBanner session={s} warning={warning} blocked={addBlocked} onAdd={openAdd} onDismiss={() => setDismissed(warning)} />
+  const blocked = startBlocked(db, w)
+  const tainted = detail.accesses.some((a) => a.integrity === "TAINTED")
+  const confidential = detail.accesses.some((a) => wasRead(a) && a.confidentiality === "PRIVATE")
+  const earlierAccess = s.mode === "plan" && detail.accesses.some((a) => !wasRead(a))
+  const notWaiting = summarizing
+    ? "Available once the earlier conversation has been summarized."
+    : s.isScheduled
+      ? "Not available for scheduled runs: they work on their own."
+      : isTerminal(s)
+        ? "This session has ended."
+        : "Available when the agent is waiting for you."
+  const act = (task: () => Result<unknown> | Promise<Result<unknown>>, done: string) => run(async () => void toastResult(await task(), done))
+  const summarize = async () => {
+    setSummarizing(true)
+    toastResult(await compactContext(s.id), "Earlier conversation summarized")
+    setSummarizing(false)
   }
-
-  const liveText =
-    s.status === "running"
-      ? "hortus is working"
-      : s.status === "awaiting_approval"
-        ? "hortus needs your approval"
+  const stop = () => act(() => interruptTurn(s.id), "Stopped")
+  const reload = () => toastResult(reloadSessionContext(s.id), "Instructions and skills reloaded")
+  const returned = detail.pendingMessages.filter((m) => m.returned)
+  const returnedKey = returned.map((m) => m.id).join()
+  const taking = React.useRef(new Set<ID>())
+  const takeReturned = React.useEffectEvent(() => {
+    const taken = []
+    for (const m of returned.filter((m) => m.userId === me.id && !taking.current.has(m.id))) {
+      taking.current.add(m.id)
+      const r = takePendingMessage(s.id, m.id)
+      if (r.ok) taken.push(r.value)
+      else taking.current.delete(m.id)
+    }
+    if (!taken.length) return
+    composer.current?.restore(
+      taken.map((m) => m.text).join("\n\n"),
+      taken.flatMap((m) => m.attachmentIds),
+    )
+    toast.message(
+      taken.length === 1
+        ? "The agent stopped before reading your waiting message, so it's back in the message box."
+        : "The agent stopped before reading your waiting messages, so they're back in the message box.",
+    )
+  })
+  React.useEffect(() => {
+    if (returnedKey) takeReturned()
+  }, [returnedKey])
+  const editPending = (m: PendingMessage) => {
+    const r = takePendingMessage(s.id, m.id)
+    if (r.ok) composer.current?.restore(r.value.text, r.value.attachmentIds)
+    else toast.error(r.error)
+  }
+  const removePending = (m: PendingMessage) => {
+    if (waiting || working) composer.current?.focus()
+    else scroller.current?.focus()
+    const r = takePendingMessage(s.id, m.id)
+    if (!r.ok) return void toast.error(r.error)
+    for (const id of r.value.attachmentIds) deleteUpload(id)
+  }
+  const rollback = async () => {
+    const confirmed = await confirm({
+      title: "Go back to Plan mode?",
+      description:
+        "The agent can only read and research again. Credentials and connectors are taken away from the session, and the agent forgets its work in Execution. Files it already changed are kept.",
+      confirmText: "Back to Plan mode",
+    })
+    if (confirmed) await act(() => rollbackToPlan(s.id), "Back in Plan mode")
+  }
+  const close = async () => {
+    const confirmed = await confirm({
+      title: "Close this session?",
+      description: "A closed session can still be read, but not continued. Files in the workspace are kept.",
+      confirmText: "Close session",
+    })
+    if (confirmed) await act(() => closeSession(s.id), "Session closed")
+  }
+  const note = summarizing
+    ? "You can reply again once the summary is ready."
+    : s.status === "awaiting_approval"
+      ? "The agent is waiting for a decision on the request above."
+      : s.isScheduled
+        ? "Scheduled runs work on their own, so you can't reply here."
         : s.status === "classifier_halted"
-          ? "The session was paused by a safety check"
-          : s.status === "waiting"
-            ? "hortus finished its turn"
-            : `Session ${STATUS_LABEL[s.status].toLowerCase()}`
-
-  const details = <SessionDetails session={s} workspace={w} act={act} drift={drift} />
+          ? "The session is paused until someone decides the safety check above."
+          : s.status === "queued"
+            ? queueText(s)
+            : s.status === "running"
+              ? "The agent is working. A message you send now waits until its current step is done."
+              : outOfBudget
+                ? "Add budget to continue."
+                : s.mode === "plan"
+                  ? "Plan mode: the agent reads and researches, then asks you to approve a plan."
+                  : "Execution mode: the agent can change files and use the internet."
 
   return (
     <>
       <TopBar
+        border
         actions={
           <>
-            <IconBtn
-              label={panel ? "Hide session details" : "Show session details"}
-              aria-pressed={panel}
-              aria-expanded={panel}
-              onClick={() => setPanel((p) => !p)}
-              side="bottom"
-            >
-              <PanelRightIcon />
-            </IconBtn>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size="icon" aria-label="Session actions">
-                  <MoreHorizontalIcon />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-56">
-                <DropdownMenuItem
-                  onSelect={() => {
-                    setTitle(s.title)
-                    setDlg("rename")
-                  }}
-                >
-                  <PencilIcon /> Rename
+            <Button variant="ghost" size="sm" onClick={() => setDetailsOpen(true)}>
+              <InfoIcon /> <span className="max-sm:sr-only">Details</span>
+            </Button>
+            <RowMenu label="Session actions">
+              <DropdownMenuItem onSelect={() => setDialog("rename")}>
+                <PencilIcon /> Rename
+              </DropdownMenuItem>
+              <WaitingItem ready={waiting} why={notWaiting} onSelect={() => void summarize()}>
+                <ScissorsIcon /> Summarize earlier conversation
+              </WaitingItem>
+              <WaitingItem ready={waiting} why={notWaiting} onSelect={reload}>
+                <RefreshCwIcon /> Reload instructions and skills
+              </WaitingItem>
+              {!addBlocked ? (
+                <DropdownMenuItem onSelect={openAdd}>
+                  <CoinsIcon /> Add budget
                 </DropdownMenuItem>
-                {!terminal && !s.isScheduled && (
-                  <DropdownMenuItem onSelect={() => setDlg("limits")}>
-                    <SlidersHorizontalIcon /> Session limits
-                  </DropdownMenuItem>
-                )}
-                {canReload && (
-                  <DropdownMenuItem onSelect={() => toastResult(reloadSessionContext(s.id), "Instructions and skills reloaded")}>
-                    <RefreshCwIcon /> Reload instructions &amp; skills
-                  </DropdownMenuItem>
-                )}
-                {s.status === "waiting" && !s.isScheduled && (
-                  <DropdownMenuItem onSelect={() => toastResult(compactContext(s.id), "Earlier conversation summarized")}>
-                    <MinimizeIcon /> Summarize earlier conversation
-                  </DropdownMenuItem>
-                )}
-                {execWaiting && (
-                  <DropdownMenuItem onSelect={() => void rollback()}>
-                    <Undo2Icon /> Return to Plan mode
-                  </DropdownMenuItem>
-                )}
-                <DropdownMenuItem asChild>
-                  <Link to={`/w/${w.id}/instructions`}>
-                    <SparklesIcon /> Instructions &amp; skills
-                  </Link>
+              ) : (
+                <UnavailableMenuItem why={addBlocked}>
+                  <CoinsIcon /> Add budget
+                </UnavailableMenuItem>
+              )}
+              {s.isScheduled || ended ? (
+                <UnavailableMenuItem why={ended ? "This session has already ended." : "A scheduled run keeps the time limit of its schedule."}>
+                  <TimerIcon /> Change time limit
+                </UnavailableMenuItem>
+              ) : (
+                <DropdownMenuItem onSelect={() => setDialog("time")}>
+                  <TimerIcon /> Change time limit
                 </DropdownMenuItem>
-                <DropdownMenuItem asChild>
-                  <Link to={`/w/${w.id}/files`}>
-                    <FolderOpenIcon /> Browse workspace files
-                  </Link>
+              )}
+              <DropdownMenuSeparator />
+              <WaitingItem ready={waiting} why={notWaiting} onSelect={() => void close()}>
+                <CircleCheckIcon /> Close session
+              </WaitingItem>
+              {isTerminal(s) ? (
+                <UnavailableMenuItem why="This session has already ended.">
+                  <BanIcon /> Abort session
+                </UnavailableMenuItem>
+              ) : (
+                <DropdownMenuItem variant="destructive" onSelect={() => void confirmAbort(s, detail.pendingMessages.length)}>
+                  <BanIcon /> {s.isScheduled ? "Abort run" : "Abort session"}
                 </DropdownMenuItem>
-                {s.isScheduled && terminal && (
-                  <DropdownMenuItem
-                    onSelect={() => {
-                      const r = followUpInPlan(s.id)
-                      if (toastResult(r)) navigate(`/w/${w.id}/s/${r.value}`)
-                    }}
-                  >
-                    <ReplyIcon /> Follow up in Plan
-                  </DropdownMenuItem>
-                )}
-                {!terminal && <DropdownMenuSeparator />}
-                {s.status === "waiting" && !s.isScheduled && (
-                  <DropdownMenuItem onSelect={() => toastResult(closeSession(s.id), "Session closed")}>
-                    <CircleCheckIcon /> Close session
-                  </DropdownMenuItem>
-                )}
-                {!terminal && (
-                  <DropdownMenuItem variant="destructive" onSelect={() => void confirmAbort(s)}>
-                    <BanIcon /> Abort session
-                  </DropdownMenuItem>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
+              )}
+            </RowMenu>
           </>
         }
       >
-        <h1 className="min-w-0 truncate text-sm font-medium">{s.title}</h1>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <ModeBadge mode={s.mode} />
-          <span className="hidden items-center gap-1.5 sm:flex">
-            {s.mode === "execution" && <GateCBadge reasons={reasons} />}
-            {s.isScheduled && (
-              <Pill icon={<CalendarClockIcon />} title="A scheduled run that works on its own. You can't reply to it, only stop it.">
-                Scheduled
-              </Pill>
-            )}
-          </span>
-          {(s.status !== "waiting" || s.capHit) && <StatusBadge status={s.status} error={s.error} compact />}
-        </div>
+        <h1 className="truncate text-sm font-medium" title={s.title}>
+          {s.title}
+        </h1>
       </TopBar>
-
-      <div className="flex min-h-0 flex-1">
-        <div className="relative flex min-w-0 flex-1 flex-col">
-          <div
-            ref={scroller}
-            className="min-h-0 flex-1 overflow-y-auto"
-            onScroll={(e) => {
-              const el = e.currentTarget
-              const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-              stick.current = bottom
-              setAtBottom(bottom)
+      <div className="flex flex-wrap items-center gap-1.5 border-b px-4 py-2 text-xs text-muted-foreground">
+        <ModeBadge mode={s.mode} />
+        <StatusBadge session={s} />
+        {s.isScheduled && <ScheduledBadge />}
+        <SafetyBadge session={s} />
+        {tainted && (
+          <Pill
+            tone="amber"
+            icon={<TriangleAlertIcon />}
+            focusable
+            title="The agent has read content written by people outside your team (web pages, uploads or chat messages), or a note it wrote itself while it could read such content. It treats that content as information only, and a person must approve a plan before it can act on it."
+          >
+            Untrusted content read
+          </Pill>
+        )}
+        {confidential && (
+          <Pill
+            tone="violet"
+            focusable
+            title="The agent has read private data from your team's data sources. What it may do with the internet is restricted from here on."
+          >
+            Private data read
+          </Pill>
+        )}
+        {earlierAccess && (
+          <Pill
+            tone="violet"
+            icon={<HistoryIcon />}
+            focusable
+            title="Earlier Execution work in this session had credentials, connectors or internal network access. Web lookups stay checked, and going back to Execution needs an approved plan."
+          >
+            Used access earlier
+          </Pill>
+        )}
+        <span className="ml-auto tabular-nums">
+          {usd(s.usageUsd)} of {usd(s.budgetUsd)} budget
+        </span>
+      </div>
+      <p role="status" aria-live="polite" className="sr-only">
+        {announcement}
+      </p>
+      <div
+        ref={scroller}
+        id="conversation"
+        role="region"
+        aria-label="Conversation"
+        tabIndex={0}
+        className="relative min-h-0 flex-1 overflow-y-auto outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+        onScroll={(e) => {
+          const el = e.currentTarget
+          pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+          setAway(!pinned.current)
+        }}
+      >
+        <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-6">
+          <Transcript
+            session={s}
+            events={detail.events}
+            approvals={detail.approvals}
+            accesses={detail.accesses}
+            waitingMessages={detail.pendingMessages.length}
+            scrollerRef={scroller}
+          />
+        </div>
+      </div>
+      <div className="relative mx-auto w-full max-w-3xl shrink-0 space-y-2 px-4 pt-1 pb-3 sm:px-6">
+        {away && (
+          <Button
+            variant="outline"
+            size="icon"
+            aria-label="Jump to the latest message"
+            className="absolute -top-11 left-1/2 -translate-x-1/2 rounded-full shadow-sm"
+            onClick={() => {
+              pinned.current = true
+              scroller.current?.scrollTo({ top: scroller.current.scrollHeight })
+              if (waiting || working) composer.current?.focus()
+              else scroller.current?.focus()
             }}
           >
-            <div className="mx-auto w-full max-w-3xl px-4 pt-4 pb-10" aria-label="Conversation" role="log" aria-live="off">
-              <Transcript session={s} approvals={approvals} />
-            </div>
-          </div>
-          <p className="sr-only" role="status" aria-live="polite">
-            {liveText}
-          </p>
-
-          <div className="relative mx-auto w-full max-w-3xl shrink-0 px-4 pb-3">
-            {!atBottom && (
-              <Button
-                variant="outline"
-                size="icon"
-                aria-label="Scroll to latest message"
-                className="absolute -top-11 left-1/2 -translate-x-1/2 rounded-full bg-background shadow-md"
-                onClick={() => {
-                  stick.current = true
-                  scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" })
-                }}
+            <ArrowDownIcon />
+          </Button>
+        )}
+        {isTerminal(s) ? (
+          <EndBar
+            icon={<MessageSquareOffIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />}
+            action={
+              s.isScheduled ? (
+                <Button size="sm" disabled={busy} onClick={() => void run(() => followUp(s))}>
+                  <SquarePenIcon /> Follow up
+                </Button>
+              ) : (
+                <Button asChild size="sm" variant="outline">
+                  <Link to={`/w/${w.id}/new`}>
+                    <SquarePenIcon /> New session
+                  </Link>
+                </Button>
+              )
+            }
+          >
+            {endedText(s)}
+            {s.isScheduled && (
+              <span className="block text-xs text-muted-foreground">
+                A follow-up starts a new Plan session that begins with a summary of this run. If you already have one open, the button takes you back to it.
+              </span>
+            )}
+          </EndBar>
+        ) : s.isScheduled ? (
+          <>
+            {banner}
+            <EndBar
+              icon={working ? <Spinner decorative className="size-4" /> : <CalendarClockIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />}
+              action={
+                s.status !== "awaiting_approval" && (
+                  <RowButton heir="conversation" size="sm" variant="outline" onClick={() => void confirmAbort(s, detail.pendingMessages.length)}>
+                    <BanIcon /> Abort run
+                  </RowButton>
+                )
+              }
+            >
+              {s.status === "queued" ? queueText(s) : note}
+            </EndBar>
+          </>
+        ) : (
+          <>
+            {outOfBudget && (
+              <Callout
+                tone="amber"
+                title="This session used up its budget"
+                action={
+                  !addBlocked && (
+                    <RowButton heir="conversation" size="sm" onClick={openAdd}>
+                      <PlusIcon /> Add budget
+                    </RowButton>
+                  )
+                }
               >
-                <ArrowDownIcon />
-              </Button>
+                Spent {usd(s.usageUsd)} of {usd(s.budgetUsd)}. {addBlocked ?? "Add budget to let the agent continue."}
+              </Callout>
             )}
-
-            {terminal ? (
-              <div className="rounded-2xl border bg-muted/30 px-4 py-3.5">
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-                  <StatusBadge status={s.status} error={s.error} />
-                  <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-                    {s.status === "done"
-                      ? s.isScheduled
-                        ? "This scheduled run finished."
-                        : "This session is closed."
-                      : s.status === "failed"
-                        ? "This run failed."
-                        : "This session was aborted."}{" "}
-                    {s.closed && <span title={fullTime(s.closed)}>{relTime(s.closed)}.</span>}
-                  </p>
-                  {s.isScheduled ? (
-                    <Button
-                      onClick={() => {
-                        const r = followUpInPlan(s.id)
-                        if (toastResult(r)) navigate(`/w/${w.id}/s/${r.value}`)
-                      }}
+            {banner}
+            {waiting && !outOfBudget && <BlockedNotice block={blocked} title="The agent can't continue right now" id="session-blocked" />}
+            {waiting && !outOfBudget && (s.mode === "execution" || isCleanPlan(s) || drift.drifted) && (
+              <div className="flex flex-wrap gap-1.5">
+                {drift.drifted && (
+                  <RowButton heir="conversation" variant="outline" size="sm" className="rounded-full" title={drift.reasons.join(" · ")} onClick={reload}>
+                    <RefreshCwIcon /> Reload instructions and skills
+                  </RowButton>
+                )}
+                {s.mode === "plan" ? (
+                  isCleanPlan(s) && (
+                    <RowButton
+                      heir="conversation"
+                      variant="outline"
+                      size="sm"
+                      className="rounded-full"
+                      disabled={!!blocked}
+                      aria-describedby={blocked ? "session-blocked" : undefined}
+                      onClick={() => setDialog("execute")}
                     >
-                      <ReplyIcon /> Follow up in Plan
+                      <PlayIcon /> Start working without a plan
+                    </RowButton>
+                  )
+                ) : (
+                  <>
+                    <Button variant="outline" size="sm" className="rounded-full" onClick={() => setDialog("access")}>
+                      <KeyRoundIcon /> Add credential or connector
                     </Button>
-                  ) : (
-                    <Button asChild variant="outline">
-                      <Link to={`/w/${w.id}`}>
-                        <SquarePenIcon /> New session
-                      </Link>
-                    </Button>
-                  )}
-                </div>
-                {s.isScheduled && (
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    Scheduled runs can't be continued. A follow-up starts a new Plan session that begins with a summary of this run.
-                  </p>
+                    <RowButton heir="conversation" variant="outline" size="sm" className="rounded-full" disabled={busy} onClick={() => void rollback()}>
+                      <Undo2Icon /> Back to Plan mode
+                    </RowButton>
+                  </>
                 )}
               </div>
-            ) : s.isScheduled ? (
-              <div className="flex flex-wrap items-center gap-3 rounded-2xl border bg-muted/30 px-4 py-3">
-                <CalendarClockIcon className="size-4 shrink-0 text-muted-foreground" />
-                <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-                  Unattended scheduled run. You can watch it here; it can't be chatted with or interrupted.
-                </p>
-                <Button variant="outline" onClick={() => void confirmAbort(s)}>
-                  <BanIcon /> Abort run
-                </Button>
-              </div>
-            ) : s.status === "queued" ? (
-              <div className="flex flex-wrap items-center gap-3 rounded-2xl border bg-muted/30 px-4 py-3" role="status">
-                <ClockIcon className="size-4 shrink-0 text-muted-foreground" />
-                <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-                  Queued — {s.queueReason ?? "waiting for a free slot"}. It starts automatically when another session finishes ({db.config.vm.max_concurrent}{" "}
-                  can run at once).
-                </p>
-                <Button variant="outline" onClick={() => toastResult(interruptTurn(s.id), "Removed from the queue")}>
-                  <XIcon /> Cancel
-                </Button>
-              </div>
-            ) : (
-              <>
-                {s.capHit && s.status === "waiting" && (
-                  <div className="mb-2">
-                    <Callout
-                      tone="amber"
-                      title={
-                        s.capHit === "budget"
-                          ? "Session budget reached"
-                          : s.capHit === "turns"
-                            ? "Turn limit reached"
-                            : s.capHit === "timeout"
-                              ? "The turn timed out"
-                              : "Daily budget exhausted"
-                      }
-                      action={
-                        s.capHit !== "daily" && s.capHit !== "timeout" ? (
-                          <Button size="sm" variant="outline" onClick={() => setDlg("extend")}>
-                            Extend
-                          </Button>
-                        ) : undefined
-                      }
-                    >
-                      {s.capHit === "daily"
-                        ? `It resets at ${resetTime()}, or an admin can raise the workspace's daily budget.`
-                        : s.capHit === "timeout"
-                          ? "Send a message to continue, or raise the per-turn timeout in Session limits."
-                          : "Extend the limit to continue this session."}
-                    </Callout>
-                  </div>
-                )}
-                {blocked && s.status === "waiting" && (
-                  <div className="mb-2">
-                    <Callout tone="amber">{blocked}</Callout>
-                  </div>
-                )}
-                {(s.status === "awaiting_approval" || s.status === "classifier_halted") && (
-                  <p className="mb-2 text-center text-xs text-muted-foreground" role="status">
-                    {s.status === "awaiting_approval"
-                      ? "Waiting for a decision on the request above."
-                      : "Paused by a safety check. Decide on the request above to continue."}
-                  </p>
-                )}
-                {s.status === "waiting" && (clean || execWaiting || (canReload && drift.drifted)) && (
-                  <div className="mb-2 flex flex-wrap items-center gap-1.5">
-                    {canReload && drift.drifted && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="rounded-full border-amber-600/35 bg-amber-500/8 text-amber-900 hover:bg-amber-500/15 dark:text-amber-200"
-                        title={drift.reasons.join(" · ")}
-                        onClick={() => toastResult(reloadSessionContext(s.id), "Instructions and skills reloaded")}
-                      >
-                        <RefreshCwIcon /> Instructions or skills changed · Reload
-                      </Button>
-                    )}
-                    {clean && (
-                      <Button variant="outline" size="sm" className="rounded-full" onClick={() => setDlg("enter")} disabled={!!blocked}>
-                        <PlayIcon /> Switch to Execution
-                      </Button>
-                    )}
-                    {execWaiting && (
-                      <>
-                        <Button variant="outline" size="sm" className="rounded-full" onClick={() => setDlg("cred")}>
-                          <KeyRoundIcon /> Add credential
-                        </Button>
-                        <Button variant="outline" size="sm" className="rounded-full" onClick={() => setDlg("mcp")}>
-                          <PlugIcon /> Add connector
-                        </Button>
-                        <Button variant="outline" size="sm" className="rounded-full" onClick={() => void rollback()}>
-                          <Undo2Icon /> Return to Plan mode
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                )}
-                <Composer
-                  workspace={w}
-                  session={s}
-                  autoFocus={s.status === "waiting"}
-                  placeholder={
-                    s.status === "running"
-                      ? "hortus is working… press Esc to stop"
-                      : s.status === "waiting"
-                        ? s.mode === "plan"
-                          ? "Reply, type / for skills, or ask for a change…"
-                          : "Reply to hortus, or type / for skills…"
-                        : "Decide on the request above to continue"
-                  }
-                  planModeHint={s.mode === "plan"}
-                  onSwitchToExecute={clean && !blocked ? () => setDlg("enter") : undefined}
-                  switchToExecuteLabel="Switch to Execution…"
-                  running={s.status === "running"}
-                  onStop={() => interruptTurn(s.id)}
-                  disabled={s.status !== "waiting" || !!blocked || (!!s.capHit && s.capHit !== "timeout")}
-                  onSubmit={send}
-                />
-                <ComposerNote>
-                  {s.mode === "plan"
-                    ? "Plan mode is read-only. Changes need an approved plan."
-                    : reasons.length
-                      ? "Execution: risky actions are safety-checked before they run."
-                      : "Execution: the agent can change files and use the internet."}
-                </ComposerNote>
-              </>
             )}
-          </div>
-        </div>
-
-        {panel && wide && (
-          <aside aria-label="Session details" className="w-80 shrink-0 overflow-y-auto border-l">
-            {details}
-          </aside>
+            {summarizing && (
+              <p role="status" className="flex items-center gap-2 px-2 text-sm text-muted-foreground">
+                <Spinner decorative className="size-3.5" /> Summarizing the earlier conversation…
+              </p>
+            )}
+            <PendingMessageList
+              messages={detail.pendingMessages.filter((m) => !m.returned)}
+              note={
+                working
+                  ? "The agent reads them when its current step is done."
+                  : s.status === "classifier_halted"
+                    ? "The agent reads them if it continues after the safety check above."
+                    : "The agent reads them if it continues after the request above is decided."
+              }
+              onEdit={waiting || working ? editPending : undefined}
+              onRemove={removePending}
+            />
+            <Composer
+              ref={composer}
+              workspace={w}
+              session={s}
+              draftKey={s.id}
+              autoFocus
+              disabled={!waiting && !working}
+              running={working}
+              onStop={() => void stop()}
+              describedBy="composer-note"
+              placeholder={waiting ? "Reply to hortus…" : working ? "Add a message for the agent…" : summarizing ? "Summarizing…" : "Waiting for a decision…"}
+              planModeHint={s.mode === "plan" && waiting}
+              onSwitchToExecute={isCleanPlan(s) && !blocked ? () => setDialog("execute") : undefined}
+              switchToExecuteLabel="Start working without a plan…"
+              onSubmit={(text, attachmentIds, skillInvocations) => {
+                pinned.current = true
+                const r = sendMessage(s.id, text, attachmentIds, skillInvocations)
+                if (!r.ok) toast.error(r.error)
+                return r.ok
+              }}
+            />
+            <ComposerNote id="composer-note">{note}</ComposerNote>
+          </>
         )}
       </div>
-
-      <Sheet open={panel && !wide} onOpenChange={setPanel}>
-        <SheetContent side="right" className="gap-0 overflow-y-auto p-0 data-[side=right]:w-[min(22rem,100vw)] data-[side=right]:sm:max-w-[22rem]">
+      <Sheet open={detailsOpen} onOpenChange={setDetailsOpen}>
+        <SheetContent className="flex w-full flex-col gap-0 p-0 sm:max-w-md">
           <SheetHeader className="border-b">
             <SheetTitle>Session details</SheetTitle>
-            <SheetDescription className="sr-only">Status, limits, access and sources read for this session.</SheetDescription>
+            <SheetDescription>Usage, access and what this session has read.</SheetDescription>
           </SheetHeader>
-          {details}
+          <SessionDetails detail={detail} workspace={w} drift={drift} onAddBudget={addBlocked ? null : openAdd} />
         </SheetContent>
       </Sheet>
+      <FormDialog className="sm:max-w-lg" open={dialog !== null} onOpenChange={(open) => !open && setDialog(null)}>
+        {dialog === "rename" && <RenameSessionForm session={s} onDone={() => setDialog(null)} />}
+        {dialog === "execute" && <EnterExecutionForm session={s} workspace={w} onDone={() => setDialog(null)} />}
+        {dialog === "access" && <AddAccessForm session={s} workspace={w} onDone={() => setDialog(null)} />}
+        {dialog === "budget" && <AddBudgetForm session={s} workspace={w} stoppedByLimit={stoppedByLimit} onDone={() => setDialog(null)} />}
+        {dialog === "time" && <TimeLimitForm session={s} workspace={w} onDone={() => setDialog(null)} />}
+      </FormDialog>
+    </>
+  )
+}
 
-      <EnterExecutionDialog open={dlg === "enter"} onOpenChange={(o) => !o && setDlg(null)} session={s} workspace={w} />
-      <AddResourceDialog kind={dlg === "cred" ? "credential" : dlg === "mcp" ? "mcp" : null} onClose={() => setDlg(null)} session={s} workspace={w} />
-      <LimitsDialog open={dlg === "limits"} onOpenChange={(o) => !o && setDlg(null)} session={s} workspace={w} />
-      <ExtendDialog open={dlg === "extend"} onOpenChange={(o) => !o && setDlg(null)} session={s} workspace={w} />
-      <Dialog open={dlg === "rename"} onOpenChange={(o) => !o && setDlg(null)}>
-        <DialogContent className="sm:max-w-md">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              renameSession(s.id, title)
-              setDlg(null)
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>Rename session</DialogTitle>
-              <DialogDescription className="sr-only">Enter a new title for this session.</DialogDescription>
-            </DialogHeader>
-            <div className="py-4">
-              <Label htmlFor="rename-session-h" className="sr-only">
-                Title
-              </Label>
-              <Input id="rename-session-h" value={title} onChange={(e) => setTitle(e.target.value)} autoFocus maxLength={120} />
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setDlg(null)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={!title.trim()}>
-                Rename
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+export function SessionPage() {
+  const db = useDb()
+  const me = useMe()
+  const { wid, sid } = useParams()
+  const w = db.workspaces.find((x) => x.id === wid)
+  const s = db.sessions.find((x) => x.id === sid && x.workspaceId === wid)
+  const approvals = db.approvals
+  const detail = React.useMemo(
+    () =>
+      s && {
+        session: s,
+        events: s.events,
+        approvals: approvals.filter((a) => a.sessionId === s.id),
+        accesses: s.accesses,
+        pendingMessages: s.pendingMessages,
+      },
+    [s, approvals],
+  )
+  if (!w || !isMember(db, me, w)) return <WorkspaceUnavailable workspace={w} />
+  if (detail) return <SessionView key={detail.session.id} detail={detail} workspace={w} />
+  return (
+    <>
+      <TopBar border>
+        <h1 className="text-sm font-medium">Session</h1>
+      </TopBar>
+      <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-8">
+        <EmptyState
+          icon={<MessageSquareOffIcon />}
+          title="Session not found"
+          description="It may have been deleted with its workspace, or the link is wrong."
+          action={
+            <Button asChild variant="outline" size="sm">
+              <Link to={`/w/${w.id}/new`}>New session</Link>
+            </Button>
+          }
+        />
+      </div>
     </>
   )
 }

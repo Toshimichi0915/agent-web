@@ -1,8 +1,11 @@
+import { CHECK_DEFAULTS } from "./checks"
 import { ago, DAY, HOUR, MIN } from "./format"
 import { sha256Hex, utf8Bytes } from "./skills"
 import type {
   Access,
   Approval,
+  CheckedKind,
+  CheckStatus,
   Db,
   EventKind,
   EventPayload,
@@ -10,6 +13,9 @@ import type {
   GitRepo,
   HortusConfig,
   Mode,
+  Schedule,
+  ScheduleCheckRun,
+  ScheduleMode,
   Session,
   SessionEvent,
   SkillTrustPin,
@@ -18,7 +24,7 @@ import type {
   Workspace,
 } from "./types"
 
-export const DB_VERSION = 19
+export const DB_VERSION = 20
 
 const f = (name: string, content: string, modifiedAgo = 2 * DAY): FsNode => ({
   name,
@@ -313,6 +319,11 @@ const apiFiles: FsNode = d("workspace", [
       "# 2026-11-18 sync backlog\n\n- 14:02 UTC queue depth alarm\n- Root cause: retry storm without jitter cap\n- Follow-up: cap backoff, add rate limit on /v1/sync\n",
       9 * DAY,
     ),
+    { name: "sync-backlog.png", type: "file", binary: true, size: 48_213, modified: ago(9 * DAY) },
+  ]),
+  d("exports", [
+    { name: "events-2026-11.csv", type: "file", size: 6_481_920, modified: ago(2 * DAY) },
+    { name: "latest.csv", type: "symlink", modified: ago(2 * DAY) },
   ]),
   f("TODO.md", "- [ ] cap retry backoff\n- [ ] rate limit /v1/sync\n- [x] bump vitest\n", 5 * HOUR),
 ])
@@ -393,7 +404,7 @@ function ws(p: Partial<Workspace> & Pick<Workspace, "id" | "name" | "ownerKind" 
   return {
     quotaMb: 10240,
     egressAllowCidrs: [],
-    alwaysEnableGateC: false,
+    alwaysEnableSafetyChecks: false,
     loadWorkspaceInstructions: true,
     customInstructions: "",
     approvalPolicy: "actor_or_admin",
@@ -403,7 +414,6 @@ function ws(p: Partial<Workspace> & Pick<Workspace, "id" | "name" | "ownerKind" 
     maxDailyUsd: 20,
     dailyUsd: 20,
     defaultSessionUsd: null,
-    defaultMaxTurns: null,
     modelPresetId: null,
     configInvalid: false,
     configInvalidReason: null,
@@ -425,7 +435,12 @@ function builder(sessionId: string, startAgo: number, startMode: Mode) {
   let t = Date.now() - startAgo
   let mode = startMode
   let call = 0
+  let check: EventPayload | null = null
   const events: SessionEvent[] = []
+  const checked = (callId: string) => {
+    if (check) push("classifier_decision", { ...check, callId }, 0.002, 800)
+    check = null
+  }
   const push = (kind: EventKind, payload: EventPayload, cost = 0, dt = 6000) => {
     t += dt
     events.push({
@@ -448,22 +463,25 @@ function builder(sessionId: string, startAgo: number, startMode: Mode) {
     tool: (name: string, args: Record<string, unknown>, output: string, extra: EventPayload = {}) => {
       const callId = `${sessionId}_c${call++}`
       push("tool_call", { callId, name, args }, 0.012, 2500)
+      checked(callId)
       push("tool_result", { callId, name, output, ...extra }, 0.006, 3500)
     },
     call: (name: string, args: Record<string, unknown>) => {
       const callId = `${sessionId}_c${call++}`
       push("tool_call", { callId, name, args }, 0.012, 2500)
+      checked(callId)
       return callId
     },
     result: (callId: string, name: string, output: string, extra: EventPayload = {}) => push("tool_result", { callId, name, output, ...extra }),
-    decision: (gate: "A" | "B" | "C", name: string, decision: "allow" | "deny", reasoning?: string, stage: 1 | 2 = decision === "deny" ? 2 : 1) =>
-      push("classifier_decision", { gate, name, decision, reasoning, stage }, 0.002, 800),
-    transition: (to: Mode, phaseReset: boolean, reason: string) => {
+    decision: (gate: "A" | "B" | "C", name: string, decision: "allow" | "deny", reasoning?: string, stage: 1 | 2 = decision === "deny" ? 2 : 1) => {
+      check = { gate, name, allowed: decision === "allow", reasoning, stage }
+    },
+    transition: (to: Mode, phaseReset: boolean, reason?: string, userId = "u_alice") => {
       const from = mode
       mode = to
-      push("mode_transition", { from, to, phaseReset, reason })
+      push("mode_transition", { from, to, phaseReset, userId, ...(reason ? { reason } : {}) })
     },
-    notice: (text: string, tag?: string) => push("system_notice", { text, tag }),
+    notice: (text: string, tag?: string, extra: EventPayload = {}) => push("system_notice", { text, tag, ...extra }),
     compaction: (summary: string, trigger: "auto" | "manual") => push("context_compaction", { summary, trigger }, 0.05),
     snapshot: (payload: EventPayload) => push("workspace_context_snapshot", payload, 0, 500),
     skill: (payload: EventPayload) => push("skill_invocation", payload, 0, 400),
@@ -493,12 +511,11 @@ function sess(p: Partial<Session> & Pick<Session, "id" | "workspaceId" | "title"
     classifierConsecutiveDenies: 0,
     classifierTotalDenies: 0,
     classifierDenyCap: 20,
-    budgetUsd: 5,
+    budgetUsd: 25,
     usageUsd: Math.round(usage * 100) / 100,
-    turns: events.filter((e) => e.kind === "assistant_msg").length,
-    maxTurns: 50,
-    maxRuntimeMin: null,
+    ownTimeLimitMin: null,
     activeRuntimeS: events.length * 9,
+    runStarted: null,
     error: null,
     created,
     updated,
@@ -506,11 +523,108 @@ function sess(p: Partial<Session> & Pick<Session, "id" | "workspaceId" | "title"
     events,
     accesses: [],
     queueReason: null,
-    capHit: null,
     vmWarm: false,
+    pendingMessages: [],
     ...p,
   }
 }
+
+function schedule(p: Partial<Schedule> & Pick<Schedule, "id" | "workspaceId" | "name" | "mode" | "prompt" | "rrule" | "dtstart" | "tzid">): Schedule {
+  return {
+    createdByUserId: null,
+    skillPath: null,
+    skillSha256: null,
+    credentialIds: [],
+    mcpServerIds: [],
+    maxRuntimeMin: 30,
+    ...CHECK_DEFAULTS,
+    checkConfig: p.checkKind === "dof" || p.checkKind === "http" || p.checkKind === "web_site" ? {} : null,
+    enabled: true,
+    revision: 1,
+    activeSessionId: null,
+    lastFireAt: null,
+    lastSkip: null,
+    consecutiveFailures: 0,
+    consecutiveCheckErrors: 0,
+    lastCheckAt: null,
+    lastCheckStatus: null,
+    lastTriggerAt: null,
+    triggersToday: 0,
+    triggeredSinceOk: false,
+    lastError: null,
+    created: ago(30 * DAY),
+    ...p,
+  }
+}
+
+let checkRunId = 0
+type SeedRun = Partial<Omit<ScheduleCheckRun, "created" | "lastSeenAt" | "repeatCount">> & {
+  status: CheckStatus
+  at: number
+  repeat?: [count: number, firstAgo: number]
+}
+
+function checkRuns(scheduleId: string, checkKind: CheckedKind, mode: ScheduleMode, runs: SeedRun[]): ScheduleCheckRun[] {
+  return runs
+    .map(({ at, repeat, ...r }) => ({
+      scheduleId,
+      checkKind,
+      mode,
+      exitCode: null,
+      signal: null,
+      error: null,
+      durationMs: 0,
+      manual: false,
+      dryRun: false,
+      confidentiality: "PUBLIC" as const,
+      output: "",
+      triggeredSessionId: null,
+      ...r,
+      repeatCount: repeat?.[0] ?? 1,
+      created: ago(repeat?.[1] || at),
+      lastSeenAt: ago(at),
+      id: 0,
+    }))
+    .reverse()
+    .map((r) => ({ ...r, id: ++checkRunId }))
+}
+
+const SMOKE_OK = `$ cd /workspace/api && npm run smoke -- --env staging
+
+> @acme/api@3.14.2 smoke
+> node scripts/smoke.js --env staging
+
+  ✓ GET /health (38 ms)
+  ✓ POST /v2/sync returns 200 (121 ms)
+  ✓ GET /v2/status (17 ms)
+
+Tests: 3 passed, 3 total`
+
+const SMOKE_FAIL = `$ cd /workspace/api && npm run smoke -- --env staging
+
+> @acme/api@3.14.2 smoke
+> node scripts/smoke.js --env staging
+
+  ✓ GET /health (41 ms)
+  ✗ POST /v2/sync returns 200 (expected 200, got 502)
+      upstream: sync-worker  retry budget exhausted after 0 attempts
+  ✓ GET /v2/status (19 ms)
+
+Tests: 1 failed, 2 passed, 3 total
+npm ERR! code 1`
+
+const STATUS_OK = `GET / → HTTP 200
+
+<!doctype html><title>Acme status</title><h1>Acme status</h1><p>All systems operational</p>`
+
+const TRIAGE_ONE = `1 new or updated item in "github-acme-api-issues" matching "crash":
+
+- acme/api#1441 (marta), 2026-12-09T08:12Z: Sync worker crash on empty payload. TypeError: Cannot read properties of undefined (reading 'items') at handleEvent (src/sync/worker.ts:4)`
+
+const TRIAGE_TWO = `2 new or updated items in "github-acme-api-issues" matching "crash":
+
+- acme/api#1432 (octo-user), 2026-12-09T05:40Z: Crash when the retry budget is 0. RangeError: Invalid array length at withRetry (src/util/retry.ts:12)
+- acme/api#1436 (ci-bot), 2026-12-09T05:58Z: Nightly e2e crashed in sync worker after 3.14.2`
 
 const acc = (
   sourceKind: Access["sourceKind"],
@@ -950,7 +1064,7 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
     )
     b.say("I'll add a small token-bucket limiter keyed by tenant and wire it into the `/v1/sync` handler. Submitting a plan.")
     b.tool("submit_plan", { credentials: ["github-push"], mcp_servers: [] }, "Plan approved by alice")
-    b.transition("execution", true, "Plan approved")
+    b.transition("execution", true)
     b.snapshot({ ...W_API_SNAPSHOT, snapshotTrigger: "phase_reset" })
     b.user("/deploy-staging check readiness before push")
     b.skill({
@@ -1199,9 +1313,10 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
           credentialIds: [],
           mcpServerIds: [],
           rrule: "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0",
-          dtstart: "2026-12-07T09:00",
+          dtstart: "2026-12-07T09:00:00",
           tzid: "Asia/Tokyo",
           maxRuntimeMin: 20,
+          ...CHECK_DEFAULTS,
         },
         gateB: [{ severity: "info", text: "Schedule prompt matches the user's request. Plan-mode schedules don't use credentials." }],
       },
@@ -1365,7 +1480,7 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
     b.tool("Edit", { path: "/workspace/web-dashboard/src/__tests__/Chart.test.tsx", old_string: "jest.mock(", new_string: "vi.mock(" }, "Edited 1 file")
     b.call("Bash", { command: "cd /workspace/web-dashboard && npx vitest run" })
     b.result("s_budget_c3", "Bash", "interrupted", { synthetic: true, isError: true })
-    b.notice("Session budget reached ($5.00). The turn was paused. Extend the budget to continue.", "budget")
+    b.notice("This session has used up its budget. Add budget to continue.", "budget", { limit: "budget_usd" })
     sessions.push(
       sess(
         {
@@ -1376,9 +1491,8 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
           mode: "execution",
           status: "waiting",
           workspaceRead: true,
+          budgetUsd: 5,
           usageUsd: 5.02,
-          capHit: "budget",
-          turns: 14,
         },
         b,
       ),
@@ -1433,8 +1547,8 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
           status: "running",
           workspaceRead: true,
           approvedCredentialIds: ["c_gh_push"],
-          maxRuntimeMin: 30,
           vmWarm: true,
+          runStarted: ago(6 * MIN),
         },
         b,
       ),
@@ -1483,8 +1597,102 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
           mode: "execution",
           status: "done",
           approvedCredentialIds: ["c_gh_push"],
-          maxRuntimeMin: 30,
           closed: ago(26 * HOUR - 4 * MIN),
+        },
+        b,
+      ),
+    )
+  }
+
+  // 11b — run started by a failed command check
+  {
+    const b = builder("s_sched_check", 5 * HOUR, "execution")
+    b.snapshot({
+      ...W_API_SNAPSHOT,
+      actorUserId: null,
+      userCustomInstructions: "",
+      personalSkillCatalogHash: sha256Hex(""),
+      availableSkills: W_API_SNAPSHOT.availableSkills!.filter((s) => s.source === "workspace"),
+    })
+    b.notice(SMOKE_FAIL, undefined, {
+      check: { scheduleId: "sch_smoke", scheduleName: "Staging smoke test", checkKind: "command", result: "exit code 1", durationMs: 5230 },
+    })
+    b.decision("C", "Bash", "allow")
+    b.tool("Bash", { command: "cd /workspace/api && git log --oneline -5 -- src/sync" }, "a41f09c fix(sync): allow retry budget of 0\n9c2e1d0 chore: bump zod")
+    b.decision("C", "Bash", "allow")
+    b.tool(
+      "Bash",
+      { command: "cd /workspace/api && git checkout -b fix/smoke-2026-12-09 && npm test -- sync" },
+      " ✗ withRetry with retries: 0 calls fn once (got 0 calls)",
+    )
+    b.decision("C", "Bash", "allow")
+    b.tool(
+      "Bash",
+      { command: "cd /workspace/api && npm run smoke -- --env local && git commit -am 'fix(sync): run once when retries is 0' && git push -u origin HEAD" },
+      "Tests: 3 passed, 3 total\n * [new branch]      HEAD -> fix/smoke-2026-12-09",
+    )
+    b.say(
+      "`POST /v2/sync` failed because `withRetry` skipped the call entirely when `retries` is 0 (commit a41f09c). I fixed the loop so it always runs once, the smoke test passes locally, and the fix is on branch `fix/smoke-2026-12-09`. Nothing was deployed.",
+    )
+    sessions.push(
+      sess(
+        {
+          id: "s_sched_check",
+          workspaceId: "w_api",
+          title: "Staging smoke test",
+          initiatorUserId: null,
+          currentActorUserId: null,
+          isScheduled: true,
+          scheduleId: "sch_smoke",
+          schedulePrompt:
+            "The staging smoke test failed. Find out which endpoint broke and why, fix it on a branch `fix/smoke-<date>`, run the smoke test again, and push the branch. Don't deploy.",
+          entryMode: "direct_execution",
+          mode: "execution",
+          status: "done",
+          workspaceRead: true,
+          approvedCredentialIds: ["c_gh_push"],
+          ownTimeLimitMin: 30,
+          accesses: [acc("schedule_check", "Staging smoke test", "PRIVATE", "TAINTED")],
+          closed: ago(5 * HOUR - 9 * MIN),
+        },
+        b,
+      ),
+    )
+  }
+
+  // 11c — plan run started by new items in a data source
+  {
+    const b = builder("s_sched_triage", 2 * HOUR, "plan")
+    b.snapshot({
+      ...W_API_SNAPSHOT,
+      actorUserId: null,
+      userCustomInstructions: "",
+      personalSkillCatalogHash: sha256Hex(""),
+      availableSkills: W_API_SNAPSHOT.availableSkills!.filter((s) => s.source === "workspace"),
+    })
+    b.notice(TRIAGE_TWO, undefined, {
+      check: { scheduleId: "sch_triage", scheduleName: "Triage new crash reports", checkKind: "dof", result: "2 new items", durationMs: 21 },
+    })
+    b.tool("dof_search", { q: "retry budget crash", dof_id: "github-acme-api-issues" }, "3 matches: #1432, #1290 (closed), #1311 (closed)")
+    b.say(
+      "**#1432** duplicates the closed **#1290**: `withRetry` builds an array of `retries` length and fails on 0. Suggested labels: `bug`, `sync`, owner: platform on-call.\n\n**#1436** is the same crash seen in the nightly e2e run; link it to #1432.\n\nNo changes were made: this run only reads.",
+    )
+    sessions.push(
+      sess(
+        {
+          id: "s_sched_triage",
+          workspaceId: "w_api",
+          title: "Triage new crash reports",
+          initiatorUserId: null,
+          currentActorUserId: null,
+          isScheduled: true,
+          scheduleId: "sch_triage",
+          schedulePrompt:
+            "Triage the new issues the check found: find duplicates, guess the cause from the stack traces, and propose labels and an owner for each.",
+          status: "done",
+          ownTimeLimitMin: 20,
+          accesses: [acc("schedule_check", "Triage new crash reports", "PUBLIC", "TAINTED"), acc("dof", "github-acme-api-issues", "PUBLIC", "TAINTED")],
+          closed: ago(2 * HOUR - 6 * MIN),
         },
         b,
       ),
@@ -1496,7 +1704,7 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
     const b = builder("s_sched_fail", 3 * DAY, "plan")
     b.tool("dof_search", { q: "postmortem", dof_id: "incident-postmortems" }, "0 matches")
     b.tool("dof_search", { q: "incident", dof_id: "slack-eng-platform" }, "148 matches in slack-eng-platform (showing 20)…")
-    b.notice("This run reached its 20-minute limit and was stopped.", "timeout")
+    b.notice("The time limit was reached, so the run was stopped.", "timeout")
     sessions.push(
       sess(
         {
@@ -1509,8 +1717,7 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
           scheduleId: "sch_digest",
           schedulePrompt: "Summarize last week's incident postmortems into a short digest.",
           status: "failed",
-          error: "max_runtime_exceeded",
-          maxRuntimeMin: 20,
+          error: "max_runtime",
           accesses: [acc("dof", "slack-eng-platform", "PRIVATE", "TAINTED", true)],
           closed: ago(3 * DAY - 20 * MIN),
         },
@@ -1726,9 +1933,20 @@ export const DEFAULT_CONFIG: HortusConfig = {
       sysAdminOnly: false,
       updated: ago(30 * DAY),
       models: {
-        agent: { provider: "anthropic", model: "claude-opus-5-5", effort: "high" },
-        classifier_stage1: { provider: "anthropic", model: "claude-haiku-5-5", reasoning: false, max_tokens: 8 },
-        classifier_stage2: { provider: "anthropic", model: "claude-sonnet-5-5", reasoning: true },
+        agent: { provider: "anthropic", model: "claude-opus-5-5", effort: "high", usd_per_mtok: { input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5 } },
+        classifier_stage1: {
+          provider: "anthropic",
+          model: "claude-haiku-5-5",
+          reasoning: false,
+          max_tokens: 8,
+          usd_per_mtok: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
+        },
+        classifier_stage2: {
+          provider: "anthropic",
+          model: "claude-sonnet-5-5",
+          reasoning: true,
+          usd_per_mtok: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
+        },
         pi_detector: { provider: "openrouter", model: "qwen/qwen3-30b-a3b", reasoning: false, max_tokens: 16, usd_per_mtok: { input: 0.08, output: 0.28 } },
       },
     },
@@ -1739,9 +1957,20 @@ export const DEFAULT_CONFIG: HortusConfig = {
       sysAdminOnly: false,
       updated: ago(12 * DAY),
       models: {
-        agent: { provider: "anthropic", model: "claude-sonnet-5-5", effort: "medium" },
-        classifier_stage1: { provider: "anthropic", model: "claude-haiku-5-5", reasoning: false, max_tokens: 8 },
-        classifier_stage2: { provider: "anthropic", model: "claude-haiku-5-5", reasoning: true },
+        agent: { provider: "anthropic", model: "claude-sonnet-5-5", effort: "medium", usd_per_mtok: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 } },
+        classifier_stage1: {
+          provider: "anthropic",
+          model: "claude-haiku-5-5",
+          reasoning: false,
+          max_tokens: 8,
+          usd_per_mtok: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
+        },
+        classifier_stage2: {
+          provider: "anthropic",
+          model: "claude-haiku-5-5",
+          reasoning: true,
+          usd_per_mtok: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
+        },
         pi_detector: { provider: "openrouter", model: "qwen/qwen3-30b-a3b", reasoning: false, max_tokens: 16, usd_per_mtok: { input: 0.08, output: 0.28 } },
       },
     },
@@ -1782,11 +2011,11 @@ export const DEFAULT_CONFIG: HortusConfig = {
   limits: {
     global_daily_usd: 100,
     default_workspace_daily_usd: 20,
-    default_session_usd: 5,
-    default_max_turns: 50,
-    default_plan_timeout_min: 15,
-    default_execution_timeout_min: 30,
+    default_session_usd: 25,
+    default_plan_timeout_min: 60,
+    default_execution_timeout_min: 120,
     min_schedule_interval_min: 5,
+    min_check_interval_min: 1,
     inactive_session_close_days: 7,
     max_personal_workspaces_per_user: 5,
   },
@@ -1862,7 +2091,7 @@ export function seedDb(): Db {
       name: "infra-runbooks",
       ownerKind: "group",
       ownerId: "g_platform",
-      alwaysEnableGateC: true,
+      alwaysEnableSafetyChecks: true,
       loadWorkspaceInstructions: false,
       customInstructions: "Read-only triage only unless explicitly approved by an on-call admin.",
       egressAllowCidrs: [{ cidr: "10.20.30.0/24", ports: [443, 22] }],
@@ -1985,7 +2214,7 @@ export function seedDb(): Db {
         lastUse: ago(4 * MIN),
       },
     ],
-    lastAuthAt: {},
+    lastAuthAt: { u_alice: new Date().toISOString() },
     sshSandboxes: [
       { workspaceId: "w_api", userId: "u_alice", keyIds: ["sk_1"], remoteIp: "203.0.113.24", connections: 3, connectedAt: ago(25 * MIN), idleSince: null },
       {
@@ -2097,6 +2326,7 @@ export function seedDb(): Db {
       { workspaceId: "w_api", status: "running", error: null, since: ago(2 * DAY) },
       { workspaceId: "w_growth", status: "stopped", error: null, since: ago(2 * DAY) },
     ],
+    loginVms: [],
     enrollCodes: [
       { id: "9f2c41ab", role: "member", createdBy: "u_alice", expiresAt: ago(-2 * DAY), created: ago(DAY) },
       { id: "17e0b3d5", role: "member", createdBy: "u_alice", expiresAt: ago(3 * DAY), created: ago(10 * DAY) },
@@ -2132,9 +2362,12 @@ export function seedDb(): Db {
       { id: "g_security", name: "security", created: ago(20 * DAY), members: [{ userId: "u_erin", isAdmin: true }] },
     ],
     llmProviders: [
-      { name: "anthropic", kind: "llm", api: "anthropic", baseUrl: null, updated: ago(30 * DAY) },
-      { name: "openrouter", kind: "llm", api: "openai_chat", baseUrl: "https://openrouter.ai/api/v1", updated: ago(6 * DAY) },
-      { name: "search:brave", kind: "search", api: null, baseUrl: null, updated: ago(30 * DAY) },
+      { name: "anthropic", kind: "llm", api: "anthropic", baseUrl: null, hasKey: true, updated: ago(30 * DAY) },
+      { name: "openrouter", kind: "llm", api: "openai_chat", baseUrl: "https://openrouter.ai/api/v1", hasKey: true, updated: ago(6 * DAY) },
+      { name: "lab-gpu", kind: "llm", api: null, baseUrl: "http://10.20.30.40:8000/v1", hasKey: true, updated: ago(45 * DAY) },
+      { name: "search:brave", kind: "search", api: null, baseUrl: null, hasKey: true, readPages: false, options: {}, updated: ago(30 * DAY) },
+      { name: "search:exa", kind: "search", api: null, baseUrl: null, hasKey: true, readPages: true, options: {}, updated: ago(9 * DAY) },
+      { name: "search:duckduckgo", kind: "search", api: null, baseUrl: null, hasKey: false, readPages: false, options: {}, updated: ago(9 * DAY) },
     ],
     integrations: [
       {
@@ -2214,6 +2447,7 @@ export function seedDb(): Db {
         sourceConfig: '{\n  "repo": "acme/api",\n  "include": ["issues", "pulls"]\n}',
         tokenHint: null,
         lastSync: ago(11 * MIN),
+        syncError: "GitHub answered 403: the app is not installed on acme/api any more. Reinstall it, then sync again.",
         docCount: 2307,
         acl: [],
         created: ago(90 * DAY),
@@ -2486,10 +2720,10 @@ export function seedDb(): Db {
       },
     ],
     schedules: [
-      {
+      schedule({
         id: "sch_audit",
         workspaceId: "w_api",
-        createdBy: "u_bob",
+        createdByUserId: "u_bob",
         name: "Nightly dependency audit",
         mode: "execution",
         prompt:
@@ -2497,81 +2731,271 @@ export function seedDb(): Db {
         skillPath: "api/.claude/commands/check-api.md",
         skillSha256: sha256Hex(CMD_CHECK_API_MD),
         credentialIds: ["c_gh_push"],
-        mcpServerIds: [],
         rrule: "FREQ=DAILY;BYHOUR=2;BYMINUTE=0",
-        dtstart: "2026-10-01T02:00",
+        dtstart: "2026-10-01T02:00:00",
         tzid: "Asia/Tokyo",
         maxRuntimeMin: 30,
-        enabled: true,
         activeSessionId: "s_sched_run",
         lastFireAt: ago(6 * MIN),
-        lastError: null,
         created: ago(60 * DAY),
-      },
-      {
+      }),
+      schedule({
         id: "sch_digest",
         workspaceId: "w_api",
-        createdBy: "u_alice",
+        createdByUserId: "u_alice",
         name: "Weekly incident digest",
         mode: "plan",
         prompt: "Summarize last week's incident postmortems into a short digest.",
-        skillPath: null,
-        skillSha256: null,
-        credentialIds: [],
-        mcpServerIds: [],
         rrule: "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0",
-        dtstart: "2026-10-05T09:00",
+        dtstart: "2026-10-05T09:00:00",
         tzid: "Asia/Tokyo",
         maxRuntimeMin: 20,
-        enabled: true,
-        activeSessionId: null,
         lastFireAt: ago(3 * DAY),
-        lastError: null,
         created: ago(58 * DAY),
-      },
-      {
+      }),
+      schedule({
         id: "sch_migrate_check",
         workspaceId: "w_api",
-        createdBy: "u_bob",
+        createdByUserId: "u_bob",
         name: "Weekly migration dry-run",
         mode: "plan",
         prompt: "Review any pending migrations in /workspace/api and verify zero-downtime compatibility.",
         skillPath: "api/.agents/skills/db-migrate/SKILL.md",
         skillSha256: sha256Hex("older-version-of-db-migrate-skill"),
-        credentialIds: [],
-        mcpServerIds: [],
         rrule: "FREQ=WEEKLY;BYDAY=FR;BYHOUR=8;BYMINUTE=0",
-        dtstart: "2026-11-01T08:00",
+        dtstart: "2026-11-01T08:00:00",
         tzid: "Asia/Tokyo",
         maxRuntimeMin: 15,
         enabled: false,
-        activeSessionId: null,
         lastFireAt: ago(7 * DAY),
         lastError: "skill_hash_mismatch",
         created: ago(21 * DAY),
-      },
-      {
+      }),
+      schedule({
+        id: "sch_smoke",
+        workspaceId: "w_api",
+        createdByUserId: "u_alice",
+        name: "Staging smoke test",
+        mode: "execution",
+        prompt:
+          "The staging smoke test failed. Find out which endpoint broke and why, fix it on a branch `fix/smoke-<date>`, run the smoke test again, and push the branch. Don't deploy.",
+        credentialIds: ["c_gh_push"],
+        rrule: "FREQ=MINUTELY;INTERVAL=15",
+        dtstart: "2026-11-20T00:00:00",
+        tzid: "Asia/Tokyo",
+        maxRuntimeMin: 30,
+        checkKind: "command",
+        checkCommand: "npm run smoke -- --env staging",
+        checkCwd: "api",
+        checkTimeoutS: 120,
+        checkCredentialIds: ["c_aws_stg"],
+        triggerAfterFailures: 2,
+        cooldownMin: 60,
+        retriggerPolicy: "on_transition",
+        maxTriggersPerDay: 3,
+        lastFireAt: ago(5 * HOUR),
+        lastCheckAt: ago(9 * MIN),
+        lastCheckStatus: "ok",
+        lastTriggerAt: ago(5 * HOUR),
+        triggersToday: 1,
+        created: ago(19 * DAY),
+      }),
+      schedule({
+        id: "sch_status",
+        workspaceId: "w_api",
+        createdByUserId: "u_bob",
+        name: "Status page uptime",
+        mode: "script",
+        prompt: "",
+        rrule: "FREQ=MINUTELY;INTERVAL=5",
+        dtstart: "2026-11-10T00:00:00",
+        tzid: "UTC",
+        checkKind: "web_site",
+        checkWebSiteId: "web_status",
+        checkConfig: { path: "/", expectStatus: [200, 299], expectSubstring: "operational" },
+        checkTimeoutS: 10,
+        triggerAfterFailures: 3,
+        cooldownMin: 0,
+        retriggerPolicy: "on_transition",
+        maxTriggersPerDay: 5,
+        lastCheckAt: ago(3 * MIN),
+        lastCheckStatus: "ok",
+        lastTriggerAt: ago(27 * HOUR),
+        triggersToday: 1,
+        created: ago(29 * DAY),
+      }),
+      schedule({
+        id: "sch_triage",
+        workspaceId: "w_api",
+        createdByUserId: "u_alice",
+        name: "Triage new crash reports",
+        mode: "plan",
+        prompt: "Triage the new issues the check found: find duplicates, guess the cause from the stack traces, and propose labels and an owner for each.",
+        rrule: "FREQ=MINUTELY;INTERVAL=30",
+        dtstart: "2026-11-15T00:00:00",
+        tzid: "Asia/Tokyo",
+        maxRuntimeMin: 20,
+        checkKind: "dof",
+        checkDofId: "d_gh_issues",
+        checkConfig: { query: "crash" },
+        cooldownMin: 30,
+        maxTriggersPerDay: 10,
+        lastFireAt: ago(2 * HOUR),
+        lastCheckAt: ago(14 * MIN),
+        lastCheckStatus: "suppressed_cooldown",
+        lastTriggerAt: ago(2 * HOUR),
+        triggersToday: 2,
+        consecutiveFailures: 1,
+        created: ago(24 * DAY),
+      }),
+      schedule({
+        id: "sch_billing",
+        workspaceId: "w_api",
+        createdByUserId: "u_bob",
+        name: "Billing service health",
+        mode: "script",
+        prompt: "",
+        rrule: "FREQ=MINUTELY;INTERVAL=10",
+        dtstart: "2026-12-01T00:00:00",
+        tzid: "Asia/Tokyo",
+        checkKind: "http",
+        checkConfig: { url: "https://billing.acme.internal/healthz", method: "GET", expectStatus: [200, 299] },
+        checkTimeoutS: 15,
+        maxTriggersPerDay: 5,
+        lastCheckAt: ago(6 * MIN),
+        lastCheckStatus: "check_error",
+        consecutiveCheckErrors: 4,
+        created: ago(8 * DAY),
+      }),
+      schedule({
         id: "sch_probe",
         workspaceId: "w_api",
-        createdBy: "u_alice",
+        createdByUserId: "u_alice",
         name: "Staging health probe",
         mode: "execution",
-        prompt: "Curl the staging health endpoint and append the latency to notes/health.csv.",
+        prompt:
+          "Staging stopped answering its health check. Look at the latest deploy and the logs, and redeploy the last good build if the new one is broken.",
         skillPath: "api/.claude/skills/deploy-staging/SKILL.md",
-        skillSha256: null,
-        credentialIds: [],
-        mcpServerIds: [],
-        rrule: "FREQ=HOURLY;INTERVAL=6",
-        dtstart: "2026-11-01T00:00",
+        credentialIds: ["c_aws_stg"],
+        rrule: "FREQ=MINUTELY;INTERVAL=10",
+        dtstart: "2026-11-01T00:00:00",
         tzid: "UTC",
         maxRuntimeMin: 10,
+        checkKind: "http",
+        checkConfig: { url: "https://staging.acme.dev/healthz", method: "GET", expectStatus: [200, 299], expectSubstring: '"status":"ok"' },
+        triggerAfterFailures: 3,
+        cooldownMin: 60,
+        retriggerPolicy: "on_transition",
+        maxTriggersPerDay: 4,
         enabled: false,
-        activeSessionId: null,
-        lastFireAt: ago(12 * DAY),
-        lastError: null,
+        lastCheckAt: ago(12 * DAY),
+        lastCheckStatus: "ok",
         created: ago(32 * DAY),
-      },
+      }),
     ],
+    scheduleCheckRuns: [
+      ...checkRuns("sch_smoke", "command", "execution", [
+        { status: "ok", at: 9 * MIN, exitCode: 0, durationMs: 4210, output: SMOKE_OK, confidentiality: "PRIVATE" },
+        { status: "ok", at: 24 * MIN, exitCode: 0, durationMs: 3980, output: SMOKE_OK, confidentiality: "PRIVATE" },
+        { status: "ok", at: 39 * MIN, exitCode: 0, durationMs: 4402, output: SMOKE_OK, confidentiality: "PRIVATE" },
+        { status: "ok", at: 3 * HOUR, exitCode: 0, durationMs: 4120, output: SMOKE_OK, confidentiality: "PRIVATE", manual: true },
+        {
+          status: "triggered",
+          at: 5 * HOUR,
+          exitCode: 1,
+          durationMs: 5230,
+          output: SMOKE_FAIL,
+          confidentiality: "PRIVATE",
+          triggeredSessionId: "s_sched_check",
+        },
+        { status: "suppressed_threshold", at: 5 * HOUR + 15 * MIN, exitCode: 1, durationMs: 5104, output: SMOKE_FAIL, confidentiality: "PRIVATE" },
+        { status: "ok", at: 5 * HOUR + 30 * MIN, exitCode: 0, durationMs: 4013, output: SMOKE_OK, confidentiality: "PRIVATE" },
+        {
+          status: "check_error",
+          at: 26 * HOUR,
+          error: "The check ran longer than 120 seconds and was stopped.",
+          durationMs: 120000,
+          output:
+            "$ cd /workspace/api && npm run smoke -- --env staging\n\n> @acme/api@3.14.2 smoke\n> node scripts/smoke.js --env staging\n\nwaiting for https://staging.acme.dev …",
+          confidentiality: "PRIVATE",
+        },
+        { status: "suppressed_paused", at: 30 * HOUR, repeat: [4, 30 * HOUR + 45 * MIN] },
+        { status: "failed", at: 2 * DAY, exitCode: 1, durationMs: 4880, output: SMOKE_FAIL, confidentiality: "PRIVATE", manual: true, dryRun: true },
+      ]),
+      ...checkRuns("sch_status", "web_site", "script", [
+        { status: "ok", at: 3 * MIN, exitCode: 200, durationMs: 14, output: STATUS_OK },
+        { status: "triggered", at: 27 * HOUR, exitCode: 502, durationMs: 9, error: "The web app answered 502.", output: "GET / → HTTP 502\n\nBad Gateway" },
+        {
+          status: "suppressed_threshold",
+          at: 27 * HOUR + 5 * MIN,
+          exitCode: 502,
+          durationMs: 11,
+          error: "The web app answered 502.",
+          output: "GET / → HTTP 502\n\nBad Gateway",
+        },
+        {
+          status: "suppressed_threshold",
+          at: 27 * HOUR + 10 * MIN,
+          exitCode: null,
+          durationMs: 6,
+          error: "The web app is not accepting connections.",
+          output: "The web app is not accepting connections.",
+        },
+      ]),
+      ...checkRuns("sch_triage", "dof", "plan", [
+        { status: "suppressed_cooldown", at: 14 * MIN, exitCode: 1, durationMs: 18, output: TRIAGE_ONE, confidentiality: "PUBLIC" },
+        { status: "ok", at: 44 * MIN, exitCode: 0, durationMs: 12, output: 'No new or updated items in "github-acme-api-issues" matching "crash".' },
+        { status: "suppressed_overlap", at: 117 * MIN },
+        { status: "triggered", at: 2 * HOUR, exitCode: 2, durationMs: 21, output: TRIAGE_TWO, triggeredSessionId: "s_sched_triage" },
+        {
+          status: "ok",
+          at: 2 * HOUR + 30 * MIN,
+          exitCode: 0,
+          durationMs: 9,
+          output: 'No new or updated items in "github-acme-api-issues" matching "crash".',
+        },
+      ]),
+      ...checkRuns("sch_billing", "http", "script", [
+        {
+          status: "check_error",
+          at: 6 * MIN,
+          durationMs: 3,
+          error: "Connections to billing.acme.internal are blocked by this workspace's network rules.",
+          confidentiality: "PRIVATE",
+        },
+        {
+          status: "check_error",
+          at: 16 * MIN,
+          durationMs: 2,
+          error: "Connections to billing.acme.internal are blocked by this workspace's network rules.",
+          confidentiality: "PRIVATE",
+        },
+        {
+          status: "check_error",
+          at: 26 * MIN,
+          durationMs: 4,
+          error: "Connections to billing.acme.internal are blocked by this workspace's network rules.",
+          confidentiality: "PRIVATE",
+        },
+        {
+          status: "check_error",
+          at: 36 * MIN,
+          durationMs: 3,
+          error: "Connections to billing.acme.internal are blocked by this workspace's network rules.",
+          confidentiality: "PRIVATE",
+        },
+      ]),
+      ...checkRuns("sch_probe", "http", "execution", [
+        {
+          status: "ok",
+          at: 12 * DAY,
+          exitCode: 200,
+          durationMs: 212,
+          output: 'GET https://staging.acme.dev/healthz → HTTP 200\n\n{"status":"ok","version":"3.14.1","db":"ok"}',
+        },
+      ]),
+    ],
+    checkSandboxes: [{ workspaceId: "w_api", status: "running", since: ago(3 * HOUR), lastUsedAt: ago(9 * MIN), runningChecks: 0, scheduleIds: ["sch_smoke"] }],
     sessions,
     approvals,
     notifications: [
@@ -2760,9 +3184,11 @@ export function seedDb(): Db {
           "session_failed",
           "budget_or_timeout_reached",
           "quota_exceeded",
-          "schedule_skill_changed",
           "web_site_crashed",
           "web_vm_stopped",
+          "schedule_check_failed",
+          "schedule_check_error",
+          "schedule_skill_changed",
         ],
         enabled: true,
       },

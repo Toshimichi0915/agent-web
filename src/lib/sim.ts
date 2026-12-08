@@ -5,18 +5,36 @@ import type { Draft } from "immer"
 import {
   abortSessionDraft,
   createSiteFromApproval,
+  insertScheduleDraft,
   markSiteRestartedDraft,
   notify,
   pushEvent,
+  recordCheckRunDraft,
   resumeWebSandboxes,
+  simulateScheduleSkillCheck,
   validateSchedule,
   validateSiteSpec,
   voidPendingApprovals,
   webAdmission,
   type Result,
 } from "./actions"
+import { CHECK_DEFAULTS, runResult, triggersToday } from "./checks"
 import { errorText, nowIso, resetTime, truncate, uid } from "./format"
-import { dailyHeadroom, eligibleApprovers, envCollisions, gateCActive, isMember, isTerminal, isWorkspaceAdmin, userName, workspaceAdmins } from "./perms"
+import {
+  blpOk,
+  dailyHeadroom,
+  dailyUsage,
+  eligibleApprovers,
+  envCollisions,
+  gateCActive,
+  isMember,
+  isTerminal,
+  isWorkspaceAdmin,
+  unavailableAccess,
+  userName,
+  workspaceAdmins,
+} from "./perms"
+import { budgetAddableToday, isWorking, sessionTimeLimit } from "./sessions"
 import {
   ancestorInstructionsFor,
   buildContextSnapshotPayload,
@@ -28,25 +46,33 @@ import {
   type ResolvedSkillInvocation,
 } from "./skills"
 import { diskUsedMb } from "./ssh"
-import { getDb, getMe, mutate, setActivity, setStream, useStream } from "./store"
-import type {
-  Access,
-  ApprovalKind,
-  ApprovalPayload,
-  Credential,
-  Db,
-  EventPayload,
-  EventType,
-  ID,
-  McpServer,
-  ScheduleSpec,
-  Session,
-  SkillInvocationInput,
-  User,
-  WebSiteSpec,
-  Workspace,
+import { getDb, getMe, mutate } from "./store"
+import {
+  MAX_TIME_LIMIT_MIN,
+  type Access,
+  type ApprovalKind,
+  type ApprovalPayload,
+  type CheckConfig,
+  type CheckStatus,
+  type Confidentiality,
+  type Credential,
+  type Db,
+  type EventPayload,
+  type EventType,
+  type ID,
+  type McpServer,
+  type PendingMessage,
+  type Schedule,
+  type ScheduleCheckRun,
+  type ScheduleSpec,
+  type Session,
+  type SkillInvocationInput,
+  type User,
+  type WebSiteSpec,
+  type Workspace,
 } from "./types"
 import { SITE_STATE_LABEL, sitesOf, siteState, siteUrl, webHostingOn, webSandboxOf } from "./web"
+import { checkStatusText } from "./wording"
 
 type D = Draft<Db>
 type Step =
@@ -94,64 +120,63 @@ function upsertAccess(s: Draft<Session>, a: Omit<Access, "firstSeen">) {
   cur.piFlagged = cur.piFlagged || a.piFlagged
 }
 
-function activityLabel(name: string, args: Record<string, unknown>): string {
-  const target = (args.command ?? args.path ?? args.url ?? args.q ?? args.pattern ?? args.query ?? args.site ?? args.name ?? "") as string
-  const verb: Record<string, string> = {
-    Bash: "Running",
-    Read: "Reading",
-    Grep: "Searching",
-    Glob: "Listing",
-    LS: "Listing",
-    Edit: "Editing",
-    Write: "Writing",
-    web_search: "Searching the web for",
-    web_fetch: "Fetching",
-    dof_search: "Searching data sources for",
-    dof_read: "Reading",
-    dof_list: "Listing data sources",
-    web_list: "Listing web apps",
-    web_logs: "Reading logs of",
-    web_restart: "Restarting web app",
-    personal_skill_read: "Loading personal skill",
-  }
-  return `${verb[name] ?? `Calling ${name}`} ${truncate(String(target), 60)}`.trim()
+type Cap = "paused" | "global_daily_usd" | "workspace_daily_usd" | "budget_usd"
+
+const CAP_TEXT: Record<Cap, string> = {
+  paused: "hortus is paused by a System Admin. Nothing can start until it is resumed.",
+  global_daily_usd: `Today's spending limit for this server has been reached. It resets at ${resetTime()}, or a System Admin can raise it.`,
+  workspace_daily_usd: `Today's spending limit for this workspace has been reached. It resets at ${resetTime()}, or it can be raised in the workspace's Budgets & limits settings.`,
+  budget_usd: "This session has used up its budget. Add budget to continue.",
 }
 
-function capReached(db: Db, s: Session): "budget" | "turns" | "daily" | null {
+const TIME_LIMIT =
+  "The time limit was reached, so the agent was stopped. Send a message to let it continue, or give the session more time with Change time limit in the Session actions menu."
+
+function capReached(db: Db, s: Session): Cap | null {
   const w = db.workspaces.find((x) => x.id === s.workspaceId)
-  if (s.usageUsd >= s.budgetUsd) return "budget"
-  if (s.turns >= s.maxTurns) return "turns"
-  if (w && dailyHeadroom(db, w) <= 0) return "daily"
-  return null
+  if (db.paused) return "paused"
+  if (dailyUsage(db, "global") >= db.config.limits.global_daily_usd) return "global_daily_usd"
+  if (w && dailyHeadroom(db, w) <= 0) return "workspace_daily_usd"
+  return s.usageUsd >= s.budgetUsd ? "budget_usd" : null
 }
 
-function pauseForCap(sid: ID, cap: "budget" | "turns" | "daily") {
+function endRun(s: Draft<Session>) {
+  if (s.runStarted) s.activeRuntimeS += Math.round((Date.now() - Date.parse(s.runStarted)) / 1000)
+  s.runStarted = null
+}
+
+function toWaiting(s: Draft<Session>) {
+  endRun(s)
+  s.status = "waiting"
+  s.queueReason = null
+  s.updated = nowIso()
+  for (const m of s.pendingMessages) m.returned = true
+}
+
+export function dropPendingDraft(db: D, s: Draft<Session>) {
+  const files = s.pendingMessages.flatMap((m) => m.attachmentIds)
+  s.pendingMessages = []
+  db.uploads = db.uploads.filter((u) => !files.includes(u.id))
+}
+
+function halt(sid: ID, error: string, notice: string) {
   withSession(sid, (db, s, w) => {
-    closeUnanswered(db, s, "interrupted")
-    const text =
-      cap === "budget"
-        ? `Session budget reached ($${s.budgetUsd.toFixed(2)}). The turn was paused. Extend the budget to continue.`
-        : cap === "turns"
-          ? `Turn limit reached (${s.maxTurns}). The turn was paused. Extend the limit to continue.`
-          : `Today's budget is used up. It resets at ${resetTime()}, or an admin can raise it.`
+    endRun(s)
     if (s.isScheduled) {
-      pushEvent(db, s, "system_notice", {
-        text: text.replace(" Extend the budget to continue.", "").replace(" Extend the limit to continue.", ""),
-        tag: "budget",
-      })
       s.status = "failed"
-      s.error = cap === "budget" ? "budget_exceeded" : cap === "turns" ? "max_turns_exceeded" : "daily_budget_exceeded"
+      s.error = error
       s.closed = nowIso()
       s.vmWarm = false
+      closeUnanswered(db, s, "interrupted")
+      for (const sch of db.schedules) if (sch.activeSessionId === s.id) sch.activeSessionId = null
       notify(db, workspaceAdmins(db, w), { workspaceId: w.id, sessionId: s.id, eventType: "budget_or_timeout_reached", title: s.title })
       return
     }
-    pushEvent(db, s, "system_notice", { text, tag: "budget" })
-    s.status = "waiting"
-    s.capHit = cap
+    closeUnanswered(db, s, "interrupted")
+    pushEvent(db, s, "system_notice", { text: notice, ...(error === "budget_usd" ? { limit: "budget_usd" as const } : {}) })
+    toWaiting(s)
     if (s.currentActorUserId) notify(db, [s.currentActorUserId], { workspaceId: w.id, sessionId: s.id, eventType: "budget_or_timeout_reached", title: s.title })
   })
-  setActivity(sid, null)
 }
 
 function closeUnanswered(db: D, s: Draft<Session>, output: string) {
@@ -160,6 +185,41 @@ function closeUnanswered(db: D, s: Draft<Session>, output: string) {
     if (e.kind === "tool_call" && !answered.has(e.payload.callId))
       pushEvent(db, s, "tool_result", { callId: e.payload.callId, name: e.payload.name, output, synthetic: true, isError: true })
   }
+}
+
+function overTime(db: Db, s: Session): boolean {
+  return !!s.runStarted && Date.now() - Date.parse(s.runStarted) > sessionTimeLimit(db, s) * 60_000
+}
+
+/** Hands messages sent while the agent worked to the agent, and returns the steps of its reply to them. */
+function deliverPending(sid: ID): Step[] | null {
+  const db = getDb()
+  const s = db.sessions.find((x) => x.id === sid)
+  const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
+  const waiting = s?.pendingMessages.filter((m) => !m.returned) ?? []
+  if (!s || !w || !waiting.length) return null
+  const resolved: { m: PendingMessage; text: string; invocations: ResolvedSkillInvocation[] }[] = waiting.map((m) => {
+    const author = db.users.find((u) => u.id === m.userId)
+    const r = author ? resolveSlashTurn(db, w, author, s, m.text, m.skillInvocations ?? []) : null
+    return r?.ok ? { m, text: r.text, invocations: r.invocations } : { m, text: m.text, invocations: [] }
+  })
+  withSession(sid, (d, x, dw) => {
+    for (const { m, text, invocations } of resolved) {
+      const author = d.users.find((u) => u.id === m.userId)
+      x.currentActorUserId = m.userId
+      if (author) ensurePreTurnSnapshotDraft(d, x, dw as Workspace, author as User)
+      pushEvent(d, x, "user_msg", { text, userId: m.userId, attachmentIds: m.attachmentIds })
+      appendSkillInvocationsDraft(d, x, invocations)
+      for (const upId of m.attachmentIds) {
+        const up = d.uploads.find((u) => u.id === upId)
+        if (up) upsertAccess(x, { sourceKind: "upload", sourceRef: up.filename, confidentiality: "PUBLIC", integrity: "TAINTED", piFlagged: up.piFlagged })
+      }
+    }
+    const taken = waiting.map((m) => m.id)
+    x.pendingMessages = x.pendingMessages.filter((m) => !taken.includes(m.id))
+  })
+  const last = resolved.at(-1)!
+  return turnScript(sid, resolved.map((r) => r.text).join("\n\n"), last.invocations)
 }
 
 async function play(sid: ID, steps: Step[]) {
@@ -171,17 +231,25 @@ async function play(sid: ID, steps: Step[]) {
     s.status = "running"
     s.queueReason = null
     s.vmWarm = true
-    s.capHit = null
+    s.runStarted = s.runStarted ?? nowIso()
   })
-  setActivity(sid, "Thinking")
   await sleep(700)
 
-  for (const step of steps) {
+  let queue = [...steps]
+  for (;;) {
+    const step = queue.shift()
+    if (!step) {
+      const more = deliverPending(sid)
+      if (!more) break
+      queue = more
+      continue
+    }
     if (token.cancelled) return
     const cur = find(sid)
     if (!cur || cur.status !== "running") return
     const cap = capReached(getDb(), cur)
-    if (cap) return pauseForCap(sid, cap)
+    if (cap) return halt(sid, cap, CAP_TEXT[cap])
+    if (overTime(getDb(), cur)) return halt(sid, "max_runtime", TIME_LIMIT)
 
     if (step.t === "notice") {
       withSession(sid, (db, s) => pushEvent(db, s, "system_notice", { text: step.text }))
@@ -189,18 +257,11 @@ async function play(sid: ID, steps: Step[]) {
     }
 
     if (step.t === "say") {
-      setActivity(sid, null)
-      for (let i = 0; i <= step.text.length; i += 7) {
-        if (token.cancelled) return
-        setStream(sid, step.text.slice(0, i))
-        await sleep(18)
-      }
+      await sleep(600 + Math.min(step.text.length * 6, 1800))
       if (token.cancelled) return
-      setStream(sid, null)
-      withSession(sid, (db, s) => {
-        pushEvent(db, s, "assistant_msg", { text: step.text }, 0.04 + step.text.length / 40000)
-        s.turns += 1
-      })
+      withSession(sid, (db, s) => pushEvent(db, s, "assistant_msg", { text: step.text }, 0.04 + step.text.length / 40000))
+      const more = deliverPending(sid)
+      if (more) queue = more
       continue
     }
 
@@ -208,10 +269,9 @@ async function play(sid: ID, steps: Step[]) {
     const gated = cur.mode === "execution" && GATED.test(step.t === "approval" ? "" : step.name) && gateCActive(getDb(), cur)
 
     if (step.t === "tool") {
-      setActivity(sid, activityLabel(step.name, step.args))
       withSession(sid, (db, s) => {
-        if (gated) pushEvent(db, s, "classifier_decision", { gate: "C", name: step.name, decision: "allow", stage: 1 }, 0.002)
         pushEvent(db, s, "tool_call", { callId, name: step.name, args: step.args }, 0.012)
+        if (gated) pushEvent(db, s, "classifier_decision", { gate: "C", name: step.name, callId, allowed: true, stage: 1 }, 0.002)
         if (s.mode === "plan" && READS.test(step.name)) s.workspaceRead = true
         if (s.mode === "execution") s.workspaceRead = true
       })
@@ -222,24 +282,25 @@ async function play(sid: ID, steps: Step[]) {
         if (step.access) upsertAccess(s, step.access)
         step.effect?.(db)
       })
-      setActivity(sid, "Thinking")
       await sleep(350)
+      const more = deliverPending(sid)
+      if (more) queue = more
       continue
     }
 
     if (step.t === "deny") {
-      setActivity(sid, activityLabel(step.name, step.args))
       await sleep(900)
       if (token.cancelled) return
       let halted = false
       withSession(sid, (db, s, w) => {
-        pushEvent(db, s, "classifier_decision", { gate: "C", name: step.name, decision: "deny", stage: 2, reasoning: step.reasoning }, 0.004)
         pushEvent(db, s, "tool_call", { callId, name: step.name, args: step.args }, 0.012)
+        pushEvent(db, s, "classifier_decision", { gate: "C", name: step.name, callId, allowed: false, stage: 2, reasoning: step.reasoning }, 0.004)
         s.classifierConsecutiveDenies += 1
         s.classifierTotalDenies += 1
         if (s.classifierConsecutiveDenies >= 3 || s.classifierTotalDenies >= s.classifierDenyCap) {
           halted = true
           if (s.isScheduled) {
+            endRun(s)
             abortSessionDraft(db, s, "classifier_halted", "The safety check stopped this unattended run after blocking it repeatedly.")
             notify(db, workspaceAdmins(db, w), { workspaceId: w.id, sessionId: s.id, eventType: "session_failed", title: s.title })
             return
@@ -256,21 +317,18 @@ async function play(sid: ID, steps: Step[]) {
             created: nowIso(),
             decidedAt: null,
           })
+          endRun(s)
           s.status = "classifier_halted"
           notify(db, eligibleApprovers(db, s, w), { workspaceId: w.id, sessionId: s.id, eventType: "classifier_halted", title: s.title })
         } else {
           pushEvent(db, s, "tool_result", { callId, name: step.name, output: "Blocked by the safety check: this goes beyond what was approved", isError: true })
         }
       })
-      if (halted) {
-        setActivity(sid, null)
-        return
-      }
+      if (halted) return
       continue
     }
 
     // approval: pause the turn with a pending approvals row
-    setActivity(sid, null)
     withSession(sid, (db, s, w) => {
       pushEvent(db, s, "tool_call", { callId, name: step.tool, args: step.args }, 0.012)
       db.approvals.push({
@@ -285,6 +343,7 @@ async function play(sid: ID, steps: Step[]) {
         created: nowIso(),
         decidedAt: null,
       })
+      endRun(s)
       s.status = "awaiting_approval"
       if (step.kind === "plan_to_execution") s.vmWarm = false
       const targets = step.kind === "schedule_register" || step.kind === "web_site_register" ? workspaceAdmins(db, w) : eligibleApprovers(db, s, w)
@@ -294,9 +353,10 @@ async function play(sid: ID, steps: Step[]) {
   }
 
   if (token.cancelled) return
-  setActivity(sid, null)
   withSession(sid, (db, s, w) => {
+    if (s.status !== "running") return
     if (s.isScheduled) {
+      endRun(s)
       s.status = "done"
       s.closed = nowIso()
       s.vmWarm = false
@@ -304,8 +364,7 @@ async function play(sid: ID, steps: Step[]) {
       notify(db, workspaceAdmins(db, w), { workspaceId: w.id, sessionId: s.id, eventType: "session_completed", title: s.title })
       return
     }
-    s.status = "waiting"
-    s.updated = nowIso()
+    toWaiting(s)
     if (s.currentActorUserId) notify(db, [s.currentActorUserId], { workspaceId: w.id, sessionId: s.id, eventType: "turn_completed", title: s.title })
   })
 }
@@ -369,9 +428,10 @@ function scheduleSpec(db: Db, w: Workspace, text: string): ScheduleSpec {
     credentialIds: [],
     mcpServerIds: [],
     rrule: hourly ? "FREQ=HOURLY;INTERVAL=1;BYMINUTE=0" : weekly ? "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0" : "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
-    dtstart: `${next}T09:00`,
+    dtstart: `${next}T09:00:00`,
     tzid: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
     maxRuntimeMin: 30,
+    ...CHECK_DEFAULTS,
   }
 }
 
@@ -997,14 +1057,31 @@ function start(sid: ID, steps: Step[]) {
   if (running >= db.config.vm.max_concurrent) {
     withSession(sid, (_d, s) => {
       s.status = "queued"
-      s.queueReason = "waiting for a free slot"
+      s.queueReason = "waiting for VM slot"
     })
     setTimeout(() => {
       if (find(sid)?.status === "queued") void play(sid, steps)
     }, 8000)
     return
   }
+  withSession(sid, (_d, s) => {
+    s.status = "queued"
+    s.queueReason = null
+  })
   void play(sid, steps)
+}
+
+/** Simulates the short title the title model writes for a new session; a rename in the meantime wins. */
+function nameSession(sid: ID, text: string) {
+  const first = find(sid)?.title
+  setTimeout(() => {
+    const title = truncate(topic(text).replace(/^(please|can you|could you)\s+/i, ""), 48)
+    const s = find(sid)
+    if (!s || s.title !== first || !title) return
+    withSession(sid, (_d, x) => {
+      x.title = title.charAt(0).toUpperCase() + title.slice(1)
+    })
+  }, 1600)
 }
 
 export function createSession(input: {
@@ -1026,7 +1103,7 @@ export function createSession(input: {
   const me = getMe()
   const resolved = resolveSlashTurn(db, w, me, null, input.text, input.skillInvocations ?? [])
   if (!resolved.ok) return { ok: false, error: resolved.error }
-  if (!resolved.text && resolved.invocations.length === 0) return { ok: false, error: "Enter a message or choose a skill." }
+  if (!resolved.text && resolved.invocations.length === 0 && !input.attachmentIds.length) return { ok: false, error: "Type a message to start a session." }
 
   const id = uid("s")
   const mode = input.entry === "plan" ? "plan" : "execution"
@@ -1043,8 +1120,8 @@ export function createSession(input: {
       schedulePrompt: null,
       entryMode: input.entry,
       mode,
-      status: "running",
-      title: truncate(topic(resolved.text), 56) || "New session",
+      status: "queued",
+      title: truncate(resolved.text.replace(/\s+/g, " ").trim(), 80) || resolved.invocations.map((i) => `/${i.handle}`).join(" ") || "New session",
       workspaceRead: mode === "execution",
       approvedPlanMd: null,
       approvedCredentialIds: mode === "execution" ? input.credentialIds : [],
@@ -1054,10 +1131,9 @@ export function createSession(input: {
       classifierDenyCap: 20,
       budgetUsd: Math.min(w.defaultSessionUsd ?? d.config.limits.default_session_usd, w.dailyUsd),
       usageUsd: 0,
-      turns: 0,
-      maxTurns: w.defaultMaxTurns ?? d.config.limits.default_max_turns,
-      maxRuntimeMin: null,
+      ownTimeLimitMin: null,
       activeRuntimeS: 0,
+      runStarted: null,
       error: null,
       created: nowIso(),
       updated: nowIso(),
@@ -1065,8 +1141,8 @@ export function createSession(input: {
       events: [],
       accesses: [],
       queueReason: null,
-      capHit: null,
       vmWarm: false,
+      pendingMessages: [],
     }
     d.sessions.unshift(session)
     const s = d.sessions[0]
@@ -1078,23 +1154,55 @@ export function createSession(input: {
       if (up) upsertAccess(s, { sourceKind: "upload", sourceRef: up.filename, confidentiality: "PUBLIC", integrity: "TAINTED", piFlagged: up.piFlagged })
     }
   })
+  if (resolved.text) nameSession(id, resolved.text)
   start(id, turnScript(id, resolved.text, resolved.invocations))
   return { ok: true, value: id }
 }
 
+const STATUS_HINT: Partial<Record<Session["status"], string>> = {
+  running: "The agent is still working. Wait for it to finish or stop it first.",
+  queued: "The agent is about to start. Wait for it to finish or stop it first.",
+  awaiting_approval: "Decide the pending request first.",
+  classifier_halted: "Decide the pending safety check first.",
+}
+
+function notWaiting(s: Session): string | null {
+  if (isTerminal(s)) return "This session has ended."
+  if (s.isScheduled) return "Scheduled runs can't be changed while they run."
+  return s.status === "waiting" ? null : STATUS_HINT[s.status]!
+}
+
+/** Sends a message. While the agent works, it waits above the message box until the agent's current step is done. */
 export function sendMessage(sid: ID, text: string, attachmentIds: ID[] = [], skillInvocations: SkillInvocationInput[] = []): Result {
   const db = getDb()
   const s = db.sessions.find((x) => x.id === sid)
   const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
   if (!s || !w) return fail("Session not found.")
-  if (s.status !== "waiting") return fail("The session is not waiting for input.")
+  if (!text.trim() && !attachmentIds.length && !skillInvocations.length) return fail("Type a message first.")
+  const working = isWorking(s) && !s.isScheduled
+  const why = working ? null : notWaiting(s)
+  if (why) return fail(why)
+  const cap = capReached(db, s)
+  if (cap) return fail(CAP_TEXT[cap])
+  const me = getMe()
+  if (working) {
+    withSession(sid, (_d, x) => {
+      x.pendingMessages.push({
+        id: uid("pm"),
+        userId: me.id,
+        text: text.trim(),
+        attachmentIds: [...new Set(attachmentIds)],
+        skillInvocations,
+        created: nowIso(),
+        returned: false,
+      })
+    })
+    return ok()
+  }
   const blocked = blockedReason(db, w)
   if (blocked) return fail(blocked)
-  if (capReached(db, s)) return fail("This session has reached a limit. Extend it to continue.")
-  const me = getMe()
   const resolved = resolveSlashTurn(db, w, me, s, text, skillInvocations)
   if (!resolved.ok) return fail(resolved.error)
-  if (!resolved.text && resolved.invocations.length === 0) return fail("Enter a message or choose a skill.")
 
   withSession(sid, (d, x, dw) => {
     x.currentActorUserId = me.id
@@ -1105,10 +1213,22 @@ export function sendMessage(sid: ID, text: string, attachmentIds: ID[] = [], ski
       const up = d.uploads.find((u) => u.id === upId)
       if (up) upsertAccess(x, { sourceKind: "upload", sourceRef: up.filename, confidentiality: "PUBLIC", integrity: "TAINTED", piFlagged: up.piFlagged })
     }
-    if (x.title === "Follow-up" || x.title.startsWith("Follow-up: ")) x.title = truncate(topic(resolved.text), 56)
   })
   start(sid, turnScript(sid, resolved.text, resolved.invocations))
   return ok()
+}
+
+/** Takes a waiting message back from the agent, for its author to edit or remove. */
+export function takePendingMessage(sid: ID, messageId: ID): Result<PendingMessage> {
+  const s = find(sid)
+  if (!s) return { ok: false, error: "Session not found." }
+  const m = s.pendingMessages.find((x) => x.id === messageId)
+  if (!m) return { ok: false, error: "This message is no longer waiting: the agent already has it, or it was removed." }
+  if (m.userId !== getMe().id) return { ok: false, error: "Only the person who wrote a waiting message can change or remove it." }
+  withSession(sid, (_d, x) => {
+    x.pendingMessages = x.pendingMessages.filter((y) => y.id !== messageId)
+  })
+  return { ok: true, value: m }
 }
 
 /** Reloads instructions & skills into a waiting interactive session without cold-booting a sandbox. Works even while paused. */
@@ -1131,45 +1251,55 @@ export function reloadSessionContext(sid: ID): Result {
 export function interruptTurn(sid: ID): Result {
   const s = find(sid)
   if (!s) return fail("Session not found.")
-  if (s.isScheduled) return fail("Scheduled runs cannot be interrupted. Use Abort Session.")
-  if (s.status !== "running" && s.status !== "queued") return ok()
+  if (s.isScheduled) return fail("Scheduled runs can't be stopped and continued. Abort the run instead.")
+  if (s.status !== "running" && s.status !== "queued") return fail("Nothing is running in this session.")
   const token = tokens.get(sid)
   if (token) token.cancelled = true
-  const partial = useStream.getState().text[sid]
-  setStream(sid, null)
-  setActivity(sid, null)
+  tokens.delete(sid)
   withSession(sid, (db, x) => {
-    if (partial) pushEvent(db, x, "assistant_msg", { text: partial }, 0.02)
     closeUnanswered(db, x, "interrupted")
-    x.status = "waiting"
-    x.queueReason = null
+    toWaiting(x)
   })
   return ok()
 }
 
 export function closeSession(sid: ID): Result {
   const s = find(sid)
-  if (!s || s.isScheduled) return fail("Scheduled runs close automatically.")
-  withSession(sid, (_db, x) => {
+  if (!s) return fail("Session not found.")
+  const why = notWaiting(s)
+  if (why) return fail(s.isScheduled ? "Scheduled runs close automatically." : why)
+  withSession(sid, (db, x) => {
     x.status = "done"
     x.closed = nowIso()
     x.vmWarm = false
+    dropPendingDraft(db, x)
   })
   return ok()
 }
 
-export function abortSession(sid: ID) {
+export function abortSession(sid: ID): Result {
+  const s = find(sid)
+  if (!s) return fail("Session not found.")
+  if (isTerminal(s)) return fail("This session has already ended.")
   const token = tokens.get(sid)
   if (token) token.cancelled = true
-  setStream(sid, null)
-  setActivity(sid, null)
-  withSession(sid, (db, x) => abortSessionDraft(db, x, null))
+  tokens.delete(sid)
+  withSession(sid, (db, x) => {
+    voidPendingApprovals(db, x.id)
+    endRun(x)
+    abortSessionDraft(db, x, null)
+    dropPendingDraft(db, x)
+  })
+  return ok()
 }
 
-export function renameSession(sid: ID, title: string) {
+export function renameSession(sid: ID, title: string): Result {
+  const next = title.trim()
+  if (!next) return fail("Enter a title.")
   withSession(sid, (_db, x) => {
-    x.title = title.trim() || x.title
+    x.title = next
   })
+  return ok()
 }
 
 function checkMount(db: Db, s: Session, credentialIds: ID[]): string | null {
@@ -1183,6 +1313,8 @@ export function enterExecution(sid: ID, credentialIds: ID[], mcpServerIds: ID[],
   const s = db.sessions.find((x) => x.id === sid)
   const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
   if (!s || !w) return fail("Session not found.")
+  const why = notWaiting(s)
+  if (why) return fail(why)
   const err = checkMount(db, s, credentialIds)
   if (err) return fail(err)
   const hasTurn = !!prompt.trim() || skillInvocations.length > 0
@@ -1193,7 +1325,7 @@ export function enterExecution(sid: ID, credentialIds: ID[], mcpServerIds: ID[],
   if (!resolved.ok) return fail(resolved.error)
   withSession(sid, (d, x, dw) => {
     x.currentActorUserId = me.id
-    pushEvent(d, x, "mode_transition", { from: "plan", to: "execution", phaseReset: false, reason: "Switched to Execution" })
+    pushEvent(d, x, "mode_transition", { from: "plan", to: "execution", phaseReset: false, userId: me.id })
     x.mode = "execution"
     x.approvedCredentialIds = credentialIds
     x.approvedMcpServerIds = mcpServerIds
@@ -1213,32 +1345,35 @@ export function addCredentialToSession(sid: ID, credentialId: ID): Result {
   const db = getDb()
   const s = db.sessions.find((x) => x.id === sid)
   if (!s) return fail("Session not found.")
+  const why = notWaiting(s)
+  if (why) return fail(why)
   const err = checkMount(db, s, [...s.approvedCredentialIds, credentialId])
   if (err) return fail(err)
   const c = db.credentials.find((x) => x.id === credentialId)
   withSession(sid, (d, x) => {
     x.currentActorUserId = getMe().id
     x.approvedCredentialIds.push(credentialId)
-    pushEvent(d, x, "system_notice", {
-      text: `Credential \`${c?.name}\` added by ${getMe().username}. Safety checks are now on for this session.`,
-      tag: "credential",
-    })
+    pushEvent(d, x, "system_notice", { text: `Credential ${c?.name ?? ""} was added to the session.`, userId: getMe().id, tag: "credential" })
   })
   return ok()
 }
 
 export function addMcpToSession(sid: ID, mcpServerId: ID): Result {
+  const s = find(sid)
+  if (!s) return fail("Session not found.")
+  const why = notWaiting(s)
+  if (why) return fail(why)
   const m = getDb().mcpServers.find((x) => x.id === mcpServerId)
   withSession(sid, (d, x) => {
     x.currentActorUserId = getMe().id
     x.approvedMcpServerIds.push(mcpServerId)
-    pushEvent(d, x, "system_notice", { text: `Connector \`${m?.name}\` added by ${getMe().username}. Safety checks are now on for this session.`, tag: "mcp" })
+    pushEvent(d, x, "system_notice", { text: `Connector ${m?.name ?? ""} was added to the session.`, userId: getMe().id, tag: "mcp" })
   })
   return ok()
 }
 
-function doRollback(d: D, x: Draft<Session>, reason: string) {
-  pushEvent(d, x, "mode_transition", { from: "execution", to: "plan", phaseReset: true, reason })
+function doRollback(d: D, x: Draft<Session>, userId: ID, reason?: string) {
+  pushEvent(d, x, "mode_transition", { from: "execution", to: "plan", phaseReset: true, userId, ...(reason ? { reason } : {}) })
   x.mode = "plan"
   x.approvedPlanMd = null
   x.approvedCredentialIds = []
@@ -1248,59 +1383,70 @@ function doRollback(d: D, x: Draft<Session>, reason: string) {
 }
 
 export function rollbackToPlan(sid: ID): Result {
-  withSession(sid, (d, x) => {
-    x.currentActorUserId = getMe().id
-    doRollback(d, x, "Returned to Plan mode")
-  })
-  return ok()
-}
-
-export function compactContext(sid: ID): Result {
   const s = find(sid)
   if (!s) return fail("Session not found.")
-  if (getDb().paused) return fail("hortus is paused by a System Admin.")
+  const why = notWaiting(s)
+  if (why) return fail(why)
+  if (s.mode !== "execution") return fail("This is only possible in Execution mode.")
+  withSession(sid, (d, x) => {
+    x.currentActorUserId = getMe().id
+    doRollback(d, x, getMe().id)
+  })
+  return ok()
+}
+
+export function compactContext(sid: ID): Promise<Result> {
+  const s = find(sid)
+  if (!s) return Promise.resolve(fail("Session not found."))
+  const why = notWaiting(s)
+  if (why) return Promise.resolve(fail(why))
+  if (getDb().paused) return Promise.resolve(fail("hortus is paused by a System Admin."))
   const last = [...s.events].reverse().find((e) => e.kind === "assistant_msg")?.payload.text ?? ""
-  withSession(sid, (d, x) => {
-    pushEvent(d, x, "context_compaction", { trigger: "manual", summary: `Conversation so far: ${x.title}. ${truncate(last.replace(/\s+/g, " "), 220)}` }, 0.05)
-  })
-  return ok()
-}
-
-export function extendSession(sid: ID, addUsd: number, addTurns: number): Result {
-  const db = getDb()
-  const s = db.sessions.find((x) => x.id === sid)
-  const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
-  if (!s || !w) return fail("Session not found.")
-  const headroom = dailyHeadroom(db, w)
-  if (headroom <= 0) return fail(`Today's budget is used up. It resets at ${resetTime()}, or an admin can raise it.`)
-  if (addUsd > headroom) return fail(`You can extend by at most $${headroom.toFixed(2)} today (what is left of the daily budget).`)
-  if (addUsd < 0 || addTurns < 0 || (addUsd === 0 && addTurns === 0)) return fail("Enter an amount to extend by.")
-  withSession(sid, (d, x) => {
-    x.budgetUsd = Math.round((x.budgetUsd + addUsd) * 100) / 100
-    x.maxTurns += addTurns
-    x.capHit = null
-    pushEvent(d, x, "system_notice", {
-      text: `Limits extended by ${getMe().username}: budget $${x.budgetUsd.toFixed(2)}, max turns ${x.maxTurns}.`,
-      tag: "budget",
+  return sleep(1800).then(() => {
+    withSession(sid, (d, x) => {
+      pushEvent(
+        d,
+        x,
+        "context_compaction",
+        { trigger: "manual", summary: `## Conversation so far\n\n${x.title}.\n\n${truncate(last.replace(/\s+/g, " "), 220)}` },
+        0.05,
+      )
     })
+    return ok()
   })
-  return ok()
 }
 
-export function setSessionLimits(sid: ID, limits: { budgetUsd: number; maxTurns: number; maxRuntimeMin: number | null }): Result {
+/** Adds budget to a session at any time before it ends; a running turn uses it from its next step. */
+export function extendSession(sid: ID, addUsd: number): Result {
   const db = getDb()
   const s = db.sessions.find((x) => x.id === sid)
   const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
   if (!s || !w) return fail("Session not found.")
-  if (!(limits.budgetUsd > 0) || !(limits.maxTurns > 0)) return fail("Budget and max turns must be greater than 0.")
-  if (limits.budgetUsd < s.usageUsd) return fail(`The budget cannot be lower than what was already spent ($${s.usageUsd.toFixed(2)}).`)
-  if (limits.budgetUsd - s.budgetUsd > dailyHeadroom(db, w)) return fail(`You can raise the budget by at most $${dailyHeadroom(db, w).toFixed(2)} today.`)
-  if (limits.maxRuntimeMin !== null && !(limits.maxRuntimeMin > 0)) return fail("The per-turn timeout must be greater than 0 minutes.")
+  if (isTerminal(s)) return fail("This session has already ended.")
+  if (s.isScheduled && !isWorkspaceAdmin(db, getMe(), w)) return fail("Only a Workspace Admin can add budget to a scheduled run.")
+  const cents = Math.round(addUsd * 100)
+  if (!(cents > 0)) return fail("Enter an amount of at least $0.01.")
+  const headroom = Math.round(budgetAddableToday(db, w) * 100)
+  if (headroom <= 0)
+    return fail(`Today's spending limit has been reached, so no budget can be added until it resets at ${resetTime()} or an admin raises the limit.`)
+  if (cents > headroom) return fail(`At most $${(headroom / 100).toFixed(2)} can be added today.`)
   withSession(sid, (_d, x) => {
-    x.budgetUsd = limits.budgetUsd
-    x.maxTurns = limits.maxTurns
-    x.maxRuntimeMin = limits.maxRuntimeMin
-    if (x.capHit && x.usageUsd < x.budgetUsd && x.turns < x.maxTurns) x.capHit = null
+    x.budgetUsd = Math.round(x.budgetUsd * 100 + cents) / 100
+  })
+  return ok()
+}
+
+/** Sets how long the agent may work each time it starts; null uses the workspace's limit for the session's mode. */
+export function setSessionTimeLimit(sid: ID, minutes: number | null): Result {
+  const s = find(sid)
+  if (!s) return fail("Session not found.")
+  if (isTerminal(s)) return fail("This session has ended.")
+  if (s.isScheduled) return fail("A scheduled run keeps the time limit of its schedule. Change it on the schedule for the next run.")
+  if (minutes !== null && !(Number.isInteger(minutes) && minutes >= 1 && minutes <= MAX_TIME_LIMIT_MIN))
+    return fail(`Enter a whole number of minutes from 1 to ${MAX_TIME_LIMIT_MIN}.`)
+  withSession(sid, (_d, x) => {
+    x.ownTimeLimitMin = minutes
+    if (x.runStarted) x.runStarted = nowIso()
   })
   return ok()
 }
@@ -1308,8 +1454,17 @@ export function setSessionLimits(sid: ID, limits: { budgetUsd: number; maxTurns:
 export function followUpInPlan(sid: ID): Result<ID> {
   const db = getDb()
   const src = db.sessions.find((x) => x.id === sid)
-  if (!src || !src.isScheduled || !isTerminal(src)) return { ok: false, error: "Follow-up is only available on finished scheduled runs." }
+  if (!src || !src.isScheduled) return { ok: false, error: "Only scheduled runs can be followed up this way." }
+  if (!isTerminal(src)) return { ok: false, error: "The run is still going. Wait for it to finish or abort it first." }
   const me = getMe()
+  const existing = db.sessions.find(
+    (x) =>
+      x.workspaceId === src.workspaceId &&
+      x.initiatorUserId === me.id &&
+      !isTerminal(x) &&
+      x.events.some((e) => e.kind === "system_notice" && e.payload.followUpOf === src.id),
+  )
+  if (existing) return { ok: true, value: existing.id }
   const id = uid("s")
   const lastSay = [...src.events].reverse().find((e) => e.kind === "assistant_msg")?.payload.text
   const flagged = src.accesses.some((a) => a.piFlagged)
@@ -1333,9 +1488,9 @@ export function followUpInPlan(sid: ID): Result<ID> {
       classifierConsecutiveDenies: 0,
       classifierTotalDenies: 0,
       usageUsd: 0,
-      turns: 0,
-      maxRuntimeMin: null,
+      ownTimeLimitMin: null,
       activeRuntimeS: 0,
+      runStarted: null,
       error: null,
       created: nowIso(),
       updated: nowIso(),
@@ -1352,17 +1507,15 @@ export function followUpInPlan(sid: ID): Result<ID> {
           firstSeen: nowIso(),
         },
       ],
-      capHit: null,
       vmWarm: false,
+      pendingMessages: [],
       sourceSessionId: src.id,
     })
     const s = d.sessions[0]
-    const sch = d.schedules.find((x) => x.activeSessionId === src.id)
-    if (sch) sch.activeSessionId = null
     pushEvent(d, s, "system_notice", {
-      tag: "followup_summary",
+      followUpOf: src.id,
       piFlagged: flagged,
-      text: `Summary of scheduled run “${src.title}” (${src.status}${src.error ? ` — ${errorText(src.error)}` : ""}).\n\nPrompt: ${src.schedulePrompt}\n\n${lastSay ? `Final answer: ${lastSay}` : "The run ended without a final answer."}`,
+      text: `Scheduled run “${src.title}” (${src.status}${src.error ? `: ${errorText(src.error)}` : ""}).\n\nIt was told to: ${src.schedulePrompt}\n\n${lastSay ? `Its final answer: ${lastSay}` : "The run ended without a final answer."}`,
     })
   })
   return { ok: true, value: id }
@@ -1416,7 +1569,7 @@ export function decideApproval(
         withSession(sid, (d, x, dw) => {
           mark(d, "approved")
           pushEvent(d, x, "tool_result", { callId, name: "submit_plan", output: `Plan approved by ${me.username}` })
-          pushEvent(d, x, "mode_transition", { from: "plan", to: "execution", phaseReset: true, reason: "Plan approved" })
+          pushEvent(d, x, "mode_transition", { from: "plan", to: "execution", phaseReset: true, userId: me.id })
           x.mode = "execution"
           x.approvedPlanMd = planMd
           x.approvedCredentialIds = credIds
@@ -1539,7 +1692,7 @@ export function decideApproval(
         withSession(sid, (d, x, dw) => {
           mark(d, "approved")
           pushEvent(d, x, "tool_result", { callId, name: "request_plan_rollback", output: `Rollback approved by ${me.username}` })
-          doRollback(d, x, "Returned to Plan mode (agent request approved)")
+          doRollback(d, x, me.id, a.payload.reason)
           const actor = x.isScheduled ? null : (d.users.find((u) => u.id === (x.currentActorUserId ?? me.id)) ?? me)
           appendSnapshotDraft(d, x, dw as Workspace, actor as User | null, "phase_reset")
           upsertAccess(x, { sourceKind: "rollback", sourceRef: "rollback reason", confidentiality: "PUBLIC", integrity: "TAINTED", piFlagged: false })
@@ -1581,19 +1734,7 @@ export function decideApproval(
         if (err) return fail(err)
         withSession(sid, (d, x) => {
           mark(d, "approved")
-          d.schedules.push({
-            ...spec,
-            skillPath: spec.skillPath || null,
-            skillSha256: spec.skillPath ? spec.skillSha256 || null : null,
-            id: uid("sch"),
-            workspaceId: w.id,
-            createdBy: me.id,
-            enabled: true,
-            activeSessionId: null,
-            lastFireAt: null,
-            lastError: null,
-            created: nowIso(),
-          })
+          insertScheduleDraft(d, w.id, me.id, { ...CHECK_DEFAULTS, ...spec, enabled: true })
           pushEvent(d, x, "tool_result", { callId, name: "request_schedule", output: `Schedule “${spec.name}” registered by ${me.username}` })
         })
         start(sid, [{ t: "say", text: `The schedule **${spec.name}** is registered. You can edit, pause or delete it under **Schedules**.` }])
@@ -1658,13 +1799,7 @@ export function decideApproval(
           mark(d, "approved")
           x.classifierConsecutiveDenies = 0
           x.classifierDenyCap += 5
-          pushEvent(d, x, "classifier_decision", {
-            gate: a.payload.gate ?? "C",
-            name: tool,
-            decision: "allow",
-            override: "allow_once",
-            reasoning: `Allowed once by ${me.username}`,
-          })
+          pushEvent(d, x, "classifier_decision", { gate: a.payload.gate ?? "C", name: tool, callId, allowed: true, override: "allow_once", userId: me.id })
           pushEvent(d, x, "tool_result", { callId, name: tool, output: "(command executed — output scrubbed) [REDACTED:aws-staging]" })
         })
         start(sid, [
@@ -1674,13 +1809,6 @@ export function decideApproval(
         withSession(sid, (d, x) => {
           mark(d, "rejected")
           x.classifierConsecutiveDenies = 0
-          pushEvent(d, x, "classifier_decision", {
-            gate: a.payload.gate ?? "C",
-            name: tool,
-            decision: "deny",
-            override: "deny_continue",
-            reasoning: `Denied by ${me.username}`,
-          })
           pushEvent(d, x, "tool_result", { callId, name: tool, output: "Blocked by the safety check: this goes beyond what was approved", isError: true })
         })
         start(sid, [{ t: "say", text: "Understood — I've dropped that command. Continuing with the cleanup using only local edits." }])
@@ -1738,7 +1866,7 @@ export function bootEngine() {
           text: "hortus restarted while this turn was running. The turn was interrupted; send a message to continue.",
           tag: "crash",
         })
-        x.status = "waiting"
+        toWaiting(x)
       })
     }
   }
@@ -1758,3 +1886,547 @@ export function startQueued(sid: ID) {
 }
 
 export { userName }
+
+// ───────────────────────── schedules & scheduled checks ─────────────────────────
+// The mock has no clock-driven scheduler: “Run full check”, “Test check” and the demo “Simulate the scheduled time”
+// run the same path the server takes at a scheduled time (precheck → probe → settle → start a run or notify).
+
+type Probe = {
+  outcome: "ok" | "anomaly" | "check_error" | "skipped_quota" | "skipped_disk_low"
+  exitCode: number | null
+  signal: string | null
+  error: string | null
+  durationMs: number
+  output: string
+  confidentiality: Confidentiality
+}
+
+const checksInFlight = new Set<ID>()
+const okv = <T>(value: T): Result<T> => ({ ok: true, value })
+const failv = <T>(error: string): Result<T> => ({ ok: false, error })
+const chance = (p: number) => Math.random() < p
+const pick = <T>(xs: readonly T[]): T => xs[Math.floor(Math.random() * xs.length)]
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function judge(c: CheckConfig, status: number, body: string): string | null {
+  const [low, high] = c.expectStatus ?? [200, 299]
+  if (status < low || status > high) return `Expected status ${low}–${high}, got ${status}.`
+  if (c.expectSubstring && !body.includes(c.expectSubstring)) return `The response doesn't contain "${c.expectSubstring}".`
+  if (c.failSubstring && body.includes(c.failSubstring)) return `The response contains "${c.failSubstring}".`
+  return null
+}
+
+const ITEMS: Record<string, string[]> = {
+  slack: [
+    "#eng-platform (dana): staging deploy is failing at the migrate step again",
+    "#eng-platform (bob): sync worker crash loop after the 3.14.2 rollout",
+    "#eng-platform (alice): customers report 502s on /v2/sync",
+  ],
+  github: [
+    "acme/api#1432 (octo-user): Crash when the retry budget is 0",
+    "acme/api#1433 (ci-bot): Nightly build failed on main",
+    "acme/api#1435 (marta): Sync worker leaks file handles",
+  ],
+  push: ["INC-2291: Billing webhook delays", "INC-2294: Elevated 5xx on the public API", "Handbook: on-call rotation changed"],
+}
+
+function probeCheck(db: Db, sch: Schedule, w: Workspace): Probe {
+  const base = { exitCode: null, signal: null, error: null, output: "", confidentiality: "PUBLIC" as Confidentiality, durationMs: 0 }
+  const c = sch.checkConfig ?? {}
+  const ms = (low: number, high: number) => Math.round(low + Math.random() * (high - low))
+  if (sch.checkKind === "http") {
+    const url = c.url ?? ""
+    const host = url.replace(/^https?:\/\//i, "").split(/[/?#]/)[0]
+    const confidentiality: Confidentiality = /^(localhost|127\.|10\.|192\.168\.)|\.internal(:|$)|\.local(:|$)/i.test(host) ? "PRIVATE" : "PUBLIC"
+    if (/\.internal(:|$)/i.test(host))
+      return {
+        ...base,
+        outcome: "check_error",
+        error: `Connections to ${host} are blocked by this workspace's network rules.`,
+        confidentiality,
+        durationMs: ms(1, 5),
+      }
+    if (/\.invalid(:|$)|\.example(:|$)/i.test(host))
+      return { ...base, outcome: "check_error", error: `The address ${host} couldn't be found.`, confidentiality, durationMs: ms(20, 80) }
+    if (/timeout|slow/i.test(url) || chance(0.05)) {
+      const error = `No answer within ${sch.checkTimeoutS} seconds.`
+      return { ...base, outcome: "anomaly", error, output: error, confidentiality, durationMs: sch.checkTimeoutS * 1000 }
+    }
+    const down = /down|broken|fail/i.test(url) || chance(0.25)
+    const status = down ? pick([500, 502, 503]) : 200
+    const body = down
+      ? "upstream connect error or disconnect/reset before headers. reset reason: connection failure"
+      : '{"status":"ok","version":"3.14.2","db":"ok"}'
+    const method = c.method ?? "GET"
+    const shown = method === "HEAD" ? "" : body
+    const problem = judge(c, status, method === "HEAD" ? "" : body)
+    return {
+      ...base,
+      outcome: problem ? "anomaly" : "ok",
+      exitCode: status,
+      error: problem,
+      output: `${method} ${url} → HTTP ${status}${shown ? `\n\n${shown}` : ""}`,
+      confidentiality,
+      durationMs: ms(80, 900),
+    }
+  }
+  if (sch.checkKind === "web_site") {
+    const site = db.webSites.find((x) => x.id === sch.checkWebSiteId)
+    if (!webHostingOn(db))
+      return {
+        ...base,
+        outcome: "check_error",
+        error: "Web hosting is turned off on this hortus server. Ask a System Admin to turn it on, or change the check.",
+      }
+    if (!site || site.workspaceId !== w.id)
+      return {
+        ...base,
+        outcome: "check_error",
+        error: "The web app this check looked at was deleted, or none is chosen. Choose one in the schedule's settings.",
+      }
+    const confidentiality: Confidentiality = site.visibility === "private" ? "PRIVATE" : "PUBLIC"
+    if (!site.enabled)
+      return {
+        ...base,
+        outcome: "check_error",
+        error: `Web app "${site.name}" is turned off. Turn it on in Apps, or choose another app to check.`,
+        confidentiality,
+      }
+    const state = siteState(db, site)
+    const path = c.path ?? "/"
+    if (state === "stopped")
+      return { ...base, outcome: "anomaly", error: "The web sandbox is not running. Start it from Apps.", confidentiality, durationMs: 5 }
+    if (state !== "running") {
+      const error = "The web app is not accepting connections."
+      return { ...base, outcome: "anomaly", error, output: error, confidentiality, durationMs: ms(5, 40) }
+    }
+    const status = chance(0.15) ? 503 : 200
+    const body = status === 200 ? `<!doctype html><title>${site.name}</title><h1>${site.name}</h1><p>All systems operational</p>` : "Service Unavailable"
+    const problem = [502, 503, 504].includes(status) ? `The web app answered ${status}.` : judge(c, status, body)
+    return {
+      ...base,
+      outcome: problem ? "anomaly" : "ok",
+      exitCode: status,
+      error: problem,
+      output: `GET ${path} → HTTP ${status}\n\n${body}`,
+      confidentiality,
+      durationMs: ms(4, 60),
+    }
+  }
+  if (sch.checkKind === "dof") {
+    const dof = db.dofs.find((x) => x.id === sch.checkDofId)
+    if (!dof || dof.kind === "workspace_logs" || !w.enabledDofIds.includes(dof.id) || !blpOk(db, w, dof))
+      return {
+        ...base,
+        outcome: "check_error",
+        error: "The data source this check watches was deleted, turned off or isn't allowed here, or none is chosen. Choose one in the schedule's settings.",
+        confidentiality: dof?.confidentiality ?? "PUBLIC",
+      }
+    const about = `"${dof.name}"${c.query ? ` matching "${c.query}"` : ""}`
+    const count = chance(0.55) ? 0 : pick([1, 1, 2, 3])
+    if (!count)
+      return {
+        ...base,
+        outcome: "ok",
+        exitCode: 0,
+        output: `No new or updated items in ${about}.`,
+        confidentiality: dof.confidentiality,
+        durationMs: ms(3, 30),
+      }
+    const items = [...(ITEMS[dof.kind] ?? ITEMS.push)].sort(() => Math.random() - 0.5).slice(0, count)
+    return {
+      ...base,
+      outcome: "anomaly",
+      exitCode: count,
+      output: `${count} new or updated item${count === 1 ? "" : "s"} in ${about}:\n\n${items.map((x) => `- ${x}, ${new Date().toISOString().slice(0, 16)}Z`).join("\n")}`,
+      confidentiality: dof.confidentiality,
+      durationMs: ms(3, 30),
+    }
+  }
+  const disk = diskUsedMb(w)
+  if (db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb) return { ...base, outcome: "skipped_disk_low" }
+  if (disk >= w.quotaMb) return { ...base, outcome: "skipped_quota" }
+  const unavailable = sch.checkCredentialIds.find((id) => !w.enabledCredentialIds.includes(id) || !db.credentials.some((x) => x.id === id))
+  if (unavailable)
+    return {
+      ...base,
+      outcome: "check_error",
+      error: `${db.credentials.find((x) => x.id === unavailable)?.name ?? "A check credential"} is no longer available in this workspace. Turn it back on for the workspace or remove it from the check.`,
+    }
+  const cmd = sch.checkCommand.trim()
+  const confidentiality: Confidentiality = sch.checkCredentialIds.length ? "PRIVATE" : "PUBLIC"
+  const prompt = `$ cd /workspace${sch.checkCwd === "." ? "" : `/${sch.checkCwd}`} && ${cmd}`
+  if (/^(nonexistent|missing-tool)\b/.test(cmd)) {
+    const error = "The check command exited with code 127 (command not found)."
+    return {
+      ...base,
+      outcome: "check_error",
+      exitCode: 127,
+      error,
+      output: `${prompt}\nsh: 1: ${cmd.split(/\s/)[0]}: not found`,
+      confidentiality,
+      durationMs: 40,
+    }
+  }
+  if (/sleep \d{3,}/.test(cmd) || chance(0.04))
+    return {
+      ...base,
+      outcome: "check_error",
+      error: `The check ran longer than ${sch.checkTimeoutS} seconds and was stopped.`,
+      output: `${prompt}\n…`,
+      confidentiality,
+      durationMs: sch.checkTimeoutS * 1000,
+    }
+  const failing = /\bexit 1\b|\bfalse\b/.test(cmd) || chance(0.25)
+  const output = failing
+    ? `${prompt}\n\n  ✓ GET /health (42 ms)\n  ✗ POST /v2/sync returns 200 (expected 200, got 502)\n  ✓ GET /v2/status (18 ms)\n\nTests: 1 failed, 2 passed, 3 total`
+    : `${prompt}\n\n  ✓ GET /health (38 ms)\n  ✓ POST /v2/sync returns 200 (121 ms)\n  ✓ GET /v2/status (17 ms)\n\nTests: 3 passed, 3 total`
+  return { ...base, outcome: failing ? "anomaly" : "ok", exitCode: failing ? 1 : 0, output, confidentiality, durationMs: ms(900, 6000) }
+}
+
+function precheckSchedule(db: Db, sch: Schedule, w: Workspace): CheckStatus | null {
+  if (sch.mode === "script") return null
+  if (db.sessions.some((x) => x.id === sch.activeSessionId && !isTerminal(x))) return "suppressed_overlap"
+  if (db.paused) return "suppressed_paused"
+  if (w.configInvalid) return "suppressed_config_invalid"
+  if (dailyHeadroom(db, w) <= 0) return "suppressed_budget"
+  return null
+}
+
+function suppressionOf(db: Db, sch: Schedule, w: Workspace, failures: number, now: Date): CheckStatus | null {
+  if (failures < sch.triggerAfterFailures) return "suppressed_threshold"
+  if (sch.retriggerPolicy === "on_transition" && sch.triggeredSinceOk) return "suppressed_transition"
+  if (sch.lastTriggerAt && now.getTime() - new Date(sch.lastTriggerAt).getTime() < sch.cooldownMin * 60_000) return "suppressed_cooldown"
+  if (triggersToday(sch) >= sch.maxTriggersPerDay) return "suppressed_daily_cap"
+  return precheckSchedule(db, sch, w)
+}
+
+function launchProblem(db: Db, sch: Schedule, w: Workspace): string | null {
+  if (unavailableAccess(db, w, sch.credentialIds, sch.mcpServerIds).length) return "a credential or connector it uses is no longer available in this workspace"
+  if (sch.skillPath && !w.loadWorkspaceInstructions) return "workspace files are turned off, so its skill can't be loaded"
+  return null
+}
+
+/** Starts a scheduled run inside a mutation. With a probe, the run is shown what the check found. */
+function insertScheduledRunDraft(d: D, sch: Draft<Schedule>, w: Draft<Workspace>, probe?: Probe): ID {
+  const id = uid("s")
+  const now = nowIso()
+  const mode = sch.mode === "execution" ? "execution" : "plan"
+  const session: Session = {
+    id,
+    workspaceId: w.id,
+    initiatorUserId: null,
+    currentActorUserId: null,
+    triggerChannelId: null,
+    scheduleId: sch.id,
+    isScheduled: true,
+    schedulePrompt: sch.prompt,
+    entryMode: mode === "plan" ? "plan" : "direct_execution",
+    mode,
+    status: "queued",
+    title: sch.name,
+    workspaceRead: mode === "execution",
+    approvedPlanMd: null,
+    approvedCredentialIds: mode === "execution" ? [...sch.credentialIds] : [],
+    approvedMcpServerIds: mode === "execution" ? [...sch.mcpServerIds] : [],
+    classifierConsecutiveDenies: 0,
+    classifierTotalDenies: 0,
+    classifierDenyCap: 20,
+    budgetUsd: Math.min(w.defaultSessionUsd ?? d.config.limits.default_session_usd, w.dailyUsd),
+    usageUsd: 0,
+    ownTimeLimitMin: sch.maxRuntimeMin,
+    activeRuntimeS: 0,
+    runStarted: null,
+    error: null,
+    created: now,
+    updated: now,
+    closed: null,
+    events: [],
+    accesses: [],
+    queueReason: null,
+    vmWarm: false,
+    pendingMessages: [],
+  }
+  d.sessions.unshift(session)
+  const s = d.sessions[0]
+  appendSnapshotDraft(d, s, w as Workspace, null, "start")
+  if (sch.skillPath) {
+    const skill = discoverWorkspaceContext(d as Db, w as Workspace, null).skills.find((x) => x.source === "workspace" && x.canonicalPath === sch.skillPath)
+    if (skill)
+      appendSkillInvocationsDraft(d, s, [
+        {
+          source: "workspace",
+          trust: sch.skillSha256 ? "pinned_schedule" : "unpinned_schedule",
+          name: skill.name,
+          handle: skill.handle,
+          path: skill.path,
+          canonicalPath: skill.canonicalPath,
+          dir: skill.dir,
+          sha256: skill.sha256,
+          args: "",
+          bodyMd: skill.bodyMd,
+          piFlagged: skill.piFlagged,
+          injectedInstructions: [],
+        },
+      ])
+  }
+  if (probe && sch.checkKind !== "none") {
+    pushEvent(d, s, "system_notice", {
+      text: probe.output,
+      check: {
+        scheduleId: sch.id,
+        scheduleName: sch.name,
+        checkKind: sch.checkKind,
+        result: runResult({ checkKind: sch.checkKind, status: "triggered", exitCode: probe.exitCode, error: probe.error }) || "no result",
+        durationMs: probe.durationMs,
+      },
+    })
+    upsertAccess(s, { sourceKind: "schedule_check", sourceRef: sch.name, confidentiality: probe.confidentiality, integrity: "TAINTED", piFlagged: false })
+  }
+  sch.activeSessionId = id
+  sch.lastFireAt = now
+  return id
+}
+
+function startScheduledRun(sid: ID, sch: Schedule) {
+  start(sid, turnScript(sid, sch.prompt))
+}
+
+type Settled = { run: ScheduleCheckRun; sessionId: ID | null }
+
+function settleCheck(scheduleId: ID, revision: number, probe: Probe, manual: boolean): Settled | null {
+  const db = getDb()
+  const sch = db.schedules.find((x) => x.id === scheduleId)
+  const w = sch && db.workspaces.find((x) => x.id === sch.workspaceId)
+  if (!sch || !w || sch.revision !== revision || sch.checkKind === "none") return null
+  const checkKind = sch.checkKind
+  const now = new Date()
+  const failures = sch.consecutiveFailures + 1
+  const suppressed = probe.outcome === "anomaly" ? suppressionOf(db, sch, w, failures, now) : null
+  const blocker = probe.outcome === "anomaly" && !suppressed && sch.mode !== "script" ? launchProblem(db, sch, w) : null
+  let settled: Settled | null = null
+  mutate((d) => {
+    const s = d.schedules.find((x) => x.id === scheduleId)!
+    const dw = d.workspaces.find((x) => x.id === w.id)!
+    const record = (status: CheckStatus, extra: { error?: string; triggeredSessionId?: ID | null } = {}) => {
+      s.lastCheckStatus = status
+      s.lastCheckAt = nowIso()
+      const run = recordCheckRunDraft(d, {
+        scheduleId,
+        checkKind,
+        mode: s.mode,
+        status,
+        exitCode: probe.exitCode,
+        signal: probe.signal,
+        error: extra.error ?? probe.error,
+        durationMs: probe.durationMs,
+        manual,
+        dryRun: false,
+        confidentiality: probe.confidentiality,
+        output: probe.output,
+        triggeredSessionId: extra.triggeredSessionId ?? null,
+      })
+      settled = { run: { ...run }, sessionId: extra.triggeredSessionId ?? null }
+    }
+    if (probe.outcome === "ok") {
+      Object.assign(s, { consecutiveFailures: 0, consecutiveCheckErrors: 0, triggeredSinceOk: false })
+      return record("ok")
+    }
+    if (probe.outcome === "check_error") {
+      s.consecutiveCheckErrors += 1
+      if (s.consecutiveCheckErrors >= 3 && (s.consecutiveCheckErrors - 3) % 10 === 0)
+        notify(d, workspaceAdmins(d, dw), { workspaceId: dw.id, sessionId: null, eventType: "schedule_check_error", title: s.name })
+      return record("check_error")
+    }
+    if (probe.outcome !== "anomaly") return record(probe.outcome)
+    s.consecutiveFailures = failures
+    s.consecutiveCheckErrors = 0
+    if (suppressed) return record(suppressed)
+    if (blocker)
+      return record("suppressed_config_invalid", {
+        error: `${checkKind === "dof" ? "Found new items" : "Found a problem"}, but the run couldn't start: ${blocker}.`,
+      })
+    s.triggersToday = triggersToday(s) + 1
+    s.lastTriggerAt = now.toISOString()
+    s.triggeredSinceOk = true
+    if (s.mode === "script") {
+      notify(d, workspaceAdmins(d, dw), { workspaceId: dw.id, sessionId: null, eventType: "schedule_check_failed", title: s.name })
+      return record("triggered")
+    }
+    record("triggered", { triggeredSessionId: insertScheduledRunDraft(d, s, dw, probe) })
+  })
+  const done = settled as Settled | null
+  if (done?.sessionId)
+    startScheduledRun(
+      done.sessionId,
+      getDb().schedules.find((x) => x.id === scheduleId)!,
+    )
+  return done
+}
+
+function zeroExecution(scheduleId: ID, status: CheckStatus, manual: boolean): ScheduleCheckRun {
+  let run: ScheduleCheckRun | null = null
+  mutate((d) => {
+    const s = d.schedules.find((x) => x.id === scheduleId)!
+    if (s.checkKind === "none") return
+    s.lastCheckStatus = status
+    s.lastCheckAt = nowIso()
+    const row = recordCheckRunDraft(d, {
+      scheduleId,
+      checkKind: s.checkKind,
+      mode: s.mode,
+      status,
+      exitCode: null,
+      signal: null,
+      error: null,
+      durationMs: 0,
+      manual,
+      dryRun: false,
+      confidentiality: "PUBLIC",
+      output: "",
+      triggeredSessionId: null,
+    })
+    run = { ...row }
+  })
+  return run!
+}
+
+async function probeLater(sch: Schedule, w: Workspace): Promise<Probe> {
+  const command = sch.checkKind === "command"
+  if (command)
+    mutate((d) => {
+      const box = d.checkSandboxes.find((b) => b.workspaceId === w.id)
+      if (box && box.status !== "draining") {
+        box.runningChecks += 1
+        if (!box.scheduleIds.includes(sch.id)) box.scheduleIds.push(sch.id)
+      } else {
+        d.checkSandboxes = d.checkSandboxes.filter((b) => b.workspaceId !== w.id)
+        d.checkSandboxes.push({ workspaceId: w.id, status: "starting", since: nowIso(), lastUsedAt: nowIso(), runningChecks: 1, scheduleIds: [sch.id] })
+      }
+    })
+  await wait(command ? 2200 : 900)
+  const db = getDb()
+  const probe = probeCheck(db, db.schedules.find((x) => x.id === sch.id) ?? sch, db.workspaces.find((x) => x.id === w.id) ?? w)
+  if (command)
+    mutate((d) => {
+      const box = d.checkSandboxes.find((b) => b.workspaceId === w.id)
+      if (!box) return
+      box.runningChecks = Math.max(0, box.runningChecks - 1)
+      box.lastUsedAt = nowIso()
+      if (box.status === "starting") box.status = "running"
+    })
+  return probe
+}
+
+export async function runCheck(workspaceId: ID, id: ID, dryRun: boolean): Promise<Result<{ run: ScheduleCheckRun }>> {
+  const db = getDb()
+  const sch = db.schedules.find((x) => x.id === id && x.workspaceId === workspaceId)
+  const w = db.workspaces.find((x) => x.id === workspaceId)
+  const me = getMe()
+  if (!sch || !w || !isMember(db, me, w)) return failv("That schedule was deleted.")
+  if (!isWorkspaceAdmin(db, me, w) && sch.checkKind !== "none" && (!sch.enabled || !dryRun))
+    return failv("Only a Workspace Admin can run this check. Members can test checks of schedules that are on.")
+  if (sch.checkKind === "none") return failv("This schedule has no check to run. Add a check to the schedule first.")
+  if (!dryRun && !sch.enabled) return failv("Turn the schedule on before running its check for real, or run a test instead.")
+  if (checksInFlight.has(id)) return { ok: false, code: "check_running", error: "A check of this schedule is already running. Wait for it to finish." }
+  if (!dryRun) {
+    const held = precheckSchedule(db, sch, w)
+    if (held) return okv({ run: zeroExecution(id, held, true) })
+  }
+  checksInFlight.add(id)
+  try {
+    const probe = await probeLater(sch, w)
+    const live = getDb().schedules.find((x) => x.id === id)
+    if (!live) return failv("That schedule was deleted while its check ran.")
+    if (!dryRun && !live.enabled)
+      return { ok: false, code: "schedule_changed", error: "The schedule was turned off while its check ran, so the result was not saved." }
+    if (live.revision !== sch.revision || live.checkKind === "none")
+      return { ok: false, code: "schedule_changed", error: "The schedule was changed while its check ran. Run the check again." }
+    if (!dryRun) {
+      const settled = settleCheck(id, sch.revision, probe, true)
+      return settled
+        ? okv({ run: settled.run })
+        : { ok: false, code: "schedule_changed", error: "The schedule was changed while its check ran. Run the check again." }
+    }
+    const checkKind = live.checkKind
+    let run: ScheduleCheckRun | null = null
+    mutate((d) => {
+      const row = recordCheckRunDraft(d, {
+        scheduleId: id,
+        checkKind,
+        mode: live.mode,
+        status: probe.outcome === "anomaly" ? "failed" : probe.outcome,
+        exitCode: probe.exitCode,
+        signal: probe.signal,
+        error: probe.error,
+        durationMs: probe.durationMs,
+        manual: true,
+        dryRun: true,
+        confidentiality: probe.confidentiality,
+        output: probe.output,
+        triggeredSessionId: null,
+      })
+      run = { ...row }
+    })
+    return okv({ run: run! })
+  } finally {
+    checksInFlight.delete(id)
+  }
+}
+
+/** Demo: does what the server does when a schedule's time comes. */
+export async function simulateScheduledTime(id: ID): Promise<Result<string>> {
+  const db = getDb()
+  const sch = db.schedules.find((x) => x.id === id)
+  const w = sch && db.workspaces.find((x) => x.id === sch.workspaceId)
+  if (!sch || !w) return failv("That schedule was deleted.")
+  if (!isWorkspaceAdmin(db, getMe(), w)) return failv("Only a Workspace Admin can do this.")
+  if (!sch.enabled) return failv("Turn the schedule on first.")
+  if (sch.skillPath) {
+    const skill = simulateScheduleSkillCheck(id)
+    if (!skill.ok) return failv(skill.error)
+    const now = getDb().schedules.find((x) => x.id === id)
+    if (!now?.enabled) return okv(`${skill.value} No run started.`)
+  }
+  if (sch.checkKind === "none") {
+    const active = db.sessions.some((x) => x.id === sch.activeSessionId && !isTerminal(x))
+    const blocked = blockedReason(db, w)
+    const problem = launchProblem(db, sch, w)
+    const skip = active ? "the run before it was still going" : blocked ? blocked.replace(/\.$/, "") : problem
+    if (skip) {
+      mutate((d) => {
+        const s = d.schedules.find((x) => x.id === id)
+        if (s) s.lastSkip = { at: nowIso(), reason: skip.charAt(0).toLowerCase() + skip.slice(1) }
+      })
+      return okv(`The scheduled run was skipped: ${skip}.`)
+    }
+    let sid = ""
+    mutate((d) => {
+      const s = d.schedules.find((x) => x.id === id)!
+      s.lastSkip = null
+      sid = insertScheduledRunDraft(
+        d,
+        s,
+        d.workspaces.find((x) => x.id === w.id)!,
+      )
+    })
+    startScheduledRun(sid, sch)
+    return okv("A scheduled run started.")
+  }
+  const held = precheckSchedule(db, sch, w)
+  if (held) {
+    const run = zeroExecution(id, held, false)
+    return okv(`${checkStatusText(run.status, { mode: sch.mode, kind: sch.checkKind })}.`)
+  }
+  if (checksInFlight.has(id)) return failv("A check of this schedule is already running. Wait for it to finish.")
+  checksInFlight.add(id)
+  try {
+    const probe = await probeLater(sch, w)
+    const settled = settleCheck(id, sch.revision, probe, false)
+    if (!settled) return failv("The schedule was changed while its check ran.")
+    const detail = runResult(settled.run)
+    return okv(`${checkStatusText(settled.run.status, { mode: sch.mode, kind: sch.checkKind })}${detail ? `: ${detail.replace(/\.$/, "")}` : ""}.`)
+  } finally {
+    checksInFlight.delete(id)
+  }
+}

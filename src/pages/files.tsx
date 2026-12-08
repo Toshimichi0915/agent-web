@@ -9,7 +9,6 @@ import {
   GitBranchIcon,
   GitCompareIcon,
   HardDriveIcon,
-  MoreHorizontalIcon,
   PencilIcon,
   RefreshCwIcon,
   Trash2Icon,
@@ -18,26 +17,30 @@ import {
 } from "lucide-react"
 import * as React from "react"
 import { Link, useNavigate, useParams, useSearchParams } from "react-router"
-import { toast } from "sonner"
 
 import { TopBar } from "@/components/layout/app-shell"
-import { Callout, CopyButton, EmptyState, IconBtn, PiBadge, Pill, toastResult } from "@/components/shared"
+import { Callout, CopyButton, EmptyState, IconBtn, PageHeader, PiBadge, Pill, RowMenu, toastResult, type Tone } from "@/components/shared"
 import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
+import { useBusy } from "@/hooks/use-busy"
 import { addUpload, clearCache, containsGit, deletePath, deleteUpload, editWorkspaceFile, nodeSize } from "@/lib/actions"
-import { bytes, mb, plural, relTime } from "@/lib/format"
+import { bytes, fullTime, mb, plural, relTime } from "@/lib/format"
 import { isMember, userName } from "@/lib/perms"
 import { workspaceFileUrl } from "@/lib/skills"
-import { diskUsedMb, sshConnectedUsers, sshHomesTotal } from "@/lib/ssh"
+import { diskUsedMb, sshHomesTotal } from "@/lib/ssh"
 import { confirm, useDb, useMe } from "@/lib/store"
-import type { FsNode, GitFileChange, Workspace } from "@/lib/types"
+import { toast } from "@/lib/toast"
+import type { FsNode, GitRepo, Upload, Workspace } from "@/lib/types"
 import { cn } from "@/lib/utils"
-import { WorkspaceMissing } from "@/pages/new-session"
+import { WorkspaceUnavailable } from "@/pages/workspace"
+
+const LARGE_FILE_BYTES = 1024 * 1024
+
+const pageUrl = (w: Workspace, path: string, tab?: Tab) => `${workspaceFileUrl(w.id, path)}${tab ? `?tab=${tab}` : ""}`
 
 function download(name: string, content: string) {
   const url = URL.createObjectURL(new Blob([content], { type: "application/octet-stream" }))
@@ -48,140 +51,306 @@ function download(name: string, content: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-function resolve(root: FsNode, parts: string[]): FsNode | null {
+const downloadNode = (node: FsNode) => download(node.name, node.content ?? `(${node.name}: simulated file content)`)
+
+function resolve(root: FsNode, path: string): FsNode | null {
   let cur = root
-  for (const p of parts) {
-    const next = cur.children?.find((c) => c.name === p)
+  for (const part of path ? path.split("/") : []) {
+    const next = cur.children?.find((c) => c.name === part)
     if (!next) return null
     cur = next
   }
   return cur
 }
 
-// ───────────────────────── disk meter ─────────────────────────
-
-export function DiskMeter({ workspace: w, showClear = true }: { workspace: Workspace; showClear?: boolean }) {
-  const db = useDb()
-  const used = diskUsedMb(w)
-  const pct = (used / w.quotaMb) * 100
-  const warn = pct >= 85
-  const over = pct >= 100
-  const seg = (v: number) => `${Math.min(100, (v / w.quotaMb) * 100)}%`
-  const buckets = [
-    { key: "workspace", label: "Project files", hint: "Everything in this workspace", v: w.usageMb.workspace, color: "bg-sky-500" },
-    { key: "cache", label: "Caches", hint: "Downloaded packages and build output", v: w.usageMb.cache, color: "bg-violet-500" },
-    { key: "uploads", label: "Uploads", hint: "Files people attached", v: w.usageMb.uploads, color: "bg-emerald-500" },
-    { key: "shell", label: "SSH home folders", hint: "Members' private home folders (~)", v: sshHomesTotal(w), color: "bg-amber-500" },
-  ]
-  const running = db.sessions.some((s) => s.workspaceId === w.id && s.status === "running")
-  const sshUsers = sshConnectedUsers(db, w.id)
-  const clearBlocked = running
-    ? "Caches can't be cleared while a session is running here."
-    : sshUsers.length
-      ? `Caches can't be cleared while someone is connected over SSH (${sshUsers.join(", ")}).`
-      : null
-  const clear = async () => {
-    if (
-      await confirm({
-        title: "Clear caches?",
-        description: `Frees ${mb(w.usageMb.cache)} of package and build caches (npm, pip, cargo, Go modules). Idle sessions and SSH sandboxes on this workspace restart the next time they are used, and the first build afterwards is slower. Your files are not touched.`,
-        confirmText: "Clear caches",
-      })
-    )
-      toastResult(clearCache(w.id), "Cache cleared")
-  }
+function Busy({ children, className }: { children: React.ReactNode; className?: string }) {
   return (
-    <div className={cn("rounded-xl border bg-card p-4", warn && "border-amber-600/40")}>
+    <span role="status" className={cn("inline-flex items-center gap-1.5 text-muted-foreground", className)}>
+      <Spinner decorative className="size-3.5" /> {children}
+    </span>
+  )
+}
+
+function Panel({ children }: { children: React.ReactNode }) {
+  return <div className="flex items-center justify-center rounded-xl border py-14 text-sm">{children}</div>
+}
+
+function Problem({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div role="alert">
+      <Callout tone="rose" title={title}>
+        {children}
+      </Callout>
+    </div>
+  )
+}
+
+const BUCKETS = [
+  { key: "workspace", label: "Project files", hint: "Everything in this workspace", color: "bg-sky-600 dark:bg-sky-500" },
+  { key: "cache", label: "Caches", hint: "Downloaded packages and build output", color: "bg-violet-600 dark:bg-violet-500" },
+  { key: "uploads", label: "Uploads", hint: "Files people attached", color: "bg-emerald-600 dark:bg-emerald-500" },
+  { key: "shell", label: "SSH home folders", hint: "Members' private home folders (~)", color: "bg-amber-600 dark:bg-amber-500" },
+] as const
+
+export function DiskMeter({ workspace: w }: { workspace: Workspace }) {
+  const [busy, run] = useBusy()
+  const [error, setError] = React.useState<string | null>(null)
+  const usage = { ...w.usageMb, shell: sshHomesTotal(w) }
+  const used = diskUsedMb(w)
+  const percent = Math.floor((used / w.quotaMb) * 100)
+  const level = percent >= 100 ? "over" : percent >= 85 ? "warn" : "ok"
+
+  const clear = async () => {
+    const confirmed = await confirm({
+      title: "Clear caches?",
+      description: `Frees ${mb(usage.cache)} of package and build caches (npm, pip, cargo, Go modules). Idle sessions and SSH sandboxes on this workspace restart the next time they are used, and the first build afterwards is slower. Your files are not touched.`,
+      confirmText: "Clear caches",
+    })
+    if (!confirmed) return
+    await run(async () => {
+      setError(null)
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const r = clearCache(w.id)
+      if (r.ok) toast.success("Cache cleared")
+      else setError(r.error)
+    })
+  }
+
+  return (
+    <section aria-labelledby={`disk-usage-${w.id}`} className={cn("rounded-xl border bg-card p-4", level !== "ok" && "border-amber-600/40")}>
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <div className="flex items-center gap-2 text-sm">
-          <HardDriveIcon className="size-4 text-muted-foreground" />
-          <span className="font-medium">Disk usage</span>
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <HardDriveIcon className="size-4 text-muted-foreground" aria-hidden />
+          <h2 id={`disk-usage-${w.id}`} className="font-medium">
+            Disk usage
+          </h2>
           <span
             className={cn(
-              "text-muted-foreground tabular-nums",
-              warn && "font-medium text-amber-700 dark:text-amber-400",
-              over && "text-rose-700 dark:text-rose-400",
+              "tabular-nums",
+              level === "over"
+                ? "font-medium text-rose-700 dark:text-rose-400"
+                : level === "warn"
+                  ? "font-medium text-amber-700 dark:text-amber-400"
+                  : "text-muted-foreground",
             )}
           >
-            {mb(used)} of {mb(w.quotaMb)} ({Math.round(pct)}%)
+            {mb(used)} of {mb(w.quotaMb)} ({percent}%)
           </span>
-          {warn && <Pill tone={over ? "rose" : "amber"}>{over ? "Over quota" : "Almost full"}</Pill>}
+          {level !== "ok" && <Pill tone={level === "over" ? "rose" : "amber"}>{level === "over" ? "Over quota" : "Almost full"}</Pill>}
         </div>
-        {showClear && (
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void clear()}
-            disabled={w.usageMb.cache === 0 || !!clearBlocked}
-            aria-describedby={clearBlocked ? `clear-why-${w.id}` : undefined}
-          >
-            Clear caches
-          </Button>
-        )}
+        <Button variant="outline" size="sm" disabled={busy} onClick={() => void clear()}>
+          {busy ? <Busy className="text-inherit">Clearing…</Busy> : "Clear caches"}
+        </Button>
       </div>
-      {showClear && clearBlocked && w.usageMb.cache > 0 && (
-        <p id={`clear-why-${w.id}`} className="mt-1 text-right text-xs text-muted-foreground">
-          {clearBlocked}
+      {error && (
+        <p role="alert" className="mt-2 text-right text-[0.8125rem] text-destructive">
+          {error}
         </p>
       )}
       <div
         className="mt-3 flex h-2.5 w-full overflow-hidden rounded-full bg-muted"
         role="img"
-        aria-label={`Disk usage ${Math.round(pct)}% of quota: ${buckets.map((b) => `${b.label} ${mb(b.v)}`).join(", ")}`}
+        aria-label={`Disk usage ${percent}% of quota: ${BUCKETS.map((b) => `${b.label} ${mb(usage[b.key])}`).join(", ")}`}
       >
-        {buckets.map((b) => (
-          <span key={b.key} className={cn("h-full border-r border-background last:border-r-0", b.color)} style={{ width: seg(b.v) }} />
+        {BUCKETS.map((b) => (
+          <span
+            key={b.key}
+            className={cn("h-full border-r border-background last:border-r-0", b.color)}
+            style={{ width: `${Math.min(100, (usage[b.key] / w.quotaMb) * 100)}%` }}
+          />
         ))}
       </div>
       <dl className="mt-3 grid gap-x-6 gap-y-1.5 text-[0.8125rem] sm:grid-cols-2">
-        {buckets.map((b) => (
-          <div key={b.key} className="flex items-center gap-2">
+        {BUCKETS.map((b) => (
+          <div key={b.key} className="flex flex-wrap items-center gap-x-2">
             <span className={cn("size-2.5 shrink-0 rounded-sm", b.color)} aria-hidden />
-            <dt className="font-mono">{b.label}</dt>
-            <dd className="ml-auto text-muted-foreground tabular-nums sm:ml-0">{mb(b.v)}</dd>
-            <span className="hidden text-xs text-muted-foreground lg:inline">· {b.hint}</span>
+            <dt>{b.label}</dt>
+            <dd className="ml-auto text-muted-foreground tabular-nums sm:ml-0">{mb(usage[b.key])}</dd>
+            <dd className="hidden w-full pl-4.5 text-xs text-muted-foreground sm:block">{b.hint}</dd>
           </div>
         ))}
       </dl>
-      {warn && (
-        <p className="mt-3 text-[0.8125rem] text-amber-800 dark:text-amber-300">
-          {over
-            ? "This workspace is over its quota. New turns are refused until you free up space."
-            : "This workspace is at 85% or more of its quota. Sessions fail when it fills up."}{" "}
-          Delete files or uploads, clear caches, or reset{" "}
-          <Link to={`/settings/workspace/${w.id}/ssh`} className="underline underline-offset-2">
-            SSH home folders
-          </Link>
-          .
+      <div role="status">
+        {level !== "ok" && (
+          <p className="mt-3 text-[0.8125rem] text-amber-800 dark:text-amber-300">
+            {level === "over"
+              ? "This workspace is over its quota. New turns and SSH connections are refused until you free up space."
+              : "This workspace is at 85% or more of its quota. Sessions fail when it fills up."}{" "}
+            Delete files or uploads, clear caches, or reset{" "}
+            <Link to={`/settings/workspace/${w.id}/ssh`} className="underline underline-offset-2">
+              SSH home folders
+            </Link>
+            .
+          </p>
+        )}
+      </div>
+    </section>
+  )
+}
+
+function Crumbs({ w, path }: { w: Workspace; path: string }) {
+  const parts = path ? path.split("/") : []
+  const crumbs = [{ label: "Files", path: "" }, ...parts.map((label, i) => ({ label, path: parts.slice(0, i + 1).join("/") }))]
+  return (
+    <nav aria-label="Path" className="mb-3 flex flex-wrap items-center gap-0.5 font-mono text-[0.8125rem]">
+      {crumbs.map((c, i) => (
+        <React.Fragment key={c.path}>
+          {i > 0 && <ChevronRightIcon className="size-3.5 text-muted-foreground" aria-hidden />}
+          {i === crumbs.length - 1 ? (
+            <span aria-current="page" className="px-1 py-0.5 font-medium">
+              {c.label}
+            </span>
+          ) : (
+            <Link
+              to={pageUrl(w, c.path)}
+              className="rounded px-1 py-0.5 text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {c.label}
+            </Link>
+          )}
+        </React.Fragment>
+      ))}
+    </nav>
+  )
+}
+
+const NOUN: Record<FsNode["type"], string> = { dir: "folder", file: "file", symlink: "link", other: "item" }
+const NOT_OPENABLE: Partial<Record<FsNode["type"], { label: string; why: string }>> = {
+  symlink: { label: "Link", why: "A link to another location. Links can't be opened here, but you can delete them." },
+  other: { label: "Special file", why: "Not a regular file or folder, so it can't be opened here. You can delete it." },
+}
+
+function NotFound({ w, path }: { w: Workspace; path: string }) {
+  return (
+    <div role="alert">
+      <EmptyState
+        icon={<FileIcon />}
+        title="File was not found."
+        description="It may have been deleted or moved by a session."
+        action={
+          path ? (
+            <Button asChild variant="outline">
+              <Link to={pageUrl(w, "")}>Back to all files</Link>
+            </Button>
+          ) : undefined
+        }
+      />
+    </div>
+  )
+}
+
+function FileView({ w, path, node, onDelete }: { w: Workspace; path: string; node: FsNode; onDelete: () => void }) {
+  const [editing, setEditing] = React.useState(false)
+  const [draft, setDraft] = React.useState("")
+  const kind = node.binary ? "binary" : node.content === undefined && nodeSize(node) > LARGE_FILE_BYTES ? "large" : "text"
+  const text = node.content ?? ""
+  const dirty = editing && draft !== text
+
+  const cancel = async () => {
+    if (
+      dirty &&
+      !(await confirm({
+        title: `Discard unsaved changes to ${node.name}?`,
+        description: "Your edits haven't been saved yet.",
+        confirmText: "Discard changes",
+        destructive: true,
+      }))
+    )
+      return
+    setEditing(false)
+  }
+  const save = () => {
+    if (toastResult(editWorkspaceFile(w.id, path, draft), `Saved ${node.name}`)) setEditing(false)
+  }
+
+  return (
+    <div className="overflow-hidden rounded-xl border bg-card">
+      <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
+        <FileTextIcon className="size-4 text-muted-foreground" aria-hidden />
+        <h2 className="min-w-0 truncate font-mono text-sm font-medium">{node.name}</h2>
+        {dirty && <Pill tone="amber">Unsaved changes</Pill>}
+        <div className="ml-auto flex items-center gap-1">
+          {editing ? (
+            <>
+              <Button variant="outline" size="sm" onClick={() => void cancel()}>
+                <XIcon /> Cancel
+              </Button>
+              <Button size="sm" disabled={!dirty} onClick={save}>
+                <CheckIcon /> Save file
+              </Button>
+            </>
+          ) : (
+            <>
+              {kind === "text" && <CopyButton text={text} label="Copy file contents" />}
+              {kind === "text" && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setDraft(text)
+                    setEditing(true)
+                  }}
+                >
+                  <PencilIcon /> Edit
+                </Button>
+              )}
+              <Button variant="outline" size="sm" onClick={() => downloadNode(node)}>
+                <DownloadIcon /> Download
+              </Button>
+              <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={onDelete}>
+                <Trash2Icon /> Delete
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+      {editing ? (
+        <div className="p-3">
+          <Textarea
+            aria-label={`Edit ${node.name}`}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            rows={18}
+            className="font-mono text-xs leading-relaxed"
+            spellCheck={false}
+            autoFocus
+          />
+        </div>
+      ) : kind === "text" && text ? (
+        <pre
+          tabIndex={0}
+          aria-label={`Contents of ${node.name}`}
+          className="max-h-[65svh] overflow-auto p-3 font-mono text-xs leading-relaxed outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+        >
+          {text}
+        </pre>
+      ) : (
+        <p className="px-4 py-10 text-center text-sm text-muted-foreground">
+          {kind === "text"
+            ? "This file is empty."
+            : kind === "large"
+              ? "This file is too large to show here. Download it to view."
+              : "This file isn't text, so it can't be shown here. Download it to view."}
         </p>
       )}
     </div>
   )
 }
 
-// ───────────────────────── files tab ─────────────────────────
-
-function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
+function Browse({ w, path }: { w: Workspace; path: string }) {
   const navigate = useNavigate()
-  const base = `/w/${w.id}/files`
-  const node = resolve(w.files, parts)
-  const path = parts.join("/")
-  const [editing, setEditing] = React.useState(false)
-  const [draft, setDraft] = React.useState("")
+  const node = resolve(w.files, path)
 
-  React.useEffect(() => {
-    setEditing(false)
-  }, [w.id, path])
-
-  const remove = async (target: FsNode, targetPath: string) => {
-    const git = containsGit(target)
-    const okd = await confirm({
-      title: `Delete ${target.type === "dir" ? "folder" : "file"} “${target.name}”?`,
+  const remove = async (target: string, entry: FsNode) => {
+    const targetName = target.split("/").pop()!
+    const git = containsGit(entry)
+    const confirmed = await confirm({
+      title: `Delete ${NOUN[entry.type]} “${targetName}”?`,
       description: (
         <>
           <p>
-            <span className="font-mono text-foreground">{targetPath}</span> ({bytes(nodeSize(target))}) is permanently deleted from the workspace. This cannot
-            be undone.
+            <span className="font-mono wrap-anywhere text-foreground">{target}</span> {entry.type === "dir" && "and everything in it "}will be permanently
+            deleted from the workspace. This cannot be undone.
           </p>
           {git && (
             <p className="rounded-lg border border-rose-600/30 bg-rose-500/10 px-3 py-2 text-rose-900 dark:text-rose-200">
@@ -192,177 +361,58 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
       ),
       confirmText: "Delete",
       destructive: true,
-      requireText: git ? target.name : undefined,
+      requireText: git ? targetName : undefined,
     })
-    if (!okd) return
-    if (toastResult(deletePath(w.id, targetPath), `Deleted ${target.name}`) && (targetPath === path || path.startsWith(`${targetPath}/`)))
-      navigate(workspaceFileUrl(w.id, targetPath.split("/").slice(0, -1).join("/")))
+    if (!confirmed) return
+    if (toastResult(deletePath(w.id, target), `Deleted ${targetName}`) && (target === path || path.startsWith(`${target}/`)))
+      navigate(pageUrl(w, target.split("/").slice(0, -1).join("/")))
   }
 
-  const crumbs = (
-    <nav aria-label="Path" className="mb-3 flex flex-wrap items-center gap-0.5 font-mono text-[0.8125rem]">
-      <Link to={base} className="rounded px-1 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground">
-        Files
-      </Link>
-      {parts.map((p, i) => (
-        <React.Fragment key={i}>
-          <ChevronRightIcon className="size-3.5 text-muted-foreground" aria-hidden />
-          {i === parts.length - 1 ? (
-            <span aria-current="page" className="px-1 py-0.5 font-medium">
-              {p}
-            </span>
-          ) : (
-            <Link
-              to={workspaceFileUrl(w.id, parts.slice(0, i + 1).join("/"))}
-              className="rounded px-1 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-            >
-              {p}
-            </Link>
-          )}
-        </React.Fragment>
-      ))}
-    </nav>
-  )
-
-  if (!node)
+  if (!node) return <NotFound w={w} path={path} />
+  const blockedHere = NOT_OPENABLE[node.type]
+  if (blockedHere)
     return (
-      <>
-        {crumbs}
-        <EmptyState
-          icon={<FileIcon />}
-          title="This path no longer exists"
-          description="It may have been deleted or moved by a session."
-          action={
-            <Button asChild variant="outline">
-              <Link to={base}>Back to all files</Link>
+      <EmptyState
+        icon={<FileIcon />}
+        title={blockedHere.why}
+        action={
+          <div className="flex flex-wrap justify-center gap-2">
+            <Button variant="outline" className="text-destructive hover:text-destructive" onClick={() => void remove(path, node)}>
+              <Trash2Icon /> Delete
             </Button>
-          }
-        />
-      </>
-    )
-
-  if (node.type === "file") {
-    const lines = (node.content ?? "").split("\n")
-    const dirty = editing && draft !== (node.content ?? "")
-    const startEdit = () => {
-      setDraft(node.content ?? "")
-      setEditing(true)
-    }
-    const cancelEdit = async () => {
-      if (
-        dirty &&
-        !(await confirm({
-          title: `Discard unsaved changes to ${node.name}?`,
-          description: "Your edits haven't been saved yet.",
-          confirmText: "Discard changes",
-          destructive: true,
-        }))
-      )
-        return
-      setEditing(false)
-    }
-    const saveEdit = () => {
-      if (toastResult(editWorkspaceFile(w.id, path, draft), `Saved ${node.name}`)) {
-        setEditing(false)
-      }
-    }
-    return (
-      <>
-        {crumbs}
-        <div className="overflow-hidden rounded-xl border bg-card">
-          <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
-            <FileTextIcon className="size-4 text-muted-foreground" />
-            <span className="font-mono text-sm font-medium">{node.name}</span>
-            <span className="text-xs text-muted-foreground">
-              {bytes(nodeSize(node))}
-              {node.modified ? ` · modified ${relTime(node.modified)}` : ""}
-            </span>
-            {dirty && <Pill tone="amber">Unsaved changes</Pill>}
-            <div className="ml-auto flex flex-wrap items-center gap-1">
-              {!node.binary && !editing && (
-                <>
-                  <CopyButton text={node.content ?? ""} label="Copy file contents" />
-                  <Button variant="outline" size="sm" onClick={startEdit}>
-                    <PencilIcon /> Edit
-                  </Button>
-                </>
-              )}
-              {editing ? (
-                <>
-                  <Button variant="outline" size="sm" onClick={() => void cancelEdit()}>
-                    <XIcon /> Cancel
-                  </Button>
-                  <Button size="sm" disabled={!dirty} onClick={saveEdit}>
-                    <CheckIcon /> Save file
-                  </Button>
-                </>
-              ) : (
-                <>
-                  <Button variant="outline" size="sm" onClick={() => download(node.name, node.content ?? "")}>
-                    <DownloadIcon /> Download
-                  </Button>
-                  <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={() => void remove(node, path)}>
-                    <Trash2Icon /> Delete
-                  </Button>
-                </>
-              )}
-            </div>
+            <Button asChild variant="outline">
+              <Link to={pageUrl(w, path.split("/").slice(0, -1).join("/"))}>Back to the folder</Link>
+            </Button>
           </div>
-          {node.binary ? (
-            <p className="px-4 py-10 text-center text-sm text-muted-foreground">Binary file — download it to view.</p>
-          ) : editing ? (
-            <div className="p-3">
-              <Textarea
-                aria-label={`Edit ${node.name}`}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                rows={18}
-                className="font-mono text-xs leading-relaxed"
-                spellCheck={false}
-                autoFocus
-              />
-            </div>
-          ) : (
-            <pre tabIndex={0} aria-label={`Contents of ${node.name}`} className="max-h-[65svh] overflow-auto py-2 font-mono text-xs leading-relaxed">
-              {lines.map((l, i) => (
-                <div key={i} className="flex">
-                  <span className="w-12 shrink-0 pr-3 text-right text-muted-foreground/70 select-none" aria-hidden>
-                    {i + 1}
-                  </span>
-                  <span className="pr-4 whitespace-pre">{l || " "}</span>
-                </div>
-              ))}
-            </pre>
-          )}
-        </div>
-      </>
+        }
+      />
     )
-  }
+  if (node.type === "file") return <FileView key={path} w={w} path={path} node={node} onDelete={() => void remove(path, node)} />
 
-  const children = [...(node.children ?? [])]
+  const name = path.split("/").pop()!
+  const entries = (node.children ?? [])
     .filter((c) => c.name !== ".git")
     .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1))
   return (
     <>
-      {crumbs}
       {node.hasGit && (
         <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 px-3 py-2 text-[0.8125rem]">
-          <FolderGit2Icon className="size-4 text-muted-foreground" />
+          <FolderGit2Icon className="size-4 text-muted-foreground" aria-hidden />
           <span>This folder is a Git repository.</span>
           <Button asChild variant="link" size="sm" className="h-auto p-0">
-            <Link to={`${base}?tab=changes&repo=${encodeURIComponent(path)}`}>View uncommitted changes</Link>
+            <Link to={pageUrl(w, path, "changes")}>View uncommitted changes</Link>
           </Button>
         </div>
       )}
-      {children.length === 0 ? (
+      {entries.length === 0 ? (
         <EmptyState
           icon={<FolderIcon />}
           title="This folder is empty"
-          description={parts.length === 0 ? "Start a session and the agent's files will appear here." : undefined}
+          description={path ? undefined : "Files the agent creates in this workspace will appear here."}
         />
       ) : (
         <div className="overflow-hidden rounded-xl border bg-card">
-          <Table>
+          <Table aria-label={`Contents of ${name || "the workspace"}`}>
             <TableHeader>
               <TableRow>
                 <TableHead>Name</TableHead>
@@ -374,56 +424,67 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {children.map((c) => {
-                const cp = [...parts, c.name].join("/")
+              {entries.map((e) => {
+                const entryPath = path ? `${path}/${e.name}` : e.name
+                const blocked = NOT_OPENABLE[e.type]
+                const Icon = e.type !== "dir" ? FileIcon : e.hasGit ? FolderGit2Icon : FolderIcon
+                const label = (
+                  <>
+                    <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                    <span className="truncate font-mono text-[0.8125rem]">{e.name}</span>
+                  </>
+                )
                 return (
-                  <TableRow key={c.name}>
+                  <TableRow key={e.name}>
                     <TableCell className="max-w-0">
-                      <Link
-                        to={workspaceFileUrl(w.id, cp)}
-                        className="flex items-center gap-2 rounded outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
-                      >
-                        {c.type === "dir" ? (
-                          c.hasGit ? (
-                            <FolderGit2Icon className="size-4 shrink-0 text-muted-foreground" />
-                          ) : (
-                            <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
-                          )
+                      <div className="flex items-center gap-2">
+                        {blocked ? (
+                          <span className="flex min-w-0 items-center gap-2">{label}</span>
                         ) : (
-                          <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+                          <Link
+                            to={pageUrl(w, entryPath)}
+                            className="flex min-w-0 items-center gap-2 rounded outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                          >
+                            {label}
+                          </Link>
                         )}
-                        <span className="truncate font-mono text-[0.8125rem]">{c.name}</span>
-                        {c.hasGit && <Pill icon={<GitBranchIcon />}>git repo</Pill>}
-                      </Link>
+                        {blocked && (
+                          <Pill title={blocked.why} focusable>
+                            {blocked.label}
+                          </Pill>
+                        )}
+                        {e.hasGit && <Pill icon={<GitBranchIcon />}>git repo</Pill>}
+                      </div>
+                      <p className="mt-0.5 pl-6 text-xs text-muted-foreground sm:hidden">
+                        {e.type === "file" && `${bytes(nodeSize(e))} · `}
+                        {relTime(e.modified)}
+                      </p>
                     </TableCell>
-                    <TableCell className="hidden text-right text-muted-foreground tabular-nums sm:table-cell">{bytes(nodeSize(c))}</TableCell>
-                    <TableCell className="hidden text-muted-foreground sm:table-cell">{c.modified ? relTime(c.modified) : "—"}</TableCell>
+                    <TableCell className="hidden text-right text-muted-foreground tabular-nums sm:table-cell">
+                      {e.type === "file" ? bytes(nodeSize(e)) : "—"}
+                    </TableCell>
+                    <TableCell className="hidden text-muted-foreground sm:table-cell" title={fullTime(e.modified)}>
+                      {e.modified ? relTime(e.modified) : "—"}
+                    </TableCell>
                     <TableCell>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon-sm" aria-label={`Actions for ${c.name}`}>
-                            <MoreHorizontalIcon />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          {c.type === "file" && (
-                            <DropdownMenuItem onSelect={() => download(c.name, c.content ?? "")}>
-                              <DownloadIcon /> Download
-                            </DropdownMenuItem>
-                          )}
-                          {c.hasGit && (
-                            <DropdownMenuItem asChild>
-                              <Link to={`${base}?tab=changes&repo=${encodeURIComponent(cp)}`}>
-                                <GitCompareIcon /> View changes
-                              </Link>
-                            </DropdownMenuItem>
-                          )}
-                          {(c.type === "file" || c.hasGit) && <DropdownMenuSeparator />}
-                          <DropdownMenuItem variant="destructive" onSelect={() => void remove(c, cp)}>
-                            <Trash2Icon /> Delete
+                      <RowMenu label={`Actions for ${e.name}`}>
+                        {e.type === "file" && (
+                          <DropdownMenuItem onSelect={() => downloadNode(e)}>
+                            <DownloadIcon /> Download
                           </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
+                        )}
+                        {e.hasGit && (
+                          <DropdownMenuItem asChild>
+                            <Link to={pageUrl(w, entryPath, "changes")}>
+                              <GitCompareIcon /> View changes
+                            </Link>
+                          </DropdownMenuItem>
+                        )}
+                        {(e.type === "file" || e.hasGit) && <DropdownMenuSeparator />}
+                        <DropdownMenuItem variant="destructive" onSelect={() => void remove(entryPath, e)}>
+                          <Trash2Icon /> Delete
+                        </DropdownMenuItem>
+                      </RowMenu>
                     </TableCell>
                   </TableRow>
                 )
@@ -439,189 +500,185 @@ function FilesTab({ w, parts }: { w: Workspace; parts: string[] }) {
   )
 }
 
-// ───────────────────────── changes tab ─────────────────────────
+type Change = { code: string; path: string; diff: string }
 
-const STATUS: Record<GitFileChange["status"], { label: string; tone: "amber" | "emerald" | "rose" | "neutral" | "sky" }> = {
-  M: { label: "Modified", tone: "amber" },
-  A: { label: "Added", tone: "emerald" },
-  D: { label: "Deleted", tone: "rose" },
-  "??": { label: "New file", tone: "neutral" },
-  R: { label: "Renamed", tone: "sky" },
+function changesOf(repo: GitRepo): Change[] {
+  return repo.changes.map((c) => ({ code: c.status === "??" ? "??" : c.staged ? `${c.status} ` : ` ${c.status}`, path: c.path, diff: c.diff }))
+}
+
+function changeKind(code: string): { label: string; tone: Tone } {
+  if (code === "??") return { label: "New file", tone: "neutral" }
+  if (code.includes("U") || code === "AA" || code === "DD") return { label: "Conflict", tone: "rose" }
+  if (code.includes("D")) return { label: "Deleted", tone: "rose" }
+  if (code.includes("R")) return { label: "Renamed", tone: "sky" }
+  if (code.includes("A")) return { label: "Added", tone: "emerald" }
+  return { label: "Modified", tone: "amber" }
+}
+
+function diffLines(text: string): { line: string; className: string }[] {
+  let header = true
+  return text
+    .replace(/\n$/, "")
+    .split("\n")
+    .map((line) => {
+      const file = line.startsWith("diff --git ")
+      const hunk = line.startsWith("@@")
+      if (file || hunk) header = file
+      const className = file
+        ? "mt-2 border-t pt-2 font-semibold first:mt-0 first:border-t-0 first:pt-0"
+        : header
+          ? "text-muted-foreground"
+          : hunk
+            ? "bg-sky-500/10 text-sky-800 dark:text-sky-300"
+            : line.startsWith("+")
+              ? "bg-emerald-500/12 text-emerald-900 dark:text-emerald-200"
+              : line.startsWith("-")
+                ? "bg-rose-500/12 text-rose-900 dark:text-rose-200"
+                : ""
+      return { line, className }
+    })
 }
 
 function Diff({ text }: { text: string }) {
   return (
-    <pre tabIndex={0} className="max-h-[55svh] overflow-auto py-2 font-mono text-xs leading-relaxed">
-      {text
-        .split("\n")
-        .filter((l) => !/^(diff --git |index [0-9a-f]+\.\.|--- |\+\+\+ |new file mode|deleted file mode)/.test(l))
-        .map((l, i) => {
-          const add = l.startsWith("+") && !l.startsWith("+++")
-          const del = l.startsWith("-") && !l.startsWith("---")
-          const hunk = l.startsWith("@@")
-          return (
-            <div
-              key={i}
-              className={cn(
-                "px-3 whitespace-pre",
-                add && "bg-emerald-500/12 text-emerald-900 dark:text-emerald-200",
-                del && "bg-rose-500/12 text-rose-900 dark:text-rose-200",
-                hunk && "bg-sky-500/10 text-sky-800 dark:text-sky-300",
-                (l.startsWith("+++") || l.startsWith("---") || l.startsWith("diff")) && "text-muted-foreground",
-              )}
-            >
-              {l || " "}
-            </div>
-          )
-        })}
+    <pre
+      tabIndex={0}
+      aria-label="Diff"
+      className="max-h-[55svh] overflow-auto py-2 font-mono text-xs leading-relaxed outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+    >
+      {diffLines(text).map(({ line, className }, i) => (
+        <div key={i} className={cn("px-3 whitespace-pre", className)}>
+          {line || " "}
+        </div>
+      ))}
     </pre>
   )
 }
 
-function ChangesTab({ w }: { w: Workspace }) {
+function Changes({ w, path }: { w: Workspace; path: string }) {
   const db = useDb()
-  const [params, setParams] = useSearchParams()
-  const repoPath = params.get("repo") ?? w.repos[0]?.path ?? ""
-  const repo = w.repos.find((r) => r.path === repoPath)
-  const [sel, setSel] = React.useState(0)
+  const node = resolve(w.files, path)
+  const isRepo = node?.type === "dir" && !!node.hasGit
+  const repo = isRepo ? w.repos.find((r) => r.path === path) : undefined
   const [loading, setLoading] = React.useState(true)
-  const lowDisk = db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb
+  const [checks, setChecks] = React.useState(0)
 
   React.useEffect(() => {
-    setSel(0)
+    if (!isRepo) return
     setLoading(true)
     const t = setTimeout(() => setLoading(false), 700)
     return () => clearTimeout(t)
-  }, [repoPath, w.id])
+  }, [isRepo, w.id, path, checks])
 
-  if (!w.repos.length)
+  if (!node) return <NotFound w={w} path={path} />
+  if (!isRepo)
     return (
       <EmptyState
         icon={<GitCompareIcon />}
-        title="No Git repositories found"
-        description="Folders that contain a .git directory show up here so you can review what the agent changed."
+        title={node.type === "dir" ? "This folder isn't a Git repository" : "This is a file, not a Git repository"}
+        description="Open a folder marked “git repo” on the Browse tab, then choose Changes to review what the agent changed there."
+        action={
+          <Button asChild variant="outline">
+            <Link to={pageUrl(w, path)}>Back to Browse</Link>
+          </Button>
+        }
       />
     )
-  const change = repo?.changes[sel]
 
+  const lowDisk = db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb
+  const changes = repo ? changesOf(repo) : []
+  const diff = changes
+    .filter((c) => c.code !== "??")
+    .map((c) => c.diff.replace(/\n$/, ""))
+    .join("\n")
   return (
     <>
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <label htmlFor="repo-select" className="text-sm text-muted-foreground">
-          Repository
-        </label>
-        <Select
-          value={repoPath}
-          onValueChange={(v) => {
-            const next = new URLSearchParams(params)
-            next.set("repo", v)
-            setParams(next, { replace: true })
-          }}
-        >
-          <SelectTrigger id="repo-select" className="w-56 font-mono text-[0.8125rem]">
-            <SelectValue placeholder="Choose a repository" />
-          </SelectTrigger>
-          <SelectContent>
-            {w.repos.map((r) => (
-              <SelectItem key={r.path} value={r.path} className="font-mono text-[0.8125rem]">
-                {r.path || "."}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        {repo && !loading && (
-          <>
-            <Pill icon={<GitBranchIcon />}>{repo.branch}</Pill>
-            {(repo.ahead > 0 || repo.behind > 0) && (
-              <span className="text-xs text-muted-foreground">
-                {[repo.ahead > 0 && `${plural(repo.ahead, "commit")} not pushed yet`, repo.behind > 0 && `${plural(repo.behind, "commit")} behind the remote`]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </span>
-            )}
-          </>
+      <div className="mb-3 flex min-h-7 flex-wrap items-center gap-2">
+        {!loading && repo && <Pill icon={<GitBranchIcon />}>{repo.branch}</Pill>}
+        {!loading && repo && (repo.ahead > 0 || repo.behind > 0) && (
+          <span className="text-xs text-muted-foreground">
+            {[repo.ahead > 0 && `${plural(repo.ahead, "commit")} not pushed yet`, repo.behind > 0 && `${plural(repo.behind, "commit")} behind the remote`]
+              .filter(Boolean)
+              .join(" · ")}
+          </span>
         )}
-        <Button
-          variant="ghost"
-          size="sm"
-          className="ml-auto"
-          disabled={loading}
-          onClick={() => {
-            setLoading(true)
-            setTimeout(() => setLoading(false), 700)
-          }}
-        >
-          <RefreshCwIcon className={cn(loading && "animate-spin motion-reduce:animate-none")} /> Refresh
+        <Button variant="ghost" size="sm" className="ml-auto" disabled={loading} onClick={() => setChecks((n) => n + 1)}>
+          <RefreshCwIcon className={cn(loading && "animate-spin motion-reduce:animate-none")} aria-hidden /> {loading ? "Checking…" : "Refresh"}
         </Button>
       </div>
       {lowDisk ? (
-        <Callout tone="rose" title="Not enough disk space on the server">
-          The hortus server is low on disk space, so changes can't be shown right now. A System Admin needs to free up space.
-        </Callout>
-      ) : loading ? (
-        <div className="flex items-center justify-center gap-2 rounded-xl border py-14 text-sm text-muted-foreground" role="status">
-          <Spinner /> Checking for changes…
-        </div>
+        <Problem title="Changes can't be shown right now">The hortus server is low on disk space. Ask a System Admin to free some up.</Problem>
       ) : !repo ? (
-        <EmptyState icon={<GitCompareIcon />} title="Repository not found" description="Choose a repository from the list." />
-      ) : repo.changes.length === 0 ? (
+        <Problem title="Git couldn't read this repository">
+          <pre className="font-mono text-xs whitespace-pre-wrap">fatal: not a git repository (or any of the parent directories): .git</pre>
+        </Problem>
+      ) : loading ? (
+        <Panel>
+          <Busy>Checking for changes…</Busy>
+        </Panel>
+      ) : changes.length === 0 ? (
         <EmptyState icon={<GitCompareIcon />} title="No uncommitted changes" description={`Everything on ${repo.branch} has been committed.`} />
       ) : (
         <div className="grid gap-3 lg:grid-cols-[17rem_minmax(0,1fr)]">
           <ul className="h-fit divide-y overflow-hidden rounded-xl border bg-card" aria-label="Changed files">
-            {repo.changes.map((c, i) => (
-              <li key={c.path}>
-                <button
-                  type="button"
-                  aria-current={i === sel}
-                  onClick={() => setSel(i)}
-                  className={cn(
-                    "flex w-full items-center gap-2 px-3 py-2 text-left text-[0.8125rem] outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
-                    i === sel && "bg-muted",
-                  )}
-                >
-                  <span className="min-w-0 flex-1 truncate font-mono" title={c.path}>
-                    {c.path}
-                  </span>
-                  {c.staged && (
-                    <span className="text-[0.6875rem] text-muted-foreground" title="Marked to be included in the next commit">
-                      Ready to commit
-                    </span>
-                  )}
-                  <Pill tone={STATUS[c.status].tone}>{STATUS[c.status].label}</Pill>
-                </button>
+            {changes.map((c) => (
+              <li key={c.path} className="flex items-center gap-2 px-3 py-2 text-[0.8125rem]">
+                <span className="min-w-0 flex-1 font-mono wrap-anywhere">{c.path}</span>
+                {c.code !== "??" && c.code[0] !== " " && <span className="text-[0.6875rem] text-muted-foreground">Ready to commit</span>}
+                <Pill tone={changeKind(c.code).tone}>{changeKind(c.code).label}</Pill>
               </li>
             ))}
           </ul>
           <div className="min-w-0 overflow-hidden rounded-xl border bg-card">
             <div className="flex items-center gap-2 border-b px-3 py-2">
-              <span className="min-w-0 flex-1 truncate font-mono text-[0.8125rem] font-medium">{change?.path}</span>
-              {change && <CopyButton text={change.diff} label="Copy diff" />}
+              <h2 className="min-w-0 flex-1 text-[0.8125rem] font-medium">Diff</h2>
+              <CopyButton text={diff} label="Copy diff" />
             </div>
-            {change && <Diff text={change.diff} />}
+            {diff.trim() ? <Diff text={diff} /> : <p className="px-4 py-10 text-center text-sm text-muted-foreground">No diff to show.</p>}
           </div>
         </div>
       )}
-      <p className="mt-2 text-xs text-muted-foreground">Read-only view of uncommitted changes in this repository.</p>
+      <p className="mt-2 text-xs text-muted-foreground">
+        Read-only view of uncommitted changes in this repository. New files that Git isn't tracking yet are listed without a diff.
+      </p>
     </>
   )
 }
 
-// ───────────────────────── uploads tab ─────────────────────────
-
-function UploadsTab({ w }: { w: Workspace }) {
+function Uploads({ w, uploads }: { w: Workspace; uploads: Upload[] }) {
   const db = useDb()
   const me = useMe()
   const input = React.useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = React.useState(false)
-  const uploads = db.uploads.filter((u) => u.workspaceId === w.id)
-  const add = (files: FileList) => {
-    for (const f of Array.from(files)) {
-      const r = addUpload(w.id, { name: f.name, type: f.type, size: f.size }, me.id)
-      if (!r.ok) toast.error(r.error)
-      else toast.success(`Uploaded ${r.value.filename}`)
-    }
+  const [progress, setProgress] = React.useState<string | null>(null)
+  const [errors, setErrors] = React.useState<string[]>([])
+  const [busy, run] = useBusy()
+
+  const add = (files: File[]) =>
+    run(async () => {
+      setErrors([])
+      for (const [i, file] of files.entries()) {
+        setProgress(`Uploading ${file.name} (${i + 1} of ${files.length})…`)
+        await new Promise((resolve) => setTimeout(resolve, 400))
+        const r = addUpload(w.id, { name: file.name, type: file.type, size: file.size }, me.id)
+        if (r.ok) toast.success(`Uploaded ${file.name}`)
+        else setErrors((e) => [...e, `${file.name}: ${r.error}`])
+      }
+      setProgress(null)
+    })
+
+  const remove = async (u: Upload) => {
+    const confirmed = await confirm({
+      title: `Delete “${u.filename}”?`,
+      description: "The file is removed from this workspace. Past messages keep its name, but the agent can no longer read it.",
+      confirmText: "Delete",
+      destructive: true,
+    })
+    if (!confirmed) return
+    deleteUpload(u.id)
+    toast.success("Upload deleted")
   }
+
   return (
     <>
       <div
@@ -629,24 +686,28 @@ function UploadsTab({ w }: { w: Workspace }) {
           "mb-4 flex flex-col items-center gap-2 rounded-xl border border-dashed px-4 py-7 text-center transition-colors",
           dragging && "border-brand bg-brand/5",
         )}
+        aria-busy={busy}
         onDragOver={(e) => {
           e.preventDefault()
-          setDragging(true)
+          setDragging(!busy)
         }}
-        onDragLeave={() => setDragging(false)}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false)
+        }}
         onDrop={(e) => {
           e.preventDefault()
           setDragging(false)
-          if (e.dataTransfer.files.length) add(e.dataTransfer.files)
+          if (e.dataTransfer.files.length) void add(Array.from(e.dataTransfer.files))
         }}
       >
-        <UploadIcon className="size-5 text-muted-foreground" />
+        <UploadIcon className="size-5 text-muted-foreground" aria-hidden />
         <p className="text-sm">
           Drop files here or{" "}
           <button
             type="button"
-            className="rounded font-medium underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={() => input.current?.click()}
+            aria-disabled={busy}
+            className="rounded font-medium underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+            onClick={() => !busy && input.current?.click()}
           >
             choose files
           </button>
@@ -655,6 +716,14 @@ function UploadsTab({ w }: { w: Workspace }) {
           Up to {db.config.workspaces.max_upload_mb} MB each. The agent can read uploads but not change them. Every upload is checked for suspicious
           instructions.
         </p>
+        {progress && <Busy className="text-sm text-foreground">{progress}</Busy>}
+        {errors.length > 0 && (
+          <ul role="alert" className="space-y-1 text-sm text-destructive">
+            {errors.map((e, i) => (
+              <li key={i}>{e}</li>
+            ))}
+          </ul>
+        )}
         <input
           ref={input}
           type="file"
@@ -662,8 +731,9 @@ function UploadsTab({ w }: { w: Workspace }) {
           hidden
           tabIndex={-1}
           onChange={(e) => {
-            if (e.target.files) add(e.target.files)
+            const files = Array.from(e.target.files ?? [])
             e.target.value = ""
+            if (files.length) void add(files)
           }}
         />
       </div>
@@ -671,11 +741,11 @@ function UploadsTab({ w }: { w: Workspace }) {
         <EmptyState icon={<UploadIcon />} title="No uploads yet" description="Files you attach to messages are stored here." />
       ) : (
         <div className="overflow-hidden rounded-xl border bg-card">
-          <Table>
+          <Table aria-label="Uploads">
             <TableHeader>
               <TableRow>
                 <TableHead>File</TableHead>
-                <TableHead className="hidden w-24 text-right sm:table-cell">Size</TableHead>
+                <TableHead className="hidden w-24 text-right md:table-cell">Size</TableHead>
                 <TableHead className="hidden w-48 md:table-cell">Uploaded</TableHead>
                 <TableHead className="w-24">
                   <span className="sr-only">Actions</span>
@@ -683,109 +753,99 @@ function UploadsTab({ w }: { w: Workspace }) {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {uploads.map((u) => (
-                <TableRow key={u.id}>
-                  <TableCell className="max-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-                      <span className="truncate font-mono text-[0.8125rem]">{u.filename}</span>
-                      {u.piFlagged && <PiBadge />}
-                    </div>
-                  </TableCell>
-                  <TableCell className="hidden text-right text-muted-foreground tabular-nums sm:table-cell">{bytes(u.sizeBytes)}</TableCell>
-                  <TableCell className="hidden text-muted-foreground md:table-cell">
-                    {relTime(u.created)} by {userName(db, u.uploadedBy)}
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex justify-end gap-0.5">
-                      <IconBtn
-                        label={`Download ${u.filename}`}
-                        size="icon-sm"
-                        onClick={() => download(u.filename, `(${u.filename} — simulated upload content)`)}
-                      >
-                        <DownloadIcon />
-                      </IconBtn>
-                      <IconBtn
-                        label={`Delete ${u.filename}`}
-                        size="icon-sm"
-                        onClick={async () => {
-                          if (
-                            await confirm({
-                              title: `Delete “${u.filename}”?`,
-                              description: "The file is removed from this workspace. Past messages keep its name, but the agent can no longer read it.",
-                              confirmText: "Delete",
-                              destructive: true,
-                            })
-                          ) {
-                            deleteUpload(u.id)
-                            toast.success("Upload deleted")
-                          }
-                        }}
-                      >
-                        <Trash2Icon />
-                      </IconBtn>
-                    </div>
-                  </TableCell>
-                </TableRow>
-              ))}
+              {uploads.map((u) => {
+                const uploaded = `${relTime(u.created)} by ${userName(db, u.uploadedBy)}`
+                return (
+                  <TableRow key={u.id}>
+                    <TableCell className="max-w-0">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="flex min-w-0 items-center gap-2">
+                          <FileIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                          <span className="truncate font-mono text-[0.8125rem]">{u.filename}</span>
+                        </span>
+                        {u.piFlagged && <PiBadge />}
+                        <span className="w-full text-xs text-muted-foreground md:hidden">
+                          {bytes(u.sizeBytes)} · {uploaded}
+                        </span>
+                      </div>
+                    </TableCell>
+                    <TableCell className="hidden text-right text-muted-foreground tabular-nums md:table-cell">{bytes(u.sizeBytes)}</TableCell>
+                    <TableCell className="hidden text-muted-foreground md:table-cell" title={fullTime(u.created)}>
+                      {uploaded}
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex justify-end gap-0.5">
+                        <IconBtn
+                          label={`Download ${u.filename}`}
+                          size="icon-sm"
+                          onClick={() => download(u.filename, `(${u.filename}: simulated upload content)`)}
+                        >
+                          <DownloadIcon />
+                        </IconBtn>
+                        <IconBtn label={`Delete ${u.filename}`} size="icon-sm" onClick={() => void remove(u)}>
+                          <Trash2Icon />
+                        </IconBtn>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                )
+              })}
             </TableBody>
           </Table>
         </div>
+      )}
+      {uploads.some((u) => u.piFlagged) && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          “Suspicious content” marks files that look like they may be trying to give the agent instructions. The agent is warned and treats them as information
+          only.
+        </p>
       )}
     </>
   )
 }
 
-// ───────────────────────── page ─────────────────────────
+const TABS = ["files", "changes", "uploads"] as const
+type Tab = (typeof TABS)[number]
 
 export function FilesPage() {
-  const params = useParams()
   const db = useDb()
   const me = useMe()
+  const params = useParams()
   const [search, setSearch] = useSearchParams()
   const w = db.workspaces.find((x) => x.id === params.wid)
-  if (!w || !isMember(db, me, w)) return <WorkspaceMissing />
-  const parts = (params["*"] ?? "").split("/").filter(Boolean)
-  const tab = search.get("tab") === "changes" ? "changes" : search.get("tab") === "uploads" ? "uploads" : "files"
-  const changeCount = w.repos.reduce((n, r) => n + r.changes.length, 0)
-  const uploadCount = db.uploads.filter((u) => u.workspaceId === w.id).length
+  if (!w || !isMember(db, me, w)) return <WorkspaceUnavailable workspace={w} />
+  const path = (params["*"] ?? "").split("/").filter(Boolean).join("/")
+  const tab = TABS.find((t) => t === search.get("tab")) ?? "files"
+  const uploads = db.uploads.filter((u) => u.workspaceId === w.id)
 
   return (
     <>
-      <TopBar>
-        <span className="truncate text-sm text-muted-foreground">{w.name}</span>
+      <TopBar border>
+        <span className="truncate text-sm font-medium">{w.name}</span>
       </TopBar>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-5xl px-4 pt-2 pb-12 sm:px-6">
-          <h1 className="mb-1 text-xl font-semibold tracking-tight">Files</h1>
-          <p className="mb-5 text-sm text-muted-foreground">Browse what's in this workspace, review the agent's changes, and manage uploads.</p>
+        <div className="mx-auto w-full max-w-5xl px-4 py-6 sm:px-8">
+          <PageHeader title="Files" description="Browse what's in this workspace, review the agent's changes, and manage uploads." />
           <DiskMeter workspace={w} />
-          <Tabs
-            value={tab}
-            onValueChange={(v) => {
-              const next = new URLSearchParams()
-              if (v !== "files") next.set("tab", v)
-              setSearch(next)
-            }}
-            className="mt-6"
-          >
-            <TabsList className="mb-4">
+          <Tabs value={tab} onValueChange={(v) => setSearch(v === "files" ? {} : { tab: v })} className="mt-6">
+            <TabsList className="mb-2">
               <TabsTrigger value="files">Browse</TabsTrigger>
-              <TabsTrigger value="changes">
-                Changes{changeCount > 0 && <span className="ml-1 rounded-full bg-muted-foreground/15 px-1.5 text-[0.6875rem] tabular-nums">{changeCount}</span>}
-              </TabsTrigger>
+              <TabsTrigger value="changes">Changes</TabsTrigger>
               <TabsTrigger value="uploads">
-                Uploads{uploadCount > 0 && <span className="ml-1 rounded-full bg-muted-foreground/15 px-1.5 text-[0.6875rem] tabular-nums">{uploadCount}</span>}
+                Uploads
+                {uploads.length > 0 && <span className="ml-1 rounded-full bg-muted-foreground/15 px-1.5 text-[0.6875rem] tabular-nums">{uploads.length}</span>}
               </TabsTrigger>
             </TabsList>
             <TabsContent value="files">
-              <FilesTab w={w} parts={parts} />
+              <Crumbs w={w} path={path} />
+              <Browse w={w} path={path} />
             </TabsContent>
             <TabsContent value="changes">
-              <ChangesTab w={w} />
+              <Crumbs w={w} path={path} />
+              <Changes w={w} path={path} />
             </TabsContent>
             <TabsContent value="uploads">
-              <UploadsTab w={w} />
+              <Uploads w={w} uploads={uploads} />
             </TabsContent>
           </Tabs>
         </div>

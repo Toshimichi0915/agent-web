@@ -1,15 +1,17 @@
 import { FingerprintIcon } from "lucide-react"
 import * as React from "react"
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from "react-router"
-import { toast } from "sonner"
 
+import { RadioCards } from "@/components/editors"
 import { Logo } from "@/components/layout/app-shell"
-import { DemoTag } from "@/components/shared"
+import { Callout, DemoTag, Mono } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { addPasskey, enroll, login, removePassword } from "@/lib/actions"
-import { getDb, useDb } from "@/lib/store"
+import { useBusy } from "@/hooks/use-busy"
+import { enroll, login, loginWithPasskey, logout } from "@/lib/actions"
+import { useDb } from "@/lib/store"
+import { toast } from "@/lib/toast"
 
 function AuthFrame({ title, subtitle, children, footer }: { title: string; subtitle: string; children: React.ReactNode; footer: React.ReactNode }) {
   return (
@@ -36,39 +38,55 @@ function ErrorText({ id, children }: { id: string; children: React.ReactNode }) 
   )
 }
 
+const DEMO_ACCOUNTS = [
+  ["alice", "System Admin"],
+  ["bob", "Workspace Admin"],
+  ["carol", "Member"],
+] as const
+
 export function LoginPage() {
   const db = useDb()
   const navigate = useNavigate()
   const location = useLocation()
+  const [params] = useSearchParams()
   const [username, setUsername] = React.useState("")
   const [password, setPassword] = React.useState("")
   const [error, setError] = React.useState<string | null>(null)
-  const from = (location.state as { from?: string } | null)?.from ?? "/"
+  const [busy, run] = useBusy()
+  const state = location.state as { from?: string; ended?: boolean } | null
+  const next = params.get("next")
+  const webApp = next?.startsWith("/auth/web?") ? next : null
+  const from = state?.from ?? (next && !webApp ? next : "/")
+  const initialized = db.users.length > 0
+
   if (db.authUserId) return <Navigate to={from} replace />
+
+  const attempt = (signIn: () => ReturnType<typeof login>) =>
+    run(async () => {
+      setError(null)
+      await new Promise((r) => setTimeout(r, 250))
+      const r = signIn()
+      if (!r.ok) return setError(r.error)
+      navigate(from, { replace: true })
+    })
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
-    if (!password) return setError("Enter your password.")
-    const r = login(username)
-    if (!r.ok) return setError(r.error)
-    navigate(from, { replace: true })
+    if (!username.trim() || !password) return setError("Enter your username and password.")
+    void attempt(() => login(username))
   }
 
-  const passkey = () => {
-    const name = username.trim().toLowerCase()
-    const user =
-      getDb().users.find((u) => u.username === name) ?? (name ? undefined : getDb().users.find((u) => getDb().passkeys.some((p) => p.userId === u.id)))
-    if (!user || !getDb().passkeys.some((p) => p.userId === user.id)) return setError("No passkey is registered for this account on this device.")
-    const r = login(user.username)
-    if (!r.ok) return setError(r.error)
-    toast.success(`Signed in as ${user.username} with a passkey`)
-    navigate(from, { replace: true })
-  }
+  const passkey = () =>
+    attempt(() => {
+      const r = loginWithPasskey(username)
+      if (r.ok) toast.success(`Signed in as ${r.value} with a passkey`)
+      return r.ok ? { ok: true, value: undefined } : r
+    })
 
   return (
     <AuthFrame
       title="Sign in to hortus"
-      subtitle="Your team's sandboxed coding agent"
+      subtitle={webApp ? "Sign in to open the web app" : "Your team's sandboxed coding agent"}
       footer={
         <>
           Have an invite code?{" "}
@@ -78,81 +96,107 @@ export function LoginPage() {
         </>
       }
     >
-      <form onSubmit={submit} className="space-y-4" noValidate>
-        <div className="space-y-1.5">
-          <Label htmlFor="login-user">Username</Label>
-          <Input
-            id="login-user"
-            className="h-10"
-            autoComplete="username webauthn"
-            autoCapitalize="none"
-            spellCheck={false}
-            autoFocus
-            value={username}
-            onChange={(e) => (setUsername(e.target.value), setError(null))}
-            aria-invalid={!!error}
-            aria-describedby={error ? "login-error" : undefined}
-            required
-          />
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="login-pass">Password</Label>
-          <Input
-            id="login-pass"
-            className="h-10"
-            type="password"
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => (setPassword(e.target.value), setError(null))}
-            aria-invalid={!!error}
-            aria-describedby={error ? "login-error" : undefined}
-            required
-          />
-        </div>
-        <ErrorText id="login-error">{error}</ErrorText>
-        <Button type="submit" size="lg" className="h-10 w-full">
-          Sign in
-        </Button>
-        <div className="flex items-center gap-3 text-xs text-muted-foreground" role="separator">
-          <span className="h-px flex-1 bg-border" /> or <span className="h-px flex-1 bg-border" />
-        </div>
-        <Button type="button" variant="outline" size="lg" className="h-10 w-full" onClick={passkey}>
-          <FingerprintIcon /> Sign in with a passkey
-        </Button>
-      </form>
-      <div className="mt-6 rounded-xl border border-dashed px-3.5 py-3 text-[0.8125rem] text-muted-foreground">
-        <p className="mb-1 flex items-center gap-2 font-medium text-foreground">
-          Demo accounts <DemoTag />
-        </p>
-        <p>Any password works. Pick a role to explore:</p>
-        <div className="mt-2 flex flex-wrap gap-1.5">
-          {[
-            ["alice", "System Admin"],
-            ["bob", "Workspace Admin"],
-            ["carol", "Member"],
-          ].map(([name, role]) => (
-            <Button
-              key={name}
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setUsername(name)
-                setPassword("demo-password")
-                setError(null)
-              }}
-            >
-              {name} · {role}
+      {initialized ? (
+        <form onSubmit={submit} className="space-y-4" noValidate>
+          {state?.ended && (
+            <div role="status">
+              <Callout>You were signed out. Sign in again.</Callout>
+            </div>
+          )}
+          <div className="space-y-1.5">
+            <Label htmlFor="login-user">Username</Label>
+            <Input
+              id="login-user"
+              className="h-10"
+              autoComplete="username webauthn"
+              autoCapitalize="none"
+              spellCheck={false}
+              autoFocus
+              value={username}
+              onChange={(e) => (setUsername(e.target.value), setError(null))}
+              aria-invalid={!!error}
+              aria-describedby={error ? "login-error" : undefined}
+              required
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="login-pass">Password</Label>
+            <Input
+              id="login-pass"
+              className="h-10"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => (setPassword(e.target.value), setError(null))}
+              aria-invalid={!!error}
+              aria-describedby={error ? "login-error" : undefined}
+              required
+            />
+          </div>
+          <ErrorText id="login-error">{error}</ErrorText>
+          <Button type="submit" size="lg" className="h-10 w-full" disabled={busy}>
+            Sign in
+          </Button>
+          <div className="flex items-center gap-3 text-xs text-muted-foreground" role="separator">
+            <span className="h-px flex-1 bg-border" /> or <span className="h-px flex-1 bg-border" />
+          </div>
+          <Button type="button" variant="outline" size="lg" className="h-10 w-full" disabled={busy} onClick={() => void passkey()}>
+            <FingerprintIcon /> Sign in with a passkey
+          </Button>
+        </form>
+      ) : (
+        <Callout
+          tone="amber"
+          title="hortus isn't set up yet"
+          action={
+            <Button size="sm" variant="outline" onClick={() => navigate(0)}>
+              Check again
             </Button>
-          ))}
+          }
+        >
+          No account exists on this server. An operator must create the first System Admin by running <Mono>hortus init</Mono> on the server. After that you can
+          sign in here.
+        </Callout>
+      )}
+      {initialized && (
+        <div className="mt-6 rounded-xl border border-dashed px-3.5 py-3 text-[0.8125rem] text-muted-foreground">
+          <p className="mb-1 flex items-center gap-2 font-medium text-foreground">
+            Demo accounts <DemoTag />
+          </p>
+          <p>Any password works. Pick a role to explore:</p>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {DEMO_ACCOUNTS.map(([name, role]) => (
+              <Button
+                key={name}
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setUsername(name)
+                  setPassword("demo-password")
+                  setError(null)
+                }}
+              >
+                {name} · {role}
+              </Button>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
     </AuthFrame>
   )
 }
 
+type EnrollField = "code" | "user" | "pass" | "pass2"
+
+const enrollField = (message: string): EnrollField | undefined =>
+  /invite/i.test(message) ? "code" : /username/i.test(message) ? "user" : /password/i.test(message) ? "pass" : undefined
+
+const DEMO_INVITE = "9f2c41ab-demo-invite"
+
 export function EnrollPage() {
   const db = useDb()
+  const me = db.users.find((u) => u.id === db.authUserId)?.username
   const navigate = useNavigate()
   const [params] = useSearchParams()
   const [code, setCode] = React.useState(params.get("code") ?? "")
@@ -160,32 +204,48 @@ export function EnrollPage() {
   const [method, setMethod] = React.useState<"password" | "passkey">("password")
   const [password, setPassword] = React.useState("")
   const [confirmPw, setConfirmPw] = React.useState("")
-  const [error, setError] = React.useState<string | null>(null)
-  const [done, setDone] = React.useState(false)
-  if (db.authUserId && !done) return <Navigate to="/" replace />
+  const [error, setError] = React.useState<{ text: string; field?: EnrollField } | null>(null)
+  const [joined, setJoined] = React.useState(false)
+  const [busy, run] = useBusy()
+  if (me && joined) return <Navigate to="/" replace />
+  if (me)
+    return (
+      <AuthFrame
+        title="You're already signed in"
+        subtitle="An invite creates a new account"
+        footer={
+          <Link to="/" className="font-medium text-foreground underline underline-offset-4">
+            Stay signed in and go back to hortus
+          </Link>
+        }
+      >
+        <div className="space-y-4">
+          <Callout>
+            You're signed in as <span className="font-medium">{me}</span>. Sign out to use this invite.
+          </Callout>
+          <Button size="lg" className="h-10 w-full" onClick={() => logout()}>
+            Sign out and continue
+          </Button>
+        </div>
+      </AuthFrame>
+    )
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
-    if (method === "password") {
-      if (password.length < 12) return setError("Choose a password with at least 12 characters.")
-      if (password !== confirmPw) return setError("The two passwords don't match.")
-    }
-    setDone(true)
-    const r = enroll(code, username)
-    if (!r.ok) {
-      setDone(false)
-      return setError(r.error)
-    }
-    if (method === "passkey") {
-      const id = getDb().authUserId
-      if (id) {
-        addPasskey(id, "This device")
-        removePassword(id)
-      }
-    }
-    toast.success("Welcome to hortus")
-    navigate("/", { replace: true })
+    if (method === "password" && password !== confirmPw) return setError({ text: "The two passwords don't match.", field: "pass2" })
+    void run(async () => {
+      if (method === "passkey") await new Promise((r) => setTimeout(r, 600))
+      const r = enroll(code, username, method === "password" ? password : undefined)
+      if (!r.ok) return setError({ text: r.error, field: enrollField(r.error) })
+      setJoined(true)
+      toast.success("Welcome to hortus")
+      navigate("/", { replace: true })
+    })
   }
+  const field = (name: EnrollField, hint?: string) => ({
+    "aria-invalid": error?.field === name,
+    "aria-describedby": [hint, error?.field === name && "enroll-error"].filter(Boolean).join(" ") || undefined,
+  })
 
   return (
     <AuthFrame
@@ -213,15 +273,16 @@ export function EnrollPage() {
             onChange={(e) => (setCode(e.target.value), setError(null))}
             placeholder="xxxxxxxx-xxxxxxxx-xxxxxxxx"
             required
+            {...field("code", "enroll-code-demo")}
           />
-          <p className="text-xs text-muted-foreground">
-            Demo: use{" "}
+          <p id="enroll-code-demo" className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+            <DemoTag /> Try{" "}
             <button
               type="button"
               className="rounded font-mono underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              onClick={() => setCode("9f2c41ab-demo-invite")}
+              onClick={() => (setCode(DEMO_INVITE), setError(null))}
             >
-              9f2c41ab-demo-invite
+              {DEMO_INVITE}
             </button>
           </p>
         </div>
@@ -236,31 +297,28 @@ export function EnrollPage() {
             value={username}
             onChange={(e) => (setUsername(e.target.value), setError(null))}
             required
+            {...field("user", "enroll-user-hint")}
+          />
+          <p id="enroll-user-hint" className="text-xs text-muted-foreground">
+            2 to 32 lowercase letters, digits, - or _. It can't be changed later.
+          </p>
+        </div>
+        <div className="space-y-2">
+          <p id="enroll-method" className="text-sm font-medium">
+            Sign-in method
+          </p>
+          <RadioCards
+            idPrefix="enroll-method"
+            aria-labelledby="enroll-method"
+            className="grid-cols-2"
+            value={method}
+            onChange={(v) => (setMethod(v), setError(null))}
+            options={[
+              ["password", "Use a password"],
+              ["passkey", "Use a passkey"],
+            ]}
           />
         </div>
-        <fieldset className="space-y-2">
-          <legend className="text-sm font-medium">Sign-in method</legend>
-          <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Sign-in method">
-            {(
-              [
-                ["password", "Password"],
-                ["passkey", "Passkey"],
-              ] as const
-            ).map(([v, label]) => (
-              <Button
-                key={v}
-                type="button"
-                role="radio"
-                aria-checked={method === v}
-                variant={method === v ? "secondary" : "outline"}
-                className="h-10"
-                onClick={() => (setMethod(v), setError(null))}
-              >
-                {v === "passkey" && <FingerprintIcon />} {label}
-              </Button>
-            ))}
-          </div>
-        </fieldset>
         {method === "password" ? (
           <>
             <div className="space-y-1.5">
@@ -272,8 +330,8 @@ export function EnrollPage() {
                 autoComplete="new-password"
                 value={password}
                 onChange={(e) => (setPassword(e.target.value), setError(null))}
-                aria-describedby="enroll-pass-hint"
                 required
+                {...field("pass", "enroll-pass-hint")}
               />
               <p id="enroll-pass-hint" className="text-xs text-muted-foreground">
                 At least 12 characters.
@@ -289,6 +347,7 @@ export function EnrollPage() {
                 value={confirmPw}
                 onChange={(e) => (setConfirmPw(e.target.value), setError(null))}
                 required
+                {...field("pass2")}
               />
             </div>
           </>
@@ -297,8 +356,8 @@ export function EnrollPage() {
             Your browser will ask you to create a passkey with your fingerprint, face or security key. You can add a password later in Settings.
           </p>
         )}
-        <ErrorText id="enroll-error">{error}</ErrorText>
-        <Button type="submit" size="lg" className="h-10 w-full">
+        <ErrorText id="enroll-error">{error?.text}</ErrorText>
+        <Button type="submit" size="lg" className="h-10 w-full" disabled={busy}>
           Create account
         </Button>
       </form>

@@ -1,6 +1,4 @@
-// Shared UI for Personal Library (personal instructions & skills),
-// Skill Preview & Trust Pinning, Workspace Instructions settings,
-// and the Workspace Instructions & Skills Inspector.
+import { cn } from "cn"
 import {
   AlertCircleIcon,
   BookOpenIcon,
@@ -24,13 +22,12 @@ import {
 } from "lucide-react"
 import * as React from "react"
 import { Link } from "react-router"
-import { toast } from "sonner"
 
 import { Markdown } from "@/components/chat/markdown"
-import { FieldBlock } from "@/components/editors"
-import { Callout, CopyButton, EmptyState, IconBtn, Mono, PageHeader, PiBadge, Pill, Row, Rows, Section, toastResult } from "@/components/shared"
+import { DialogForm, FieldBlock, FormDialog, useEdit } from "@/components/editors"
+import { Callout, CopyButton, EmptyState, IconBtn, Mono, PageHeader, PiBadge, Pill, Row, RowMenu, Rows, Section, toastResult } from "@/components/shared"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from "@/components/ui/input-group"
 import { Label } from "@/components/ui/label"
@@ -38,7 +35,9 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
+import { useBusy } from "@/hooks/use-busy"
 import { deleteUserSkill, pinWorkspaceSkill, saveUserCustomInstructions, saveUserSkill, unpinWorkspaceSkill, updateWorkspace } from "@/lib/actions"
+import { useRowAction } from "@/lib/focus"
 import { bytes, plural, relTime } from "@/lib/format"
 import { isWorkspaceAdmin, userName } from "@/lib/perms"
 import {
@@ -56,10 +55,8 @@ import {
   type SkillTrustStatus,
 } from "@/lib/skills"
 import { confirm, useDb, useMe } from "@/lib/store"
-import type { UserSkill, Workspace } from "@/lib/types"
-import { cn } from "@/lib/utils"
-
-// ───────────────────────── badges ─────────────────────────
+import { toast } from "@/lib/toast"
+import type { SkillTrustPin, UserSkill, Workspace } from "@/lib/types"
 
 export function SkillTrustBadge({ status, compact, noTooltip }: { status: SkillTrustStatus; compact?: boolean; noTooltip?: boolean }) {
   switch (status) {
@@ -120,8 +117,6 @@ export function SkillAvailabilityPills({ disableModelInvocation, userInvocable }
     </>
   )
 }
-
-// ───────────────────────── skill preview sheet ─────────────────────────
 
 export function SkillPreviewSheet({
   open,
@@ -318,8 +313,6 @@ export function SkillPreviewSheet({
   )
 }
 
-// ───────────────────────── instruction preview sheet ─────────────────────────
-
 function InstructionPreviewSheet({
   open,
   onOpenChange,
@@ -407,57 +400,19 @@ function InstructionPreviewSheet({
   )
 }
 
-// ───────────────────────── personal library (Account settings) ─────────────────────────
-
-function UserSkillDialog({
-  open,
-  onOpenChange,
-  skill,
-  startImport,
-}: {
-  open: boolean
-  onOpenChange: (o: boolean) => void
-  skill: UserSkill | null
-  startImport?: boolean
-}) {
+function UserSkillForm({ skill, startImport, onDone }: { skill: UserSkill | null; startImport: boolean; onDone: () => void }) {
   const me = useMe()
-  const [name, setName] = React.useState("")
-  const [description, setDescription] = React.useState("")
-  const [argumentHint, setArgumentHint] = React.useState("")
-  const [bodyMd, setBodyMd] = React.useState("")
-  const [allowAuto, setAllowAuto] = React.useState(true)
-  const [showInSlash, setShowInSlash] = React.useState(true)
-  const [showImport, setShowImport] = React.useState(false)
+  const [name, setName] = React.useState(skill?.name ?? "")
+  const [description, setDescription] = React.useState(skill?.description ?? "")
+  const [argumentHint, setArgumentHint] = React.useState(skill?.argumentHint ?? "")
+  const [bodyMd, setBodyMd] = React.useState(skill?.bodyMd ?? "")
+  const [allowAuto, setAllowAuto] = React.useState(!skill?.disableModelInvocation)
+  const [showInSlash, setShowInSlash] = React.useState(skill?.userInvocable ?? true)
+  const [showImport, setShowImport] = React.useState(!skill && startImport)
   const [importText, setImportText] = React.useState("")
   const [importNotes, setImportNotes] = React.useState<string[]>([])
   const [importError, setImportError] = React.useState<string | null>(null)
-  const [error, setError] = React.useState<string | null>(null)
   const fileRef = React.useRef<HTMLInputElement>(null)
-
-  React.useEffect(() => {
-    if (!open) return
-    if (skill) {
-      setName(skill.name)
-      setDescription(skill.description)
-      setArgumentHint(skill.argumentHint)
-      setBodyMd(skill.bodyMd)
-      setAllowAuto(!skill.disableModelInvocation)
-      setShowInSlash(skill.userInvocable)
-      setShowImport(false)
-    } else {
-      setName("")
-      setDescription("")
-      setArgumentHint("")
-      setBodyMd("")
-      setAllowAuto(true)
-      setShowInSlash(true)
-      setShowImport(!!startImport)
-    }
-    setImportText("")
-    setImportNotes([])
-    setImportError(null)
-    setError(null)
-  }, [open, skill, startImport])
 
   const applyImport = (raw: string) => {
     const parsed = importSkillMarkdown(raw)
@@ -473,209 +428,242 @@ function UserSkillDialog({
     setImportError(null)
     setShowImport(false)
     setImportText("")
-    setError(null)
-    toast.success("Imported SKILL.md into the form")
+    toast.success("SKILL.md imported into the form")
   }
 
   const bodySize = utf8Bytes(bodyMd)
   const bodyTooBig = bodySize > MAX_SKILL_BODY_BYTES
   const nameErr =
     name.trim() && !SKILL_NAME_RE.test(name.trim().toLowerCase()) ? "Use 1–64 lowercase letters, digits, dots, - or _, starting with a letter or digit." : null
-
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault()
-    const r = saveUserSkill(me.id, {
-      id: skill?.id ?? null,
-      name,
-      description,
-      argumentHint,
-      bodyMd,
-      disableModelInvocation: !allowAuto,
-      userInvocable: showInSlash,
-    })
-    if (!r.ok) return setError(r.error)
-    const clean = name.trim().toLowerCase()
-    const label = showInSlash ? `/${clean}` : clean
-    toast.success(skill ? `Updated ${label}` : `Created ${label}`)
-    onOpenChange(false)
-  }
+  const clean = name.trim().toLowerCase()
+  const label = showInSlash ? `/${clean}` : clean
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[92svh] flex-col gap-0 p-0 sm:max-w-2xl">
-        <DialogHeader className="border-b px-5 py-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 pr-7">
-            <div>
-              <DialogTitle>{skill ? `Edit ${skill.userInvocable ? `/${skill.name}` : skill.name}` : "New personal skill"}</DialogTitle>
-              <DialogDescription>Reusable instructions you can run with / or let the agent load in any workspace you belong to.</DialogDescription>
+    <DialogForm
+      title={skill ? `Edit ${skill.userInvocable ? `/${skill.name}` : skill.name}` : "New personal skill"}
+      description="Reusable instructions you can run with / or let the agent load by itself, in every workspace you belong to."
+      submitLabel={skill ? "Save changes" : "Create skill"}
+      canSubmit={!!name.trim() && !!bodyMd.trim() && !nameErr && !bodyTooBig}
+      save={() =>
+        saveUserSkill(me.id, {
+          id: skill?.id ?? null,
+          name,
+          description,
+          argumentHint,
+          bodyMd,
+          disableModelInvocation: !allowAuto,
+          userInvocable: showInSlash,
+        })
+      }
+      onSaved={() => {
+        toast.success(skill ? `${label} updated` : `${label} created`)
+        onDone()
+      }}
+      onCancel={onDone}
+    >
+      {showImport ? (
+        <div className="space-y-2.5 rounded-lg border bg-muted/40 p-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-sm font-medium">Import a SKILL.md file</p>
+              <p className="text-xs text-muted-foreground">
+                Paste its Markdown, with or without the --- settings header, or choose a file. The fields below are filled in.
+              </p>
             </div>
-            <Button type="button" variant="outline" size="sm" onClick={() => (setShowImport((v) => !v), setImportError(null))}>
-              <UploadIcon /> {showImport ? "Hide importer" : "Paste / Import SKILL.md"}
+            <Button type="button" size="sm" variant="outline" onClick={() => fileRef.current?.click()}>
+              Choose file
+            </Button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".md,.markdown,.txt"
+              hidden
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (!f) return
+                const reader = new FileReader()
+                reader.onload = () => applyImport(String(reader.result ?? ""))
+                reader.readAsText(f)
+                e.target.value = ""
+              }}
+            />
+          </div>
+          <Textarea
+            aria-label="SKILL.md contents"
+            aria-invalid={!!importError}
+            aria-describedby={importError ? "usk-import-error" : undefined}
+            value={importText}
+            onChange={(e) => (setImportText(e.target.value), setImportError(null))}
+            rows={5}
+            className="bg-background font-mono text-xs"
+            placeholder={'---\nname: review-pr\ndescription: Check a PR for edge cases\nargument-hint: "[branch]"\n---\n\nInspect the diff on $ARGUMENTS...'}
+          />
+          {importError && (
+            <p id="usk-import-error" role="alert" className="text-xs text-destructive">
+              {importError}
+            </p>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button type="button" size="sm" variant="ghost" onClick={() => (setShowImport(false), setImportError(null))}>
+              Cancel import
+            </Button>
+            <Button type="button" size="sm" disabled={!importText.trim()} onClick={() => applyImport(importText)}>
+              Fill in the form
             </Button>
           </div>
-        </DialogHeader>
+        </div>
+      ) : (
+        <Button type="button" variant="outline" size="sm" onClick={() => setShowImport(true)}>
+          <UploadIcon /> Import SKILL.md
+        </Button>
+      )}
 
-        <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
-            {showImport && (
-              <div className="space-y-2.5 rounded-xl border bg-muted/40 p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <p className="text-sm font-medium">Import a SKILL.md file</p>
-                    <p className="text-xs text-muted-foreground">
-                      Paste raw Markdown (with an optional --- settings header) or choose a file to fill in the fields below.
-                    </p>
-                  </div>
-                  <Button type="button" size="sm" variant="outline" onClick={() => fileRef.current?.click()}>
-                    Choose file
-                  </Button>
-                  <input
-                    ref={fileRef}
-                    type="file"
-                    accept=".md,.markdown,.txt"
-                    hidden
-                    onChange={(e) => {
-                      const f = e.target.files?.[0]
-                      if (!f) return
-                      const reader = new FileReader()
-                      reader.onload = () => applyImport(String(reader.result ?? ""))
-                      reader.readAsText(f)
-                      e.target.value = ""
-                    }}
-                  />
-                </div>
-                <Textarea
-                  value={importText}
-                  onChange={(e) => (setImportText(e.target.value), setImportError(null))}
-                  rows={5}
-                  className="bg-background font-mono text-xs"
-                  placeholder={
-                    '---\nname: review-pr\ndescription: Check a PR for edge cases\nargument-hint: "[branch]"\n---\n\nInspect the diff on $ARGUMENTS...'
-                  }
-                />
-                {importError && (
-                  <Callout tone="rose" title="Could not import">
-                    {importError}
-                  </Callout>
-                )}
-                <div className="flex justify-end gap-2">
-                  <Button type="button" size="sm" variant="ghost" onClick={() => (setShowImport(false), setImportError(null))}>
-                    Cancel
-                  </Button>
-                  <Button type="button" size="sm" disabled={!importText.trim()} onClick={() => applyImport(importText)}>
-                    Parse &amp; fill form
-                  </Button>
-                </div>
-              </div>
-            )}
+      {importNotes.length > 0 && (
+        <Callout title="Import notes">
+          <ul className="list-disc space-y-0.5 pl-4">
+            {importNotes.map((n) => (
+              <li key={n}>{n}</li>
+            ))}
+          </ul>
+        </Callout>
+      )}
 
-            {importNotes.length > 0 && (
-              <Callout tone="neutral" title="Import notes">
-                <ul className="list-disc space-y-0.5 pl-4">
-                  {importNotes.map((n) => (
-                    <li key={n}>{n}</li>
-                  ))}
-                </ul>
-              </Callout>
-            )}
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <FieldBlock
-                label="Name"
-                htmlFor="usk-name"
-                hint={showInSlash ? "Used after / in chat, e.g. /tdd or /security-audit." : "Identifier shown to the agent when loading this skill."}
-                error={nameErr}
-              >
-                {showInSlash ? (
-                  <InputGroup>
-                    <InputGroupAddon>
-                      <InputGroupText className="font-mono">/</InputGroupText>
-                    </InputGroupAddon>
-                    <InputGroupInput
-                      id="usk-name"
-                      value={name}
-                      onChange={(e) => (setName(e.target.value.toLowerCase()), setError(null))}
-                      placeholder="security-audit"
-                      className="font-mono text-[0.8125rem]"
-                      autoComplete="off"
-                      spellCheck={false}
-                    />
-                  </InputGroup>
-                ) : (
-                  <Input
-                    id="usk-name"
-                    value={name}
-                    onChange={(e) => (setName(e.target.value.toLowerCase()), setError(null))}
-                    placeholder="commit-style"
-                    className="font-mono text-[0.8125rem]"
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                )}
-              </FieldBlock>
-              <FieldBlock label="Argument hint (optional)" htmlFor="usk-hint" hint="Shown beside the name in the / menu.">
-                <Input
-                  id="usk-hint"
-                  value={argumentHint}
-                  onChange={(e) => (setArgumentHint(e.target.value), setError(null))}
-                  placeholder="[file or branch]"
-                  className="font-mono text-[0.8125rem]"
-                />
-              </FieldBlock>
-            </div>
-
-            <FieldBlock label="Short description" htmlFor="usk-desc" hint="Helps both you and the agent decide when to use this skill.">
-              <Input
-                id="usk-desc"
-                value={description}
-                onChange={(e) => (setDescription(e.target.value), setError(null))}
-                placeholder="Audit changes for injection, auth bypass, and secret leaks"
-              />
-            </FieldBlock>
-
-            <FieldBlock
-              label="Instructions"
-              htmlFor="usk-body"
-              hint={
-                <>
-                  {(bodySize / 1024).toFixed(1)} KB of 32 KB. Supports <Mono>$ARGUMENTS</Mono> and <Mono>$1</Mono>–<Mono>$9</Mono> placeholders.
-                </>
-              }
-              error={bodyTooBig ? "Skill instructions must be 32 KB or smaller." : null}
-            >
-              <Textarea
-                id="usk-body"
-                value={bodyMd}
-                onChange={(e) => (setBodyMd(e.target.value), setError(null))}
-                rows={8}
+      <div className="grid gap-4 sm:grid-cols-2">
+        <FieldBlock
+          label="Name"
+          htmlFor="usk-name"
+          hint={showInSlash ? "Typed after / in chat, e.g. /tdd or /security-audit." : "Shown to the agent when it loads this skill."}
+          error={nameErr}
+        >
+          {showInSlash ? (
+            <InputGroup>
+              <InputGroupAddon>
+                <InputGroupText className="font-mono">/</InputGroupText>
+              </InputGroupAddon>
+              <InputGroupInput
+                id="usk-name"
+                value={name}
+                onChange={(e) => setName(e.target.value.toLowerCase())}
+                placeholder="security-audit"
                 className="font-mono text-[0.8125rem]"
-                placeholder="Write step-by-step Markdown instructions for the agent…"
+                autoComplete="off"
+                spellCheck={false}
+                required
               />
-            </FieldBlock>
+            </InputGroup>
+          ) : (
+            <Input
+              id="usk-name"
+              value={name}
+              onChange={(e) => setName(e.target.value.toLowerCase())}
+              placeholder="commit-style"
+              className="font-mono text-[0.8125rem]"
+              autoComplete="off"
+              spellCheck={false}
+              required
+            />
+          )}
+        </FieldBlock>
+        <FieldBlock label="Argument hint (optional)" htmlFor="usk-hint" hint="Shown next to the name in the / menu.">
+          <Input
+            id="usk-hint"
+            value={argumentHint}
+            onChange={(e) => setArgumentHint(e.target.value)}
+            placeholder="[file or branch]"
+            className="font-mono text-[0.8125rem]"
+          />
+        </FieldBlock>
+      </div>
 
-            <Rows>
-              <Row label="Let the agent use this automatically" htmlFor="usk-auto" description="When off, this skill only runs when you explicitly type /name.">
-                <Switch id="usk-auto" checked={allowAuto} onCheckedChange={setAllowAuto} />
-              </Row>
-              <Row label="Show in / menu" htmlFor="usk-slash" description="When off, only the agent can load it — it won't appear when you type /.">
-                <Switch id="usk-slash" checked={showInSlash} onCheckedChange={setShowInSlash} />
-              </Row>
-            </Rows>
+      <FieldBlock label="Description" htmlFor="usk-desc" hint="Helps you and the agent decide when to use this skill.">
+        <Input
+          id="usk-desc"
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          placeholder="Audit changes for injection, auth bypass and leaked secrets"
+        />
+      </FieldBlock>
 
-            {!allowAuto && !showInSlash && <Callout tone="amber">With both turned off, neither you nor the agent can use this skill.</Callout>}
-            {error && <Callout tone="rose">{error}</Callout>}
-          </div>
-          <DialogFooter className="mx-0 mb-0 border-t px-5 py-3">
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={!name.trim() || !bodyMd.trim() || !!nameErr || bodyTooBig}>
-              {skill ? "Save changes" : "Create skill"}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+      <FieldBlock
+        label="Instructions"
+        htmlFor="usk-body"
+        hint={
+          <>
+            {(bodySize / 1024).toFixed(1)} KB of 32 KB. You can use <Mono>$ARGUMENTS</Mono> and <Mono>$1</Mono>–<Mono>$9</Mono> for what's typed after the name.
+          </>
+        }
+        error={bodyTooBig ? "Skill instructions must be 32 KB or smaller." : null}
+      >
+        <Textarea
+          id="usk-body"
+          value={bodyMd}
+          onChange={(e) => setBodyMd(e.target.value)}
+          rows={8}
+          className="font-mono text-[0.8125rem]"
+          placeholder="Step-by-step Markdown instructions for the agent…"
+          required
+        />
+      </FieldBlock>
+
+      <Rows>
+        <Row label="Let the agent use it by itself" htmlFor="usk-auto" description="When off, it only runs when you type /name.">
+          <Switch id="usk-auto" checked={allowAuto} onCheckedChange={setAllowAuto} />
+        </Row>
+        <Row label="Show in the / menu" htmlFor="usk-slash" description="When off, only the agent can load it.">
+          <Switch id="usk-slash" checked={showInSlash} onCheckedChange={setShowInSlash} />
+        </Row>
+      </Rows>
+
+      {!allowAuto && !showInSlash && <Callout tone="amber">With both turned off, neither you nor the agent can use this skill.</Callout>}
+    </DialogForm>
+  )
+}
+
+function PersonalSkillRow({ skill: s, onPreview, onEdit }: { skill: UserSkill; onPreview: () => void; onEdit: () => void }) {
+  const me = useMe()
+  const [, run] = useBusy()
+  const display = s.userInvocable ? `/${s.name}` : s.name
+  const remove = () =>
+    run(async () => {
+      if (
+        await confirm({
+          title: `Delete personal skill “${display}”?`,
+          description: "Sessions keep what already ran, but the skill is no longer available from the next message on.",
+          confirmText: "Delete skill",
+          destructive: true,
+        })
+      )
+        toastResult(deleteUserSkill(s.id, me.id), `${display} deleted`)
+    })
+  return (
+    <li className="flex items-start gap-3 px-4 py-3">
+      <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground [&_svg]:size-4">
+        <SparklesIcon />
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-mono text-sm font-medium">{display}</span>
+          {s.argumentHint && <span className="font-mono text-xs text-muted-foreground">{s.argumentHint}</span>}
+          <SkillAvailabilityPills disableModelInvocation={s.disableModelInvocation} userInvocable={s.userInvocable} />
+        </div>
+        <p className="mt-0.5 text-sm text-muted-foreground">{s.description || "No description"}</p>
+        <p className="mt-0.5 text-xs text-muted-foreground">
+          {bytes(utf8Bytes(s.bodyMd))} · updated {relTime(s.updated)}
+        </p>
+      </div>
+      <Button variant="outline" size="sm" onClick={onPreview}>
+        <EyeIcon /> Preview
+      </Button>
+      <RowMenu label={`Actions for ${display}`}>
+        <DropdownMenuItem onSelect={onEdit}>
+          <PencilIcon /> Edit
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem variant="destructive" onSelect={() => void remove()}>
+          <Trash2Icon /> Delete
+        </DropdownMenuItem>
+      </RowMenu>
+    </li>
   )
 }
 
@@ -684,7 +672,9 @@ export function PersonalLibrarySection() {
   const me = useMe()
   const [instructions, setInstructions] = React.useState(me.customInstructions)
   const [query, setQuery] = React.useState("")
-  const [dlg, setDlg] = React.useState<{ open: boolean; skill: UserSkill | null; startImport?: boolean }>({ open: false, skill: null })
+  const edit = useEdit<UserSkill>()
+  const [startImport, setStartImport] = React.useState(false)
+  const create = (importing: boolean) => (setStartImport(importing), edit.open())
   const [previewSkill, setPreviewSkill] = React.useState<DiscoveredSkill | null>(null)
 
   React.useEffect(() => {
@@ -730,11 +720,11 @@ export function PersonalLibrarySection() {
   return (
     <>
       <PageHeader
-        title="Personal instructions & skills"
-        description="Your personal preferences and reusable / skills. They follow you into every personal and shared group workspace — even when a workspace ignores repository instruction files."
+        title="Instructions & skills"
+        description="Your own preferences and reusable / skills. They follow you into every workspace you use, even one that ignores the instruction files in its repositories."
       />
 
-      <Section title="Personal instructions" description="Added automatically to every interactive session you drive. Treated as trusted by safety checks.">
+      <Section title="Personal instructions" description="Added to every session while you're the one driving it. Safety checks treat them as your own words.">
         <div className="rounded-xl border bg-card p-4">
           <Label htmlFor="personal-custom-instructions" className="sr-only">
             Personal instructions
@@ -773,13 +763,13 @@ export function PersonalLibrarySection() {
 
       <Section
         title={`Personal skills (${mySkills.length} of ${maxSkills})`}
-        description="Invoke them with / in any chat, or let the agent load them automatically when relevant."
+        description="Run them with / in any chat, or let the agent load them by itself when they fit the task."
         actions={
           <>
-            <Button variant="outline" size="sm" disabled={mySkills.length >= maxSkills} onClick={() => setDlg({ open: true, skill: null, startImport: true })}>
+            <Button variant="outline" disabled={mySkills.length >= maxSkills} onClick={() => create(true)}>
               <UploadIcon /> Import SKILL.md
             </Button>
-            <Button size="sm" disabled={mySkills.length >= maxSkills} onClick={() => setDlg({ open: true, skill: null, startImport: false })}>
+            <Button variant="outline" disabled={mySkills.length >= maxSkills} onClick={() => create(false)}>
               <PlusIcon /> New skill
             </Button>
           </>
@@ -796,89 +786,94 @@ export function PersonalLibrarySection() {
           <EmptyState
             icon={<SparklesIcon />}
             title="No personal skills yet"
-            description="Create reusable workflows like /tdd or /security-audit, or paste an existing SKILL.md file."
-            action={
-              <div className="flex flex-wrap justify-center gap-2">
-                <Button variant="outline" onClick={() => setDlg({ open: true, skill: null, startImport: true })}>
-                  <UploadIcon /> Import SKILL.md
-                </Button>
-                <Button onClick={() => setDlg({ open: true, skill: null })}>
-                  <PlusIcon /> New skill
-                </Button>
-              </div>
-            }
+            description="Write reusable workflows such as /tdd or /security-audit, or import an existing SKILL.md file."
           />
         ) : filtered.length === 0 ? (
           <EmptyState icon={<SearchIcon />} title="No matching skills" description={`Nothing matched “${query}”.`} />
         ) : (
           <ul className="divide-y rounded-xl border bg-card">
-            {filtered.map((s) => {
-              const display = s.userInvocable ? `/${s.name}` : s.name
-              return (
-                <li key={s.id} className="flex items-start gap-3 px-4 py-3">
-                  <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                    <SparklesIcon className="size-4" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono text-sm font-medium">{display}</span>
-                      {s.argumentHint && <span className="font-mono text-xs text-muted-foreground">{s.argumentHint}</span>}
-                      <SkillAvailabilityPills disableModelInvocation={s.disableModelInvocation} userInvocable={s.userInvocable} />
-                    </div>
-                    <p className="mt-0.5 text-sm text-muted-foreground">{s.description || "No description"}</p>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      {bytes(utf8Bytes(s.bodyMd))} · updated {relTime(s.updated)}
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-0.5">
-                    <IconBtn label={`Preview ${display}`} size="icon-sm" onClick={() => setPreviewSkill(toDiscovered(s))}>
-                      <EyeIcon />
-                    </IconBtn>
-                    <IconBtn label={`Edit ${display}`} size="icon-sm" onClick={() => setDlg({ open: true, skill: s })}>
-                      <PencilIcon />
-                    </IconBtn>
-                    <IconBtn
-                      label={`Delete ${display}`}
-                      size="icon-sm"
-                      onClick={async () => {
-                        if (
-                          await confirm({
-                            title: `Delete personal skill “${display}”?`,
-                            description: "Past transcripts keep what already ran, but this skill will no longer be available in new turns.",
-                            confirmText: "Delete skill",
-                            destructive: true,
-                          })
-                        ) {
-                          toastResult(deleteUserSkill(s.id, me.id), `Deleted ${display}`)
-                        }
-                      }}
-                    >
-                      <Trash2Icon />
-                    </IconBtn>
-                  </div>
-                </li>
-              )
-            })}
+            {filtered.map((s) => (
+              <PersonalSkillRow key={s.id} skill={s} onPreview={() => setPreviewSkill(toDiscovered(s))} onEdit={() => edit.open(s)} />
+            ))}
           </ul>
         )}
       </Section>
 
       <Callout>
-        Personal instructions and skills belong only to you and are never directly readable by other users. If you invoke a personal skill inside a shared group
-        workspace, fellow workspace members can see that turn in the session transcript.
+        Only you can see your personal instructions and skills. When you run a personal skill in a group workspace, the other members can see that message and
+        its result in the session.
       </Callout>
 
-      <UserSkillDialog open={dlg.open} onOpenChange={(o) => setDlg((x) => ({ ...x, open: o }))} skill={dlg.skill} startImport={dlg.startImport} />
+      <FormDialog {...edit.dialog} className="sm:max-w-2xl">
+        <UserSkillForm skill={edit.item} startImport={startImport} onDone={edit.close} />
+      </FormDialog>
       <SkillPreviewSheet open={!!previewSkill} onOpenChange={(o) => !o && setPreviewSkill(null)} skill={previewSkill} workspace={null} />
     </>
   )
 }
 
-// ───────────────────────── workspace settings: Instructions & skills ─────────────────────────
+function PinRow({
+  w,
+  pin,
+  ctx,
+  admin,
+  onPreview,
+}: {
+  w: Workspace
+  pin: SkillTrustPin
+  ctx: ReturnType<typeof discoverWorkspaceContext>
+  admin: boolean
+  onPreview: (key: string) => void
+}) {
+  const db = useDb()
+  const me = useMe()
+  const rowAction = useRowAction()
+  const live = ctx.skills.find((s) => s.source === "workspace" && s.canonicalPath === pin.canonicalPath)
+  const diag = !live ? ctx.diagnostics.find((d) => d.path === pin.canonicalPath) : undefined
+  const stale = !!live && live.sha256 !== pin.contentSha256
+  const label = live ? (live.userInvocable ? `/${live.handle}` : live.name) : pin.canonicalPath
+  return (
+    <li className="flex items-start gap-3 px-4 py-3">
+      <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground [&_svg]:size-4">
+        <ShieldCheckIcon />
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-mono text-sm font-medium">{label}</span>
+          {!live ? (
+            <Pill tone="amber" title={diag?.detail}>
+              {diag ? "File unavailable" : "File missing"}
+            </Pill>
+          ) : (
+            <SkillTrustBadge status={stale ? "pin_stale" : "pinned"} />
+          )}
+        </div>
+        <p className="mt-0.5 font-mono text-xs break-all text-muted-foreground">{pin.canonicalPath}</p>
+        <p className="mt-0.5 text-xs text-muted-foreground">
+          Trusted by {userName(db, pin.pinnedBy)} {relTime(pin.created)} · {shortHash(pin.contentSha256)}
+        </p>
+      </div>
+      {live && (
+        <Button variant="outline" size="sm" onClick={() => onPreview(live.key)}>
+          {stale && admin ? "Review" : "Preview"}
+        </Button>
+      )}
+      {admin && (
+        <IconBtn
+          {...rowAction}
+          label={`Stop trusting ${pin.canonicalPath}`}
+          onClick={() => toastResult(unpinWorkspaceSkill(w.id, pin.canonicalPath, me.id), `${label} is no longer trusted`)}
+        >
+          <Trash2Icon />
+        </IconBtn>
+      )}
+    </li>
+  )
+}
 
 export function WorkspaceInstructionsSettings({ w, admin }: { w: Workspace; admin: boolean }) {
   const db = useDb()
-  const me = useMe()
+  const [busy, run] = useBusy()
   const [instructions, setInstructions] = React.useState(w.customInstructions)
   const [previewSkillKey, setPreviewSkillKey] = React.useState<string | null>(null)
 
@@ -899,41 +894,42 @@ export function WorkspaceInstructionsSettings({ w, admin }: { w: Workspace; admi
   const ctx = React.useMemo(() => discoverWorkspaceContext(db, w, null, { includeDisabledWorkspace: true }), [db, w])
   const previewSkill = previewSkillKey ? (ctx.skills.find((s) => s.key === previewSkillKey) ?? null) : null
 
-  const toggleWorkspaceFiles = async (next: boolean) => {
-    if (!next && enabledSkillSchedules.length > 0) {
-      const ok = await confirm({
-        title: "Turn off workspace instruction and skill files?",
-        description: (
-          <>
-            <p>Sessions here will immediately stop reading AGENTS.md, CLAUDE.md, rules, and skills from workspace files.</p>
-            <p className="rounded-lg border border-amber-600/30 bg-amber-500/10 px-3 py-2 text-amber-900 dark:text-amber-200">
-              <strong>
-                {plural(enabledSkillSchedules.length, "enabled schedule")} use{enabledSkillSchedules.length === 1 ? "s" : ""} a workspace skill:
-              </strong>{" "}
-              {enabledSkillSchedules.map((s) => `“${s.name}”`).join(", ")}. They will pause automatically on their next run until this is turned back on or
-              their skill is removed.
-            </p>
-            <p>Your personal library and the workspace custom instructions above stay active.</p>
-          </>
-        ),
-        confirmText: "Turn off workspace files",
-      })
-      if (!ok) return
-    }
-    toastResult(
-      updateWorkspace(w.id, { loadWorkspaceInstructions: next }),
-      next ? "Workspace instruction and skill files turned on" : "Workspace instruction and skill files turned off",
-    )
-  }
+  const toggleWorkspaceFiles = (next: boolean) =>
+    run(async () => {
+      if (
+        !next &&
+        enabledSkillSchedules.length > 0 &&
+        !(await confirm({
+          title: "Stop loading instructions and skills from files?",
+          description: (
+            <>
+              <p>Sessions here stop reading AGENTS.md, CLAUDE.md, rules and skills from the workspace's files right away.</p>
+              <p>
+                {plural(enabledSkillSchedules.length, "schedule")} run{enabledSkillSchedules.length === 1 ? "s" : ""} a skill from these files:{" "}
+                {enabledSkillSchedules.map((s) => `“${s.name}”`).join(", ")}. {enabledSkillSchedules.length === 1 ? "It pauses" : "They pause"} at the next run
+                until this is turned back on.
+              </p>
+              <p>Members' personal instructions and skills, and the workspace instructions above, still apply.</p>
+            </>
+          ),
+          confirmText: "Stop loading files",
+        }))
+      )
+        return
+      toastResult(
+        updateWorkspace(w.id, { loadWorkspaceInstructions: next }),
+        next ? "Instructions and skills now load from workspace files" : "Instructions and skills no longer load from workspace files",
+      )
+    })
 
   return (
     <>
       <PageHeader
-        title="Workspace instructions & skills"
-        description={`Control shared instructions, repository AGENTS.md / SKILL.md loading, and trusted skill versions for “${w.name}”.`}
+        title="Instructions & skills"
+        description="Instructions every session in this workspace follows, whether to load AGENTS.md and SKILL.md files from its files, and which skill versions are trusted."
         actions={
-          <Button asChild variant="outline" size="sm">
-            <Link to={`/w/${w.id}/instructions`}>Open inspector</Link>
+          <Button asChild variant="outline">
+            <Link to={`/w/${w.id}/instructions`}>Browse instructions & skills</Link>
           </Button>
         }
       />
@@ -944,8 +940,8 @@ export function WorkspaceInstructionsSettings({ w, admin }: { w: Workspace; admi
       )}
 
       <Section
-        title="Workspace custom instructions"
-        description="Added to every interactive session and scheduled run in this workspace. Always trusted by safety checks, even when loading from workspace files is off."
+        title="Workspace instructions"
+        description="Added to every session and scheduled run in this workspace. Safety checks treat them as a person's words, and they apply even when loading from files is off."
       >
         <div className="rounded-xl border bg-card p-4">
           <Label htmlFor="ws-custom-instructions" className="sr-only">
@@ -987,99 +983,61 @@ export function WorkspaceInstructionsSettings({ w, admin }: { w: Workspace; admi
       </Section>
 
       <Section
-        title="Files inside this workspace"
-        description="Automatically discover AGENTS.md, CLAUDE.md, CLAUDE.local.md, .claude/rules/, and SKILL.md / .claude/commands/ files from /workspace."
+        title="Files in this workspace"
+        description="AGENTS.md, CLAUDE.md, CLAUDE.local.md, .claude/rules/, SKILL.md and .claude/commands/ files under /workspace."
       >
         <Rows>
           <Row
-            label="Load instructions and skills from workspace files"
+            label="Load instructions and skills from files"
             htmlFor="ws-load-files"
-            description="Turn off when working with untrusted external repositories. Each member's personal library and the workspace instructions above still stay active."
+            description={
+              admin
+                ? "Turn this off while working with repositories you don't trust. Members' personal instructions and skills, and the workspace instructions above, still apply."
+                : "Only Workspace Admins can change this."
+            }
           >
-            <Switch id="ws-load-files" checked={w.loadWorkspaceInstructions} disabled={!admin} onCheckedChange={(v) => void toggleWorkspaceFiles(v)} />
+            <Switch
+              id="ws-load-files"
+              checked={w.loadWorkspaceInstructions}
+              disabled={!admin}
+              aria-disabled={busy || undefined}
+              onCheckedChange={(v) => void toggleWorkspaceFiles(v)}
+            />
           </Row>
         </Rows>
         {!w.loadWorkspaceInstructions && enabledSkillSchedules.length > 0 && (
           <div className="mt-3">
             <Callout
               tone="amber"
-              title={`${plural(enabledSkillSchedules.length, "enabled schedule")} ${enabledSkillSchedules.length === 1 ? "relies" : "rely"} on a workspace skill`}
+              title={`${plural(enabledSkillSchedules.length, "schedule")} ${enabledSkillSchedules.length === 1 ? "runs" : "run"} a skill from these files`}
               action={
                 <Button asChild size="sm" variant="outline">
                   <Link to={`/w/${w.id}/schedules`}>Open Schedules</Link>
                 </Button>
               }
             >
-              While workspace files are off, {enabledSkillSchedules.map((s) => `“${s.name}”`).join(", ")} will automatically pause instead of running.
+              While loading from files is off, {enabledSkillSchedules.map((s) => `“${s.name}”`).join(", ")}{" "}
+              {enabledSkillSchedules.length === 1 ? "pauses" : "pause"} instead of running.
             </Callout>
           </div>
         )}
       </Section>
 
       <Section
-        title="Trusted workspace skill versions"
-        description="When a Workspace Admin trusts a specific version of a workspace skill, running it with / is treated as trusted intent by safety checks. Any edit to the file resets trust automatically."
-        actions={
-          <Button asChild variant="outline" size="sm">
-            <Link to={`/w/${w.id}/instructions`}>Browse workspace skills</Link>
-          </Button>
-        }
+        title="Trusted skill versions"
+        description="When a Workspace Admin trusts a version of a skill from the workspace's files, safety checks treat running it with / as a person's request. Changing the file ends the trust."
       >
         {pins.length === 0 ? (
           <EmptyState
             icon={<ShieldCheckIcon />}
-            title="No trusted workspace skills yet"
-            description="Preview any workspace skill in the inspector or chat / menu and click “Trust this version” to approve it."
+            title="No trusted skills yet"
+            description="Open a skill from “Browse instructions & skills” or the / menu in a chat, review it, and choose “Trust this version”."
           />
         ) : (
           <ul className="divide-y rounded-xl border bg-card">
-            {pins.map((pin) => {
-              const live = ctx.skills.find((s) => s.source === "workspace" && s.canonicalPath === pin.canonicalPath)
-              const diag = !live ? ctx.diagnostics.find((d) => d.path === pin.canonicalPath) : undefined
-              const stale = !!live && live.sha256 !== pin.contentSha256
-              const label = live ? (live.userInvocable ? `/${live.handle}` : live.name) : pin.canonicalPath
-              return (
-                <li key={pin.canonicalPath} className="flex items-start gap-3 px-4 py-3">
-                  <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                    <ShieldCheckIcon className="size-4" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono text-sm font-medium">{label}</span>
-                      {!live ? (
-                        <Pill tone="amber" title={diag?.detail}>
-                          {diag ? "File unavailable" : "File missing"}
-                        </Pill>
-                      ) : stale ? (
-                        <SkillTrustBadge status="pin_stale" />
-                      ) : (
-                        <SkillTrustBadge status="pinned" />
-                      )}
-                    </div>
-                    <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">{pin.canonicalPath}</p>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      Trusted by {userName(db, pin.pinnedBy)} {relTime(pin.created)} · {shortHash(pin.contentSha256)}
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    {live && (
-                      <Button variant="outline" size="sm" onClick={() => setPreviewSkillKey(live.key)}>
-                        {stale && admin ? "Review & re-trust" : "Preview"}
-                      </Button>
-                    )}
-                    {admin && (
-                      <IconBtn
-                        label={`Remove trust for ${pin.canonicalPath}`}
-                        size="icon-sm"
-                        onClick={() => toastResult(unpinWorkspaceSkill(w.id, pin.canonicalPath, me.id), "Trust removed")}
-                      >
-                        <Trash2Icon />
-                      </IconBtn>
-                    )}
-                  </div>
-                </li>
-              )
-            })}
+            {pins.map((pin) => (
+              <PinRow key={pin.canonicalPath} w={w} pin={pin} ctx={ctx} admin={admin} onPreview={setPreviewSkillKey} />
+            ))}
           </ul>
         )}
       </Section>
@@ -1088,8 +1046,6 @@ export function WorkspaceInstructionsSettings({ w, admin }: { w: Workspace; admi
     </>
   )
 }
-
-// ───────────────────────── workspace inspector (/w/:wid/instructions) ─────────────────────────
 
 export function WorkspaceInspector({ w }: { w: Workspace }) {
   const db = useDb()
@@ -1107,8 +1063,6 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
     setPreviewInstrPath(null)
   }, [w.id])
 
-  // Always scan workspace files so admins/members can inspect and audit files even when
-  // workspace file loading is currently turned off (clearly marked as ignored in the UI).
   const ctx = React.useMemo(() => discoverWorkspaceContext(db, w, me, { includeDisabledWorkspace: true }), [db, w, me])
   const wsSkills = ctx.skills.filter((s) => s.source === "workspace")
   const personalSkills = ctx.skills.filter((s) => s.source === "personal")
@@ -1138,33 +1092,30 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
 
   return (
     <>
-      <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Instructions &amp; skills</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Inspect instruction files, skills, trust status, and issues in <span className="font-medium text-foreground">{w.name}</span> alongside your personal
-            library.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button asChild variant="outline" size="sm">
-            <Link to="/settings/instructions">
-              <UserIcon /> Personal library
-            </Link>
-          </Button>
-          <Button asChild variant="outline" size="sm">
-            <Link to={`/settings/workspace/${w.id}/instructions`}>
-              <SettingsIcon /> {admin ? "Workspace settings" : "Settings"}
-            </Link>
-          </Button>
-        </div>
-      </div>
+      <PageHeader
+        title="Instructions & skills"
+        description="The instruction files and skills sessions in this workspace can use, next to your personal ones, with their trust status and any problems found."
+        actions={
+          <>
+            <Button asChild variant="outline">
+              <Link to="/settings/instructions">
+                <UserIcon /> Personal
+              </Link>
+            </Button>
+            <Button asChild variant="outline">
+              <Link to={`/settings/workspace/${w.id}/instructions`}>
+                <SettingsIcon /> Settings
+              </Link>
+            </Button>
+          </>
+        }
+      />
 
       {!w.loadWorkspaceInstructions && (
         <div className="mb-5">
           <Callout
             tone="amber"
-            title="Loading instructions and skills from workspace files is turned off"
+            title="Loading instructions and skills from files is turned off"
             action={
               admin ? (
                 <Button asChild size="sm" variant="outline">
@@ -1173,8 +1124,8 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
               ) : undefined
             }
           >
-            Files found on disk are shown below so you can review them, but they are ignored by sessions until this setting is turned on. Your personal
-            instructions, personal skills, and workspace custom instructions still apply normally.
+            The files below are listed so you can review them, but sessions ignore them until a Workspace Admin turns this back on. Your personal instructions
+            and skills, and the workspace instructions, still apply.
           </Callout>
         </div>
       )}
