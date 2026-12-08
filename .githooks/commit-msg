@@ -1,0 +1,65 @@
+#!/usr/bin/env sh
+set -eu
+
+MSG_FILE="${1:-}"
+if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
+  exit 0
+fi
+
+# Only enforce rationale body when staged changes touch SPEC.md
+STAGED_SPEC=$(git diff --cached --name-only -- SPEC.md 2>/dev/null || true)
+if [ -z "$STAGED_SPEC" ]; then
+  exit 0
+fi
+
+# Extract active message lines (stop at git scissor line, drop '#' comments)
+CLEAN_MSG=$(awk '
+  /^# -+ >8 -+$/ { exit }
+  /^#/ { next }
+  { print }
+' "$MSG_FILE")
+
+SUBJECT=$(printf '%s\n' "$CLEAN_MSG" | sed -n '1p')
+SECOND_LINE=$(printf '%s\n' "$CLEAN_MSG" | sed -n '2p')
+
+# Allow auto-generated merge, revert, fixup, and squash commits
+case "$SUBJECT" in
+  "Merge "*|"Revert "*|"fixup! "*|"squash! "*)
+    exit 0
+    ;;
+esac
+
+if [ -z "$(printf '%s' "$SUBJECT" | tr -d '[:space:]')" ]; then
+  echo "commit-msg: subject line cannot be empty." >&2
+  exit 1
+fi
+
+if [ -n "$(printf '%s' "$SECOND_LINE" | tr -d '[:space:]')" ]; then
+  cat >&2 <<'EOF'
+commit-msg: commits modifying SPEC.md must leave line 2 blank and write the
+rationale and key design decisions starting on line 3.
+
+See AGENTS.md for the specification commit message format.
+EOF
+  exit 1
+fi
+
+# Require at least one substantive body line on line 3+ (ignore blank lines and standard Git trailers)
+BODY_PROSE=$(printf '%s\n' "$CLEAN_MSG" | tail -n +3 | grep -Eiv '^[[:space:]]*$|^(Co-Authored-By|Signed-off-by|Reviewed-by|Acked-by|Tested-by|Reported-by|Suggested-by|Helped-by|Topics|Rejected|Source-Sessions|Change-Id):[[:space:]]' || true)
+
+if [ -z "$BODY_PROSE" ]; then
+  cat >&2 <<'EOF'
+commit-msg: commits modifying SPEC.md must include the motivation/context and
+key design decisions in the commit body (starting on line 3, excluding trailers
+such as Co-Authored-By: or Topics:).
+
+Recommended format (see AGENTS.md):
+  <short summary on line 1>
+
+  <context, rationale, key design decisions, and trade-offs>
+
+  Topics: <comma-separated keywords>
+  Rejected: <comma-separated rejected alternatives>
+EOF
+  exit 1
+fi
