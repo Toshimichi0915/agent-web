@@ -1,10 +1,10 @@
 ---
-name: Implement and review
+name: implement-and-review
 description: Implement a feature, then have the changes reviewed and fixed until only minor issues remain.
 disable-model-invocation: true
 ---
 
-When the user asks for a feature to be added to the codebase, implement it, then have a subagent (Opus 5.5, medium effort) review the changes.
+When the user asks for a feature to be added to the codebase, implement it, then have a separate subagent review the changes.
 
 The reviewer should check for:
 
