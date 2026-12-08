@@ -1,4 +1,4 @@
-// Domain model for the hortus Console mock. Shapes mirror the v10 SQLite schema;
+// Domain model for the hortus Console mock. Shapes mirror the hortus SQLite schema;
 // encrypted blobs are represented by their decrypted (mock) contents.
 import type { LlmApi, LlmEffort, LlmRole } from "./llm"
 

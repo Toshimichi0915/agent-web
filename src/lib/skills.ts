@@ -1164,7 +1164,7 @@ export function ancestorInstructionsFor(db: Db, w: Workspace, relPath: string, a
 
 /**
  * Validates and resolves explicit `skillInvocations[]` and/or leading `/handle` tokens
- * before persisting `user_msg` (matching v10.5 synchronous pre-persist validation).
+ * before persisting `user_msg` (matching the spec's synchronous pre-persist validation).
  */
 export function resolveSlashTurn(
   db: Db,

@@ -1,4 +1,4 @@
-// Access-control helpers that mirror the v10 rules: workspace member sets V(W),
+// Access-control helpers that mirror the spec rules: workspace member sets V(W),
 // BLP inclusion V(W) ⊆ V(D), scope containment, and live scope-based authorization.
 import { plural } from "./format"
 import type { Approval, Credential, Db, ID, McpServer, Principal, Scope, Session, User, Workspace } from "./types"

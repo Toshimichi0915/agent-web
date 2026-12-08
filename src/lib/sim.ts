@@ -1,5 +1,5 @@
 // Simulated hortusd session engine. It plays scripted agent turns against the
-// in-memory db so every lifecycle state in the v10 spec can be exercised from the UI.
+// in-memory db so every lifecycle state in the spec can be exercised from the UI.
 import type { Draft } from "immer"
 
 import {

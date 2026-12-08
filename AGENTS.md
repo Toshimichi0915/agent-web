@@ -8,7 +8,7 @@ We treat Git commit history on `SPEC.md` as a chronological, append-only, search
 
 ### 1. Editing `SPEC.md` (Writing Rule)
 
-- **Single canonical file:** Edit `SPEC.md` in place. Do not create version-suffixed copies (e.g., `hortus_v10.x.md`).
+- **Single canonical file:** Edit `SPEC.md` in place. Do not create version-suffixed copies.
 - **Commit rationale on line 3+:** Every commit that modifies `SPEC.md` MUST follow the standard Git structure:
   - **Line 1:** Concise summary subject.
   - **Line 2:** Blank line.
