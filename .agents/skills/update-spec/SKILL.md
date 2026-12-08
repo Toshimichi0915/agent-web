@@ -10,6 +10,6 @@ Update `SPEC.md` for the requested change (if multiple options are open up front
 - **Usability (priority):** Perfect security is impossible with LLMs; prioritize coding-agent usability. Accepting risks common to normal coding agents is a valid option.
 - **Simplicity:** Avoid unnecessary complexity or unbounded ad-hoc rules.
 
-For localized issues, fix `SPEC.md` directly. For fundamental design issues, have subagents draft competing candidate specs under `/tmp/`, have another subagent compare them on the same criteria to pick the winner, and apply it to `SPEC.md`.
+For localized issues, fix `SPEC.md` directly. For fundamental design issues, have subagents independently draft competing candidate specs (without modifying the repository), have another subagent compare them on the same criteria to pick the winner, and apply it to `SPEC.md`.
 
 Repeat until only nitpicks remain, then summarize the key design decisions (without committing).
