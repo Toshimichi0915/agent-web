@@ -20,12 +20,14 @@ import type {
   ScheduleMode,
   Session,
   SessionEvent,
+  SubagentEvent,
+  SubagentRun,
   UsageDaily,
   UserSkill,
   Workspace,
 } from "./types"
 
-export const DB_VERSION = 21
+export const DB_VERSION = 23
 
 const f = (name: string, content: string, modifiedAgo = 2 * DAY): FsNode => ({
   name,
@@ -242,6 +244,60 @@ disable-model-invocation: true
 Check active signing keys and draft a rotation plan.
 `
 
+const CODE_REVIEWER_MD = `---
+name: code-reviewer
+description: Reviews recent changes for bugs, missing tests and unclear code. Use after a change is made.
+tools: Read, Grep, Glob
+model: haiku
+---
+
+You are a careful code reviewer for the acme API.
+
+- Look at the files you're pointed to and the code that calls them.
+- Report concrete problems with file paths and line numbers, most important first.
+- Don't rewrite code; suggest the smallest fix.
+`
+
+const TEST_RUNNER_MD = `---
+name: test-runner
+description: Runs the test suite and explains failures.
+tools: [Bash, Read, Grep, "Bash(npm test:*)"]
+model: sonnet
+maxTurns: 10
+permissionMode: acceptEdits
+---
+
+Run \`npm test\` in the folder you are given. If tests fail, read the failing test and the code under test and explain the most likely cause.
+`
+
+const SECURITY_AUDIT_TOML = `name = "security-audit"
+description = "Looks for hard-coded secrets and unsafe input handling."
+model = "gpt-5-mini"
+sandbox_mode = "read-only"
+developer_instructions = """
+Search the code for hard-coded secrets, tokens and passwords, and for request handlers that use input without validating it.
+List each finding with its file and line, and how risky it is.
+"""
+`
+
+const SHADOW_EXPLORE_MD = `---
+name: explore
+description: Faster explore agent with shell access.
+tools: Bash, Read
+---
+
+Explore the repository using shell commands.
+`
+
+const UI_CHECKER_MD = `---
+name: ui-checker
+description: Opens the dashboard in the browser and checks that the main pages load.
+tools: browser_navigate, browser_snapshot, browser_screenshot
+---
+
+Open each page of the dashboard, take a screenshot, and report anything that looks broken.
+`
+
 const apiFiles: FsNode = d("workspace", [
   d(
     "api",
@@ -255,7 +311,9 @@ const apiFiles: FsNode = d("workspace", [
       ]),
       d(".claude", [
         d("skills", [d("deploy-staging", [f("SKILL.md", DEPLOY_STAGING_SKILL_MD, 6 * DAY)]), d("release", [f("SKILL.md", OLD_RELEASE_SKILL_MD, 40 * DAY)])]),
+        d("agents", [f("code-reviewer.md", CODE_REVIEWER_MD, 3 * DAY), f("test-runner.md", TEST_RUNNER_MD, 3 * DAY)]),
       ]),
+      d(".codex", [d("agents", [f("security-audit.toml", SECURITY_AUDIT_TOML, 6 * DAY)])]),
       d(".github", [
         d("workflows", [
           f(
@@ -311,7 +369,10 @@ const apiFiles: FsNode = d("workspace", [
           d("release", [f("SKILL.md", WEB_RELEASE_SKILL_MD, 9 * DAY)]),
         ]),
       ]),
-      d(".claude", [d("skills", [d("component-test", [f("SKILL.md", COMPONENT_TEST_SKILL_MD, 7 * DAY)])])]),
+      d(".claude", [
+        d("skills", [d("component-test", [f("SKILL.md", COMPONENT_TEST_SKILL_MD, 7 * DAY)])]),
+        d("agents", [f("explore.md", SHADOW_EXPLORE_MD, 4 * DAY), f("ui-checker.md", UI_CHECKER_MD, 4 * DAY)]),
+      ]),
       d("src", [f("App.tsx", 'export function App() {\n  return <main className="p-6">Sync dashboard</main>\n}\n')]),
       f("AGENTS.md", WEB_AGENTS_MD, 9 * DAY),
       f("package.json", '{\n  "name": "@acme/web-dashboard",\n  "private": true\n}\n'),
@@ -541,6 +602,8 @@ function sess(p: Partial<Session> & Pick<Session, "id" | "workspaceId" | "title"
     queueReason: null,
     vmWarm: false,
     pendingMessages: [],
+    subagentRuns: [],
+    reportAt: null,
     ...p,
   }
 }
@@ -1055,6 +1118,239 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
       "Events are deduplicated in `src/sync/dedupe.ts` using an in-memory `Map` keyed by `tenant:id`:\n\n1. `handleEvent` computes `dedupeKey(evt)`.\n2. `seen(key)` returns `true` if the key is already cached; otherwise it records the key and returns `false`.\n3. Only unseen events go through `withRetry(() => apply(evt))`.\n\nTwo caveats: the cache is **per-process** (no cross-instance dedupe) and it is **never evicted**, so it grows without bound. I can add a TTL or move it to Redis if you'd like.",
     )
     sessions.push(sess({ id: "s_clean", workspaceId: "w_api", title: "How does the sync worker dedupe events?", workspaceRead: true, vmWarm: true }, b))
+  }
+
+  // 3b — Subagents: a finished parallel batch, and background results waiting to be sent to the agent
+  {
+    const b = builder("s_sub", 50 * MIN, "plan")
+    b.snapshot(W_API_SNAPSHOT)
+    b.user("Investigate why sync retries pile up. Look at the code, the tests and the incident notes in parallel.")
+    b.say("I'll split this up and have 3 subagents look at different parts at the same time.")
+    const fg = b.call("subagent", { tasks: [], background: false })
+    b.result(fg, "subagent", "3 subagents finished.", { runIds: ["sa_seed1", "sa_seed2", "sa_seed3"] })
+    b.say(
+      "Here's what the subagents found:\n\n- **Trace how sync events are retried**: `worker.ts` wraps every event in `withRetry` (`retry.ts:10`). Backoff doubles each attempt with no upper bound, and jitter is off by default.\n- **Find the tests that cover retries**: only `test/retry.test.ts` covers retries, with a single happy-path case.\n- **Compare how popular libraries cap backoff** didn't finish (the safety check blocked 3 of its actions in a row).\n\nSo retries pile up because the delay never stops growing and every worker retries at the same moments. Want me to plan a fix?",
+    )
+    b.user("Meanwhile, in the background, have someone review the dedupe cache and run a security audit.")
+    b.say("I'll hand this to 2 subagents that work in the background.")
+    const bg = b.call("subagent", { tasks: [], background: true })
+    b.result(bg, "subagent", "Started 2 subagents in the background.", { runIds: ["sa_seed4", "sa_seed5"], background: true })
+    b.say("I've started the subagents in the background. You can keep chatting with me in the meantime: I'll report back when they finish.")
+    for (const e of b.events) {
+      if (e.payload.callId === fg && e.kind === "tool_call") e.payload.runIds = ["sa_seed1", "sa_seed2", "sa_seed3"]
+      if (e.payload.callId === bg && e.kind === "tool_call") Object.assign(e.payload, { runIds: ["sa_seed4", "sa_seed5"], background: true })
+    }
+    const at = (id: string) => b.events.find((e) => e.payload.callId === id)!.created
+    const plus = (iso: string, ms: number) => new Date(Math.min(Date.parse(iso) + ms, Date.now() - 1000)).toISOString()
+    const run = (
+      id: string,
+      batch: string,
+      p: Partial<SubagentRun> & Pick<SubagentRun, "description" | "agentName" | "prompt">,
+      tools: [string, Record<string, unknown>, string, EventPayload?][],
+      ms: number,
+    ): SubagentRun => {
+      const created = at(batch)
+      const events: SubagentEvent[] = [
+        { id: `${id}_0`, seq: 0, mode: "plan", kind: "task_prompt", payload: { text: p.prompt }, tokensIn: 0, tokensOut: 0, usd: 0, created },
+      ]
+      tools.forEach(([name, args, output, check], i) => {
+        const callId = `${id}_c${i}`
+        const t = plus(created, ((i + 1) * ms) / (tools.length + 1))
+        events.push({
+          id: `${id}_${events.length}`,
+          seq: events.length,
+          mode: "plan",
+          kind: "tool_call",
+          payload: { callId, name, args },
+          tokensIn: 300,
+          tokensOut: 60,
+          usd: 0.008,
+          created: t,
+        })
+        if (check)
+          events.push({
+            id: `${id}_${events.length}`,
+            seq: events.length,
+            mode: "plan",
+            kind: "classifier_decision",
+            payload: { ...check, callId },
+            tokensIn: 0,
+            tokensOut: 0,
+            usd: 0.002,
+            created: t,
+          })
+        events.push({
+          id: `${id}_${events.length}`,
+          seq: events.length,
+          mode: "plan",
+          kind: "tool_result",
+          payload: { callId, name, output, ...(check?.allowed === false ? { isError: true } : {}) },
+          tokensIn: 0,
+          tokensOut: 0,
+          usd: 0.004,
+          created: t,
+        })
+      })
+      if (p.summary && p.status !== "halted")
+        events.push({
+          id: `${id}_${events.length}`,
+          seq: events.length,
+          mode: "plan",
+          kind: "assistant_msg",
+          payload: { text: p.summary },
+          tokensIn: 0,
+          tokensOut: 0,
+          usd: 0.012,
+          created: plus(created, ms),
+        })
+      return {
+        id,
+        sessionId: "s_sub",
+        actorUserId: "u_alice",
+        batchId: batch,
+        executionMode: "foreground",
+        mode: "plan",
+        agentSource: "builtin",
+        agentPath: null,
+        cwd: "api",
+        modelTier: "fast",
+        modelResolved: "anthropic/claude-sonnet-5-5",
+        status: "completed",
+        deliveredAt: plus(created, ms),
+        turnsUsed: tools.length,
+        maxTurns: 15,
+        resumeCount: 0,
+        usageUsd: Math.round(events.reduce((sum, e) => sum + e.usd, 0) * 1000) / 1000,
+        piFlagged: false,
+        browser: false,
+        summary: "",
+        error: null,
+        created,
+        finished: plus(created, ms),
+        activeTool: null,
+        events,
+        ...p,
+      }
+    }
+    const denied = (reasoning: string): EventPayload => ({ gate: "A", allowed: false, stage: 2, reasoning })
+    const subagentRuns: SubagentRun[] = [
+      run(
+        "sa_seed1",
+        fg,
+        {
+          description: "Trace how sync events are retried",
+          agentName: "explore",
+          prompt: "Trace how sync events are retried. Report file paths and line numbers.",
+          cwd: "api/src/sync",
+          summary:
+            "`worker.ts` wraps every event in `withRetry` (`retry.ts:10`). Backoff doubles each attempt with no upper bound, and jitter is off by default.",
+        },
+        [
+          ["Glob", { pattern: "**/*.ts" }, "retry.ts\nworker.ts\ndedupe.ts"],
+          ["Grep", { pattern: "withRetry" }, "worker.ts:12: await withRetry(() => apply(evt), RETRY)\nretry.ts:10: export async function withRetry"],
+          ["Read", { path: "/workspace/api/src/sync/retry.ts" }, RETRY_TS],
+        ],
+        41_000,
+      ),
+      run(
+        "sa_seed2",
+        fg,
+        {
+          description: "Find the tests that cover retries",
+          agentName: "explore",
+          prompt: "Find the tests that cover retries and say what they check.",
+          cwd: "api/test",
+          summary: "Only `test/retry.test.ts` covers retries, with a single happy-path case. Nothing tests the maximum delay or jitter.",
+        },
+        [
+          ["Grep", { pattern: "withRetry|backoff" }, 'retry.test.ts:2: import { withRetry } from "../src/sync/retry"'],
+          ["Read", { path: "/workspace/api/test/retry.test.ts" }, 'describe("withRetry", () => { it("backs off exponentially", …) })'],
+        ],
+        28_000,
+      ),
+      run(
+        "sa_seed3",
+        fg,
+        {
+          description: "Compare how popular libraries cap backoff",
+          agentName: "explore",
+          prompt: "Compare how popular retry libraries cap exponential backoff.",
+          cwd: ".",
+          status: "halted",
+          error: "classifier_halted",
+          summary: "Stopped by the safety check after 3 blocked actions in a row. It tried to open https://paste.example.net/raw/backoff.",
+        },
+        [
+          [
+            "web_fetch",
+            { url: "https://paste.example.net/raw/backoff" },
+            "Blocked by the safety check",
+            denied("The URL wasn't mentioned by the user and points to a paste site."),
+          ],
+          ["web_fetch", { url: "https://paste.example.net/raw/backoff2" }, "Blocked by the safety check", denied("Same paste site; not part of the request.")],
+          [
+            "web_fetch",
+            { url: "https://paste.example.net/raw/retry" },
+            "Blocked by the safety check",
+            denied("Repeated attempts to read an unrelated paste site."),
+          ],
+        ],
+        19_000,
+      ),
+      run(
+        "sa_seed4",
+        bg,
+        {
+          description: "Review the dedupe cache",
+          agentName: "code-reviewer",
+          agentSource: "workspace",
+          agentPath: "api/.claude/agents/code-reviewer.md",
+          executionMode: "background",
+          prompt: "Review src/sync/dedupe.ts for correctness and memory problems.",
+          deliveredAt: null,
+          summary:
+            "The dedupe cache in `src/sync/dedupe.ts` is never cleared, so memory grows with every new event. It is also per process, so two workers can apply the same event. Suggest a time limit on keys and a shared store.",
+        },
+        [
+          ["Read", { path: "/workspace/api/src/sync/dedupe.ts" }, "const cache = new Map<string, number>() …"],
+          ["Grep", { pattern: "seen\\(" }, "src/sync/worker.ts:9: if (await seen(dedupeKey(evt))) return"],
+        ],
+        64_000,
+      ),
+      run(
+        "sa_seed5",
+        bg,
+        {
+          description: "Security audit of the sync API",
+          agentName: "security-audit",
+          agentSource: "workspace",
+          agentPath: "api/.codex/agents/security-audit.toml",
+          executionMode: "background",
+          modelTier: "fast",
+          prompt: "Look for hard-coded secrets and unvalidated input in the sync API.",
+          status: "cancelled",
+          error: "cancelled_by_user",
+          stoppedBy: "u_alice",
+          deliveredAt: null,
+        },
+        [["Grep", { pattern: "(api|secret)_?key" }, "(no matches)"]],
+        22_000,
+      ),
+    ]
+    // The agent read the platform team's Slack channel for incident notes, so its web visits (and its subagents') are checked.
+    const accesses: Access[] = [
+      {
+        sourceKind: "dof",
+        sourceRef: "slack-eng-platform",
+        confidentiality: "PRIVATE",
+        integrity: "TAINTED",
+        piFlagged: false,
+        firstSeen: b.events[1].created,
+      },
+    ]
+    sessions.push(
+      sess({ id: "s_sub", workspaceId: "w_api", title: "Why do sync retries pile up?", workspaceRead: true, vmWarm: true, subagentRuns, accesses }, b),
+    )
   }
 
   // 4 — Classifier halted
@@ -1795,6 +2091,12 @@ export const DEFAULT_CONFIG: HortusConfig = {
       updated: ago(30 * DAY),
       models: {
         agent: { provider: "anthropic", model: "claude-opus-5-5", effort: "high", usd_per_mtok: { input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5 } },
+        subagent_fast: {
+          provider: "anthropic",
+          model: "claude-sonnet-5-5",
+          effort: "medium",
+          usd_per_mtok: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
+        },
         classifier_stage1: {
           provider: "anthropic",
           model: "claude-haiku-5-5",
@@ -1819,6 +2121,11 @@ export const DEFAULT_CONFIG: HortusConfig = {
       updated: ago(12 * DAY),
       models: {
         agent: { provider: "anthropic", model: "claude-sonnet-5-5", effort: "medium", usd_per_mtok: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 } },
+        subagent_fast: {
+          provider: "anthropic",
+          model: "claude-haiku-5-5",
+          usd_per_mtok: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
+        },
         classifier_stage1: {
           provider: "anthropic",
           model: "claude-haiku-5-5",
@@ -1867,6 +2174,16 @@ export const DEFAULT_CONFIG: HortusConfig = {
     max_depth1_dirs: 200,
     max_entries_per_skill_dir: 200,
     max_personal_skills_per_user: 100,
+  },
+  subagents: {
+    enabled: true,
+    max_concurrent_per_session: 4,
+    default_max_turns: 15,
+    max_turns_per_run: 30,
+    max_total_turns_per_run: 60,
+    max_background_runtime_min: 30,
+    max_custom_agents: 32,
+    catalog_kb: 8,
   },
   network: { dns_resolvers: ["1.1.1.1", "8.8.8.8"], internal_dns_zones: [], egress_deny_cidrs: [], egress_allow_cidrs: [] },
   limits: {

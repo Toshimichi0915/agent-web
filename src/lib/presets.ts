@@ -1,4 +1,4 @@
-import { LLM_ROLES, modelSetupProblem, type LlmRole, type ModelSetupProblem } from "./llm"
+import { LLM_ROLES, modelSetupProblem, usesAgentModel, type LlmRole, type ModelSetupProblem } from "./llm"
 import type { Db, ID, ModelConfig, ModelPreset, Workspace } from "./types"
 
 export const defaultPreset = (db: Db): ModelPreset => db.config.model_presets.find((p) => p.id === db.config.default_model_preset) ?? db.config.model_presets[0]
@@ -21,6 +21,7 @@ export function roleSetupProblem(db: Db, m: ModelConfig | null | undefined): Mod
   return modelSetupProblem(m ? { provider: m.provider, hasPrice: !!m.usd_per_mtok } : null, ready, missingApi)
 }
 
-export const presetProblemRoles = (db: Db, p: ModelPreset): LlmRole[] => LLM_ROLES.filter((role) => roleSetupProblem(db, p.models[role]) !== null)
+export const presetProblemRoles = (db: Db, p: ModelPreset): LlmRole[] =>
+  LLM_ROLES.filter((role) => !usesAgentModel(role, p.models[role]) && roleSetupProblem(db, p.models[role]) !== null)
 
 export const presetNeedsSetup = (db: Db, p: ModelPreset) => presetProblemRoles(db, p).length > 0

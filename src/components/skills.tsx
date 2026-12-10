@@ -1,11 +1,14 @@
 import { cn } from "cn"
 import {
   BookOpenIcon,
+  BotIcon,
   CheckIcon,
+  ChevronRightIcon,
   EyeIcon,
   FileCode2Icon,
   FileTextIcon,
   FolderIcon,
+  InfoIcon,
   PencilIcon,
   PlusIcon,
   SearchIcon,
@@ -24,6 +27,7 @@ import { FolderPicker } from "@/components/chat/pickers"
 import { DialogForm, FieldBlock, FormDialog, useEdit } from "@/components/editors"
 import { Callout, CopyButton, EmptyState, IconBtn, Mono, PageHeader, Pill, Row, RowMenu, Rows, Section, toastResult } from "@/components/shared"
 import { Button } from "@/components/ui/button"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from "@/components/ui/input-group"
@@ -34,7 +38,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { useBusy } from "@/hooks/use-busy"
 import { deleteUserSkill, saveUserCustomInstructions, saveUserSkill, updateWorkspace } from "@/lib/actions"
-import { bytes, relTime } from "@/lib/format"
+import { bytes, plural, relTime } from "@/lib/format"
 import { isWorkspaceAdmin } from "@/lib/perms"
 import {
   cwdLabel,
@@ -54,6 +58,7 @@ import {
   type DiscoveredSkill,
 } from "@/lib/skills"
 import { confirm, useDb, useMe } from "@/lib/store"
+import { agentToolsText, discoverAgents, toolLabels, type AgentDef } from "@/lib/subagents"
 import { toast } from "@/lib/toast"
 import type { UserSkill, Workspace } from "@/lib/types"
 
@@ -771,6 +776,13 @@ export function WorkspaceInstructionsSettings({ w, admin }: { w: Workspace; admi
             </span>
           </li>
           <li className="flex gap-2.5">
+            <BotIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
+            <span>
+              Subagent files in <Mono>.agents/agents/</Mono>, <Mono>.claude/agents/</Mono> or <Mono>.codex/agents/</Mono>, in the same folders as skills,
+              describe helpers the agent can hand tasks to. They can only use fewer tools than the session allows, never more.
+            </span>
+          </li>
+          <li className="flex gap-2.5">
             <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
             <span>To stop the agent following a file, edit, rename or delete it in Files.</span>
           </li>
@@ -809,6 +821,8 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
   }, [w.id])
 
   const ctx = React.useMemo(() => discoverWorkspaceContext(db, w, me, { cwd }), [db, w, me, cwd])
+  const agents = React.useMemo(() => discoverAgents(db, w, { cwd }), [db, w, cwd])
+  const diagnostics = [...ctx.diagnostics, ...agents.diagnostics]
   const hasFolders = React.useMemo(() => workspaceFolders(w).length > 0, [w])
 
   const locations = React.useMemo(() => {
@@ -840,7 +854,7 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
     <>
       <PageHeader
         title="Instructions & skills"
-        description="What the agent follows in this workspace: your personal instructions and skills, the workspace's instructions, and the AGENTS.md files and skills in its files."
+        description="What the agent follows in this workspace: your personal instructions and skills, the workspace's instructions, and the AGENTS.md files, skills and subagent files in its files."
         actions={
           <>
             <Button asChild variant="outline">
@@ -885,17 +899,23 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
               {ctx.instructions.length + (w.customInstructions.trim() ? 1 : 0) + (me.customInstructions.trim() ? 1 : 0)}
             </span>
           </TabsTrigger>
+          <TabsTrigger value="agents">
+            Agents{" "}
+            <span className="ml-1 rounded-full bg-muted-foreground/15 px-1.5 text-[0.6875rem] tabular-nums">
+              {agents.builtins.length + agents.custom.length}
+            </span>
+          </TabsTrigger>
           <TabsTrigger value="diagnostics">
             Problems
-            {ctx.diagnostics.length > 0 && (
+            {diagnostics.length > 0 && (
               // Amber only for files that couldn't be used; a skill overridden on purpose is just a note.
               <span
                 className={cn(
                   "ml-1 rounded-full px-1.5 text-[0.6875rem] tabular-nums",
-                  ctx.diagnostics.some((d) => d.kind !== "shadowed") ? "bg-amber-500/20 text-amber-900 dark:text-amber-200" : "bg-muted-foreground/15",
+                  diagnostics.some((d) => d.kind !== "shadowed") ? "bg-amber-500/20 text-amber-900 dark:text-amber-200" : "bg-muted-foreground/15",
                 )}
               >
-                {ctx.diagnostics.length}
+                {diagnostics.length}
               </span>
             )}
           </TabsTrigger>
@@ -1051,16 +1071,47 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
           </Section>
         </TabsContent>
 
+        <TabsContent value="agents" className="space-y-6">
+          {!db.config.subagents.enabled ? (
+            <EmptyState
+              icon={<BotIcon />}
+              title="Subagents are turned off"
+              description="A System Admin has turned off subagents on this hortus server, so the agent works on its own."
+            />
+          ) : (
+            <>
+              <Section
+                title="Built in"
+                description="The agent can hand tasks to subagents that work at the same time as it, each with its own short conversation. These two are always available."
+              >
+                <AgentList items={agents.builtins} workspace={w} />
+              </Section>
+              <Section
+                title="From workspace files"
+                description="Agent files in .agents/agents/, .claude/agents/ or .codex/agents/, found in the same folders as skills. They can only use fewer tools than the session allows, never more."
+              >
+                {agents.custom.length === 0 ? (
+                  <p className="rounded-xl border border-dashed px-4 py-5 text-center text-sm text-muted-foreground">
+                    No agent files found. Add a Markdown file such as .claude/agents/reviewer.md with a name, a description and instructions.
+                  </p>
+                ) : (
+                  <AgentList items={agents.custom} workspace={w} />
+                )}
+              </Section>
+            </>
+          )}
+        </TabsContent>
+
         <TabsContent value="diagnostics">
-          {ctx.diagnostics.length === 0 ? (
+          {diagnostics.length === 0 ? (
             <EmptyState
               icon={<CheckIcon />}
               title="No problems found"
-              description="Every AGENTS.md and skill here could be read, and no skill hides another."
+              description="Every AGENTS.md, skill and agent file here could be read, and no skill hides another."
             />
           ) : (
             <ul className="divide-y rounded-xl border bg-card">
-              {ctx.diagnostics.map((d) => (
+              {diagnostics.map((d) => (
                 <li key={d.id} className="flex items-start gap-3 px-4 py-3">
                   <div
                     className={cn(
@@ -1093,6 +1144,72 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
       <SkillPreviewSheet open={!!previewSkill} onOpenChange={(o) => !o && setPreviewSkillKey(null)} skill={previewSkill} workspace={w} />
       <InstructionPreviewSheet open={!!previewInstr} onOpenChange={(o) => !o && setPreviewInstrPath(null)} instruction={previewInstr} workspace={w} />
     </>
+  )
+}
+
+function AgentList({ items, workspace }: { items: AgentDef[]; workspace: Workspace }) {
+  return (
+    <ul className="divide-y rounded-xl border bg-card">
+      {items.map((a) => (
+        <li key={a.key} className="flex items-start gap-3 px-4 py-3">
+          <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+            <BotIcon className="size-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className={cn("text-sm font-medium", a.source === "workspace" && "font-mono")}>{a.source === "builtin" ? a.label : a.handle}</span>
+              {a.readOnly && (
+                <Pill tone="emerald" title="Can't edit files or run commands">
+                  Read-only
+                </Pill>
+              )}
+              <Pill
+                title={a.modelTier === "fast" ? "Uses the quicker “Fast subagents” model of the workspace's model preset" : "Uses the same model as the agent"}
+              >
+                {a.modelTier === "fast" ? "Fast model" : "Agent's model"}
+              </Pill>
+              {a.maxTurns && <Pill>Up to {plural(a.maxTurns, "step")}</Pill>}
+            </div>
+            <p className="mt-0.5 text-sm text-muted-foreground">{a.description || "No description"}</p>
+            <p className="mt-0.5 text-xs text-muted-foreground" title={a.tools?.length ? `Tool names: ${a.tools.join(", ")}` : undefined}>
+              Can use: {agentToolsText(a)}
+              {a.disallowedTools.length > 0 && ` · never: ${toolLabels(a.disallowedTools)}`}
+            </p>
+            {a.path && <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">{a.path}</p>}
+            {a.notes.length > 0 && (
+              <ul className="mt-1 space-y-0.5 text-xs text-muted-foreground">
+                {a.notes.map((n) => (
+                  <li key={n} className="flex items-start gap-1">
+                    <InfoIcon className="mt-0.5 size-3 shrink-0" aria-hidden /> {n}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {a.body && (
+              <Collapsible className="group/ag mt-1.5">
+                <CollapsibleTrigger className="flex items-center gap-1 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+                  <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]/ag:rotate-90" aria-hidden /> Instructions
+                </CollapsibleTrigger>
+                <CollapsibleContent>
+                  <div className="mt-1.5 max-h-64 overflow-y-auto rounded-lg border bg-background px-3 py-2">
+                    <Markdown className="!text-xs" headingBase={4}>
+                      {a.body}
+                    </Markdown>
+                  </div>
+                </CollapsibleContent>
+              </Collapsible>
+            )}
+          </div>
+          {a.path && (
+            <IconBtn label={`Open ${a.path} in Files`} size="icon-sm" asChild>
+              <Link to={workspaceFileUrl(workspace.id, a.path)}>
+                <FileCode2Icon />
+              </Link>
+            </IconBtn>
+          )}
+        </li>
+      ))}
+    </ul>
   )
 }
 

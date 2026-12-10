@@ -3,8 +3,12 @@ import { webServiceOf } from "./search"
 export const LLM_APIS = ["anthropic", "openai_chat", "openai_responses"] as const
 export type LlmApi = (typeof LLM_APIS)[number]
 
-export const LLM_ROLES = ["agent", "classifier_stage1", "classifier_stage2", "pi_detector"] as const
+export const LLM_ROLES = ["agent", "subagent_fast", "classifier_stage1", "classifier_stage2", "pi_detector"] as const
 export type LlmRole = (typeof LLM_ROLES)[number]
+
+/** Roles a preset may leave empty; an empty one falls back to the Agent model. */
+export const OPTIONAL_LLM_ROLES: ReadonlySet<LlmRole> = new Set<LlmRole>(["subagent_fast"])
+export const usesAgentModel = (role: LlmRole, m: unknown) => OPTIONAL_LLM_ROLES.has(role) && !m
 
 export const LLM_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const
 export type LlmEffort = (typeof LLM_EFFORTS)[number]
@@ -22,13 +26,16 @@ export function roundUsd(value: number): number {
 
 export const LLM_ROLE_LABELS: Record<LlmRole, string> = {
   agent: "Agent",
+  subagent_fast: "Fast subagents",
   classifier_stage1: "Safety check (fast screen)",
   classifier_stage2: "Safety check (full review)",
   pi_detector: "Prompt-injection check",
 }
 
 export const LLM_ROLE_DESCRIPTIONS: Record<LlmRole, string> = {
-  agent: "Plans work, answers questions and runs tools in sessions.",
+  agent: "Plans work, answers questions and runs tools in sessions. Subagents use it too, unless they are set to the fast model.",
+  subagent_fast:
+    "Runs subagents the agent starts with the fast model, such as the read-only Explore subagent that searches files for it. Pick a quicker, cheaper model than the agent's, or leave it empty to use the Agent model.",
   classifier_stage1: "Quickly decides whether a tool call needs a full safety review.",
   classifier_stage2: "Reviews flagged tool calls, plans and scheduled tasks.",
   pi_detector:

@@ -536,6 +536,10 @@ export type EventPayload = {
   // context_compaction
   summary?: string
   trigger?: "auto" | "manual"
+  // subagent tool_call / tool_result / system_notice[subagent_results]
+  runIds?: ID[]
+  background?: boolean
+  detached?: boolean
 }
 
 export type SessionEvent = {
@@ -548,6 +552,47 @@ export type SessionEvent = {
   tokensOut: number
   usd: number
   created: string
+}
+
+export type SubagentStatus = "running" | "completed" | "max_turns_reached" | "cancelled" | "interrupted" | "halted" | "failed" | "aborted"
+
+export type SubagentEventKind = "task_prompt" | "assistant_msg" | "tool_call" | "tool_result" | "classifier_decision" | "system_notice"
+
+/** One entry of a subagent's own transcript (subagent_events). Shaped like a session event so the same renderers work. */
+export type SubagentEvent = Omit<SessionEvent, "kind"> & { kind: SubagentEventKind }
+
+/** A subagent run started by the parent agent's `subagent` tool (subagent_runs), plus mock runtime state. */
+export type SubagentRun = {
+  id: ID
+  sessionId: ID
+  actorUserId: ID | null
+  batchId: string // last_parent_tool_call_id: the parent tool call that started (or last resumed) it
+  executionMode: "foreground" | "background"
+  mode: Mode
+  agentName: string // 'explore' | 'general' | workspace custom agent handle
+  agentSource: "builtin" | "workspace"
+  agentPath: string | null // workspace-relative path of a custom agent file
+  description: string
+  prompt: string
+  cwd: string
+  modelTier: "inherit" | "fast"
+  modelResolved: string
+  status: SubagentStatus
+  deliveredAt: string | null // null while running or waiting to be reported back to the parent agent
+  turnsUsed: number
+  maxTurns: number
+  resumeCount: number
+  usageUsd: number
+  piFlagged: boolean
+  browser: boolean // holds the sandbox's browser
+  summary: string
+  error: string | null
+  stoppedBy?: ID | null // who pressed Stop, when error = cancelled_by_user
+  created: string
+  finished: string | null
+  // mock runtime state
+  activeTool: string | null
+  events: SubagentEvent[]
 }
 
 export type SafetyReason = "always" | "workspace_network" | "server_network" | "credentials" | "connectors" | "private_data" | "earlier_access"
@@ -601,6 +646,8 @@ export type Session = {
   queueReason: string | null
   vmWarm: boolean
   pendingMessages: PendingMessage[]
+  subagentRuns: SubagentRun[]
+  reportAt: string | null // when finished background subagents are reported back to the agent (short settle delay)
   sourceSessionId?: ID | null // follow-up origin
   safety?: "on" | "off" | "web_restricted"
   safetyReasons?: SafetyReason[]
@@ -762,6 +809,16 @@ export type HortusConfig = {
     max_depth1_dirs: number
     max_entries_per_skill_dir: number
     max_personal_skills_per_user: number
+  }
+  subagents: {
+    enabled: boolean
+    max_concurrent_per_session: number
+    default_max_turns: number
+    max_turns_per_run: number
+    max_total_turns_per_run: number
+    max_background_runtime_min: number
+    max_custom_agents: number
+    catalog_kb: number
   }
   network: {
     dns_resolvers: string[]

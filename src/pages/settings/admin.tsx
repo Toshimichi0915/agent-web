@@ -1679,7 +1679,121 @@ function System() {
         </Rows>
       </Section>
       <InstructionsConfigSection />
+      <SubagentsConfigSection />
     </>
+  )
+}
+
+type SubagentsConfig = HortusConfig["subagents"]
+
+function SubagentsConfigSection() {
+  const db = useDb()
+  const sa = db.config.subagents
+  const fields: { id: string; key: Exclude<keyof SubagentsConfig, "enabled">; label: string; description: string; suffix?: string; max: number }[] = [
+    {
+      id: "sa-conc",
+      key: "max_concurrent_per_session",
+      label: "Subagents at once per session",
+      description: "How many subagents one session may have working at the same time, waited for or in the background. They share the session's sandbox.",
+      max: 16,
+    },
+    {
+      id: "sa-default-turns",
+      key: "default_max_turns",
+      label: "Default step limit",
+      description: "How many steps a subagent may take when the agent or its agent file doesn't say.",
+      max: 500,
+    },
+    {
+      id: "sa-run-turns",
+      key: "max_turns_per_run",
+      label: "Most steps per task",
+      description: "The upper limit for one task, whatever the agent asks for.",
+      max: 500,
+    },
+    {
+      id: "sa-total-turns",
+      key: "max_total_turns_per_run",
+      label: "Most steps over all follow-ups",
+      description: "A subagent can be given follow-up tasks; this caps its steps over all of them.",
+      max: 2000,
+    },
+    {
+      id: "sa-runtime",
+      key: "max_background_runtime_min",
+      label: "Time limit for a background subagent",
+      description: "A background subagent that runs longer is stopped, and the agent is told.",
+      suffix: "min",
+      max: 1440,
+    },
+    {
+      id: "sa-custom",
+      key: "max_custom_agents",
+      label: "Agent files offered per workspace",
+      description: "How many subagents defined by workspace files (.claude/agents/ and similar) the agent is told about.",
+      max: 500,
+    },
+    {
+      id: "sa-catalog",
+      key: "catalog_kb",
+      label: "Agent descriptions budget",
+      description: "Combined size of the names and descriptions of workspace agents sent to the agent.",
+      suffix: "KB",
+      max: 256,
+    },
+  ]
+  const commit =
+    (key: Exclude<keyof SubagentsConfig, "enabled">, label: string, max: number) =>
+    (raw: string): Result | void => {
+      const n = Number(raw)
+      if (!raw.trim() || !Number.isInteger(n) || n < 1 || n > max) return bad(`${label}: enter a whole number from 1 to ${max}.`)
+      const next = { ...sa, [key]: n }
+      if (next.default_max_turns > next.max_turns_per_run) return bad("The default step limit can't be higher than the most steps per task.")
+      if (next.max_turns_per_run > next.max_total_turns_per_run) return bad("The most steps per task can't be higher than the most steps over all follow-ups.")
+      updateConfig((c) => {
+        c.subagents[key] = n
+      })
+    }
+  return (
+    <Section
+      title="Subagents"
+      description="The agent can hand tasks to subagents that work at the same time, either while it waits or in the background while you keep chatting. They run in the session's own sandbox and count toward its budget."
+    >
+      <Rows>
+        <Row
+          label={
+            <span className="flex flex-wrap items-center gap-2">
+              Let the agent start subagents <Restart />
+            </span>
+          }
+          htmlFor="sa-enabled"
+          description="When off, the agent always works on its own, and workspace agent files are ignored."
+        >
+          <Switch
+            id="sa-enabled"
+            checked={sa.enabled}
+            onCheckedChange={(on) => {
+              updateConfig((c) => void (c.subagents.enabled = on))
+              toast.success("Saved")
+            }}
+          />
+        </Row>
+        {fields.map((f) => (
+          <Row
+            key={f.key}
+            label={
+              <span className="flex flex-wrap items-center gap-2">
+                {f.label} <Restart />
+              </span>
+            }
+            htmlFor={f.id}
+            description={f.description}
+          >
+            <CommitInput id={f.id} type="number" suffix={f.suffix} value={sa[f.key]} disabled={!sa.enabled} onCommit={commit(f.key, f.label, f.max)} />
+          </Row>
+        ))}
+      </Rows>
+    </Section>
   )
 }
 

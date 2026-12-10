@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { workspaceModelPreset } from "@/lib/actions"
-import { LLM_ROLE_LABELS, LLM_ROLES } from "@/lib/llm"
+import { LLM_ROLE_LABELS, LLM_ROLES, usesAgentModel } from "@/lib/llm"
 import { usableConnectors, usableCredentials } from "@/lib/perms"
 import { cwdLabel, validateCwd, workspaceFolders } from "@/lib/skills"
 import { useDb } from "@/lib/store"
@@ -146,11 +146,12 @@ export function ModelsChip({ workspace, canChange }: { workspace: Workspace; can
         <dl className="space-y-1.5 px-3 py-2.5 text-xs">
           {LLM_ROLES.map((role) => {
             const m = preset.models[role]
+            const unset = usesAgentModel(role, m) ? "Same as Agent" : "Not configured"
             return (
               <div key={role} className="flex justify-between gap-3">
                 <dt className="shrink-0 text-muted-foreground">{LLM_ROLE_LABELS[role]}</dt>
-                <dd className="min-w-0 truncate font-mono" title={m ? `${m.provider} / ${m.model}` : "Not configured"}>
-                  {m ? m.model : "Not configured"}
+                <dd className="min-w-0 truncate font-mono" title={m ? `${m.provider} / ${m.model}` : unset}>
+                  {m ? m.model : unset}
                 </dd>
               </div>
             )

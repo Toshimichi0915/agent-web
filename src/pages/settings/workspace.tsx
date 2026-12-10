@@ -35,7 +35,7 @@ import { WebSandboxPanel, WebSitesList } from "@/components/web"
 import { useBusy } from "@/hooks/use-busy"
 import { setResourceEnabled, setWorkspaceModelPreset, updateWorkspace } from "@/lib/actions"
 import { duration, fullTime, mb, plural, relTime, resetTime, usd } from "@/lib/format"
-import { effectiveModelPrice, LLM_ROLE_DESCRIPTIONS, LLM_ROLE_LABELS, LLM_ROLES } from "@/lib/llm"
+import { effectiveModelPrice, LLM_ROLE_DESCRIPTIONS, LLM_ROLE_LABELS, LLM_ROLES, usesAgentModel } from "@/lib/llm"
 import { activeAdmins, isMember, isSysAdmin, isWorkspaceAdmin, ownerLabel, scopeOk, whyIneligible, workspaceMembers, workspaceSafetyReasons } from "@/lib/perms"
 import { defaultPreset, presetNeedsSetup, workspacePreset } from "@/lib/presets"
 import { liveSshSandboxes, sshEndpoint } from "@/lib/ssh"
@@ -225,7 +225,9 @@ function Models({ w, admin, sys }: { w: Workspace; admin: boolean; sys: boolean 
         <Rows>
           {LLM_ROLES.map((role) => (
             <Row key={role} label={LLM_ROLE_LABELS[role]} description={LLM_ROLE_DESCRIPTIONS[role]}>
-              <span className="font-mono text-xs break-all text-muted-foreground">{modelLine(active.models[role])}</span>
+              <span className="font-mono text-xs break-all text-muted-foreground">
+                {usesAgentModel(role, active.models[role]) ? "Same as the Agent model" : modelLine(active.models[role])}
+              </span>
             </Row>
           ))}
         </Rows>

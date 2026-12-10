@@ -1,8 +1,9 @@
-import { ArrowUpIcon, ClockIcon, FileIcon, PaperclipIcon, PencilIcon, SparklesIcon, SquareIcon, UploadIcon, XIcon } from "lucide-react"
+import { ArrowUpIcon, ClockIcon, FileIcon, PaperclipIcon, PencilIcon, SparklesIcon, SquareIcon, UploadIcon, XIcon, ZapIcon } from "lucide-react"
 import * as React from "react"
 
 import { useSlashSkills } from "@/components/chat/slash-skills"
 import { IconBtn, PiBadge } from "@/components/shared"
+import { Button } from "@/components/ui/button"
 import { useLeave } from "@/hooks/use-leave"
 import { touchOnly } from "@/hooks/use-mobile"
 import { addUpload, deleteUpload } from "@/lib/actions"
@@ -29,6 +30,7 @@ export function Composer({
   autoFocus,
   describedBy,
   planModeHint,
+  stopLabel = "Stop the agent",
   ref,
 }: {
   workspace: Workspace
@@ -44,6 +46,7 @@ export function Composer({
   autoFocus?: boolean
   describedBy?: string
   planModeHint?: boolean
+  stopLabel?: string
   ref?: React.Ref<ComposerHandle>
 }) {
   const db = useDb()
@@ -270,7 +273,7 @@ export function Composer({
         {running && (
           <IconBtn
             ref={action}
-            label={typed ? "Stop the agent" : "Stop the agent (Esc)"}
+            label={typed ? stopLabel : `${stopLabel} (Esc)`}
             variant={ready ? "outline" : "default"}
             className="rounded-full"
             onClick={() => {
@@ -314,11 +317,13 @@ export function PendingMessageList({
   note,
   onEdit,
   onRemove,
+  onSendNow,
 }: {
   messages: PendingMessage[]
   note: string
   onEdit?: (m: PendingMessage) => void
   onRemove: (m: PendingMessage) => void
+  onSendNow?: (m: PendingMessage) => void
 }) {
   const db = useDb()
   const me = useMe()
@@ -352,6 +357,18 @@ export function PendingMessageList({
                   </div>
                   {mine && (
                     <>
+                      {onSendNow && (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          className="mt-0.5 shrink-0"
+                          title="Stop what the agent is doing right now and give it this message immediately"
+                          aria-label={`Interrupt the agent and send “${short}” now`}
+                          onClick={() => onSendNow(m)}
+                        >
+                          <ZapIcon className="size-3" /> Interrupt and send
+                        </Button>
+                      )}
                       {onEdit && (
                         <IconBtn label={`Edit “${short}” in the message box`} size="icon-sm" className="shrink-0" onClick={() => onEdit(m)}>
                           <PencilIcon />

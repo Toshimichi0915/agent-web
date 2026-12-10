@@ -39,6 +39,7 @@ import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { useBusy } from "@/hooks/use-busy"
 import {
+  clearModelRole,
   createModelPreset,
   createProvider,
   deleteModelPreset,
@@ -65,8 +66,10 @@ import {
   LLM_ROLES,
   MAX_MODEL_PRICE,
   modelSetupProblem,
+  OPTIONAL_LLM_ROLES,
   parseBaseUrl,
   roundUsd,
+  usesAgentModel,
   type LlmApi,
   type LlmEffort,
   type LlmRole,
@@ -105,6 +108,7 @@ const API_BASE_HINT: Record<LlmApi, string> = {
 
 const ROLE_INFO: Record<LlmRole, { description: string; defaultMaxTokens: number; preferNoReasoning?: boolean }> = {
   agent: { description: LLM_ROLE_DESCRIPTIONS.agent, defaultMaxTokens: 16000 },
+  subagent_fast: { description: LLM_ROLE_DESCRIPTIONS.subagent_fast, defaultMaxTokens: 8000 },
   classifier_stage1: {
     description: LLM_ROLE_DESCRIPTIONS.classifier_stage1,
     defaultMaxTokens: 8,
@@ -1142,7 +1146,7 @@ function PresetItem({
       : usedBy.length <= 3
         ? `Used by ${usedBy.map((w) => w.name).join(", ")}`
         : `Used by ${plural(usedBy.length, "workspace")}`
-  const problems = LLM_ROLES.filter((role) => roleProblem(p.models[role], readyProviders, missingApiProviders)).length
+  const problems = LLM_ROLES.filter((role) => !usesAgentModel(role, p.models[role]) && roleProblem(p.models[role], readyProviders, missingApiProviders)).length
   const agent = p.models.agent
   const rolesId = `preset-${p.id}-roles`
   return (
@@ -1215,6 +1219,7 @@ function PresetItem({
             const noApi = !!m && missingApiProviders.has(m.provider)
             const noKey = !!m && !noApi && !readyProviders.has(m.provider)
             const noPrice = !!m && !m.usd_per_mtok
+            const optional = OPTIONAL_LLM_ROLES.has(role)
             return (
               <li key={role} className="flex items-start gap-3 px-3 py-3">
                 <div className="mt-0.5 hidden size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground sm:flex">
@@ -1223,11 +1228,12 @@ function PresetItem({
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-sm font-medium">{label}</span>
-                    {!m && (
+                    {!m && !optional && (
                       <Pill tone="amber" icon={<TriangleAlertIcon />}>
                         Not configured
                       </Pill>
                     )}
+                    {optional && <Pill>Optional</Pill>}
                     {noApi && (
                       <Pill tone="amber" icon={<TriangleAlertIcon />}>
                         API format required
@@ -1256,13 +1262,27 @@ function PresetItem({
                         {m.context_tokens ? ` · ${m.context_tokens.toLocaleString()} ctx` : ""}
                       </p>
                     </>
+                  ) : optional ? (
+                    <p className="text-xs text-foreground">Uses the Agent model{agent ? ` (${agent.model})` : ""}.</p>
                   ) : (
                     <p className="text-xs text-muted-foreground">No model selected yet.</p>
                   )}
                 </div>
-                <RowButton variant="outline" size="sm" aria-label={`Edit ${label} model in ${p.name}`} onClick={() => onEditRole(role)}>
-                  Edit
-                </RowButton>
+                <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+                  {optional && m && (
+                    <RowButton
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`Use the Agent model for ${label} in ${p.name}`}
+                      onClick={() => toastResult(clearModelRole(p.id, role), `${label} now use the Agent model`)}
+                    >
+                      Use Agent model
+                    </RowButton>
+                  )}
+                  <RowButton variant="outline" size="sm" aria-label={`${m ? "Edit" : "Choose"} ${label} model in ${p.name}`} onClick={() => onEditRole(role)}>
+                    {m || !optional ? "Edit" : "Choose"}
+                  </RowButton>
+                </div>
               </li>
             )
           })}
@@ -1296,7 +1316,9 @@ export function AiModels() {
   const fallback = defaultPreset(db)
   const usedPresets = presets.filter((p) => p.id === fallback.id || workspacesUsing(db, p.id).length > 0)
   const missing = usedPresets.flatMap((p) => {
-    const roles = LLM_ROLES.filter((role) => roleProblem(p.models[role], readyProviders, missingApiProviders) !== null).map((role) => LLM_ROLE_LABELS[role])
+    const roles = LLM_ROLES.filter(
+      (role) => !usesAgentModel(role, p.models[role]) && roleProblem(p.models[role], readyProviders, missingApiProviders) !== null,
+    ).map((role) => LLM_ROLE_LABELS[role])
     return roles.length ? [{ preset: p, roles }] : []
   })
   const rolePreset = editRole.item ? presets.find((p) => p.id === editRole.item!.presetId) : undefined

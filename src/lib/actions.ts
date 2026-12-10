@@ -11,6 +11,7 @@ import {
   knownModelPrice,
   LLM_ROLES,
   MAX_MODEL_PRICE,
+  OPTIONAL_LLM_ROLES,
   parseBaseUrl,
   SUGGESTED_MODELS,
   type ModelPrice,
@@ -35,6 +36,7 @@ import { keyIsOptional, WEB_SERVICES, webServiceOf } from "./search"
 import { MAX_ARGUMENT_HINT_BYTES, MAX_CUSTOM_INSTRUCTIONS_BYTES, MAX_SKILL_BODY_BYTES, MAX_SKILL_DESCRIPTION_BYTES, SKILL_NAME_RE, utf8Bytes } from "./skills"
 import { diskUsedMb, fingerprint, liveSshSandboxes, MAX_SSH_KEYS, parsePublicKey, recentlyAuthenticated, sshConnectedUsers, sshEndpoint } from "./ssh"
 import { getDb, mutate } from "./store"
+import { sweepSubagentsDraft } from "./subagents"
 import {
   EVENT_TYPES,
   type Credential,
@@ -148,6 +150,7 @@ export function abortSessionDraft(db: D, s: Draft<Session>, error: string | null
   voidPendingApprovals(db, s.id)
   closeUnanswered(db, s, "interrupted")
   if (notice) pushEvent(db, s, "system_notice", { text: notice, tag: "revoked" })
+  sweepSubagentsDraft(s, "aborted", error ?? "aborted", { deliverAll: true })
   s.status = "aborted"
   s.error = error
   s.closed = nowIso()
@@ -779,6 +782,19 @@ export function updateModelRole(
     const preset = db.config.model_presets.find((p) => p.id === presetId)
     if (!preset) return
     preset.models[role] = m
+    preset.updated = nowIso()
+  })
+  return done()
+}
+
+/** Empties an optional role (such as Fast subagents) so it falls back to the Agent model. */
+export function clearModelRole(presetId: ID, role: LlmRole): Result {
+  if (!OPTIONAL_LLM_ROLES.has(role)) return fail("This model can't be left empty.")
+  if (!getDb().config.model_presets.some((p) => p.id === presetId)) return fail("That preset no longer exists. Reload the page.")
+  mutate((db) => {
+    const preset = db.config.model_presets.find((p) => p.id === presetId)
+    if (!preset) return
+    delete (preset.models as Partial<Record<LlmRole, unknown>>)[role]
     preset.updated = nowIso()
   })
   return done()

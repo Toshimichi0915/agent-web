@@ -92,6 +92,16 @@ export const SOURCE_LABEL: Record<string, string> = {
 }
 
 export const statusLabel = (s: Pick<Session, "status" | "isScheduled">) => (s.status === "done" && s.isScheduled ? "Finished" : STATUS_LABEL[s.status])
+
+/** Background subagents still working while the agent itself waits for you. */
+export const workingInBackground = (s: Partial<Pick<Session, "subagentRuns">> & Pick<Session, "status">) =>
+  s.status === "waiting" ? (s.subagentRuns ?? []).filter((r) => r.status === "running" && r.executionMode === "background").length : 0
+
+/** "Waiting for you · 2 subagents working" */
+export const liveStatusLabel = (s: Partial<Pick<Session, "subagentRuns">> & Pick<Session, "status" | "isScheduled">) => {
+  const n = workingInBackground(s)
+  return n ? `${statusLabel(s)} · ${plural(n, "subagent")} working` : statusLabel(s)
+}
 export const isTerminal = (s: Pick<Session, "status">) => s.status === "done" || s.status === "failed" || s.status === "aborted"
 
 export function endedText(s: Session): string {

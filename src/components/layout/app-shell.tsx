@@ -73,7 +73,7 @@ import { createWorkspace, logout, switchUser } from "@/lib/actions"
 import { useFocusNet } from "@/lib/focus"
 import { dayBucket, fullTime, initials, shortTime } from "@/lib/format"
 import { atWorkspaceLimit, isSysAdmin, isWorkspaceAdmin, myWorkspaces, ownerLabel, personalWorkspaces } from "@/lib/perms"
-import { statusLabel } from "@/lib/sessions"
+import { liveStatusLabel, workingInBackground } from "@/lib/sessions"
 import { clearDrafts, confirm, resetDb, useDb, useMe } from "@/lib/store"
 import { useTheme } from "@/lib/theme"
 import { toast } from "@/lib/toast"
@@ -355,8 +355,8 @@ function SessionList({ workspace }: { workspace: Workspace }) {
                   <SidebarMenuItem key={s.id}>
                     <SidebarMenuButton asChild isActive={location.pathname === to}>
                       <Link to={to}>
-                        <StatusIcon status={s.status} />
-                        <span className="sr-only">{statusLabel(s)}: </span>
+                        <StatusIcon status={s.status} background={workingInBackground(s) > 0} />
+                        <span className="sr-only">{liveStatusLabel(s)}: </span>
                         {s.isScheduled && <CalendarClockIcon className="!size-3.5 text-muted-foreground" aria-label="Scheduled run" />}
                         <span className="truncate">{s.title}</span>
                         {s.isScheduled && (
@@ -570,10 +570,10 @@ function CommandPalette({ current }: { current: Workspace | undefined }) {
               </CommandItem>
               {workspaceSessions(db.sessions, current).map((s) => (
                 <CommandItem key={s.id} value={`session ${s.title} ${s.id}`} onSelect={() => go(`/w/${s.workspaceId}/s/${s.id}`)}>
-                  <StatusIcon status={s.status} />
+                  <StatusIcon status={s.status} background={workingInBackground(s) > 0} />
                   <span className="truncate">{s.title}</span>
                   {s.isScheduled && <span className="shrink-0 text-xs tabular-nums">· {shortTime(s.created)}</span>}
-                  <span className="ml-auto shrink-0 text-xs text-muted-foreground">{statusLabel(s)}</span>
+                  <span className="ml-auto shrink-0 text-xs text-muted-foreground">{liveStatusLabel(s)}</span>
                 </CommandItem>
               ))}
             </CommandGroup>

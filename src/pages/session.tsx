@@ -29,6 +29,7 @@ import { SourcesRead } from "@/components/chat/approval-card"
 import { Composer, ComposerNote, PendingMessageList, type ComposerHandle } from "@/components/chat/composer"
 import { Markdown } from "@/components/chat/markdown"
 import { useSlashSkills } from "@/components/chat/slash-skills"
+import { agentLabel, BackgroundSubagentsBar, runTime, SubagentDrawerProvider, useOpenSubagent, useRunText } from "@/components/chat/subagents"
 import { Transcript } from "@/components/chat/transcript"
 import { DialogForm, FieldBlock, FormDialog } from "@/components/editors"
 import { TopBar } from "@/components/layout/app-shell"
@@ -78,14 +79,17 @@ import {
   enterExecution,
   extendSession,
   interruptTurn,
+  othersBackgroundRuns,
   rollbackToPlan,
   sendMessage,
+  sendPendingNow,
   setSessionTimeLimit,
   startQueued,
   takePendingMessage,
 } from "@/lib/sim"
 import { cwdLabel, effectiveCwd, sessionProvenance, workspaceFileUrl } from "@/lib/skills"
 import { confirm, useDb, useMe } from "@/lib/store"
+import { activeBackground, activeForeground, discoverAgents, runDurationMs } from "@/lib/subagents"
 import { toast } from "@/lib/toast"
 import {
   MAX_TIME_LIMIT_MIN,
@@ -114,19 +118,25 @@ function EnterExecutionForm({ session, workspace, onDone }: { session: Session; 
   const area = React.useRef<HTMLTextAreaElement>(null)
   const credentials = usableCredentials(db, workspace)
   const slash = useSlashSkills({ workspace, cwd: session.cwd, text, setText, area, placement: "below" })
+  const helpers = activeBackground(session).length
   return (
     <DialogForm
       title="Start working without a plan"
       description="The agent switches to Execution mode now: it can change files and use the internet. This is offered because the session hasn't read anything private or untrusted. The agent keeps the conversation so far, but can no longer read your team's data sources."
       submitLabel="Switch to Execution"
       canSubmit={!envClashes(credentials.filter((c) => credentialIds.includes(c.id))).length && !slash.blockingError}
-      save={() => enterExecution(session.id, credentialIds, mcpServerIds, text)}
+      save={() => enterExecution(session.id, credentialIds, mcpServerIds, text, true)}
       onSaved={() => {
         toast.success("Switched to Execution mode")
         onDone()
       }}
       onCancel={onDone}
     >
+      {helpers > 0 && (
+        <Callout tone="amber" title={`${plural(helpers, "subagent is", "subagents are")} still working`}>
+          Switching modes stops {helpers === 1 ? "it" : "them"}. Results that haven&apos;t come back yet are lost.
+        </Callout>
+      )}
       <div className="relative">
         <FieldBlock
           label="First instruction (optional)"
@@ -601,6 +611,7 @@ function SessionDetails({ detail, workspace, onAddBudget }: { detail: Detail; wo
           </ul>
         )}
       </DetailsBlock>
+      <SubagentsBlock session={s} />
       <InstructionsBlock session={s} workspace={workspace} />
       <DetailsBlock title="Private or untrusted content read">
         <SourcesRead accesses={detail.accesses} session={s} empty="Nothing so far." showAutoLoaded={false} />
@@ -619,10 +630,46 @@ function SessionDetails({ detail, workspace, onAddBudget }: { detail: Detail; wo
   )
 }
 
+function SubagentsBlock({ session: s }: { session: Session }) {
+  const open = useOpenSubagent()
+  const text = useRunText()
+  if (!s.subagentRuns.length) return null
+  const total = s.subagentRuns.reduce((sum, r) => sum + r.usageUsd, 0)
+  return (
+    <DetailsBlock title="Subagents">
+      <p className="text-xs text-muted-foreground">
+        {plural(s.subagentRuns.length, "subagent")} so far, {usd(total)} in total. Their cost is part of this session&apos;s budget.
+      </p>
+      <ul className="space-y-0.5">
+        {[...s.subagentRuns].reverse().map((r) => (
+          <li key={r.id}>
+            <button
+              type="button"
+              onClick={() => open(r.id)}
+              className="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left text-sm outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <span className="min-w-0 flex-1">
+                <span className="block truncate">{r.description}</span>
+                <span className="block truncate text-xs text-muted-foreground">
+                  {agentLabel(r)} · {text(r)}
+                </span>
+              </span>
+              <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                {runTime(runDurationMs(r))} · {usd(r.usageUsd)}
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </DetailsBlock>
+  )
+}
+
 function InstructionsBlock({ session: s, workspace: w }: { session: Session; workspace: Workspace }) {
   const db = useDb()
   const me = useMe()
   const prov = React.useMemo(() => sessionProvenance(s), [s])
+  const agents = React.useMemo(() => discoverAgents(db, w, { cwd: s.cwd }), [db, w, s.cwd])
   const snapActorId = prov.snapshot?.payload.actorUserId ?? null
   const otherActor = snapActorId && snapActorId !== me.id ? userName(db, snapActorId) : null
   const agentsFiles = [
@@ -659,6 +706,14 @@ function InstructionsBlock({ session: s, workspace: w }: { session: Session; wor
               <dd>
                 {prov.personalSkillCount} personal · {prov.workspaceSkillCount} from the workspace
               </dd>
+              {db.config.subagents.enabled && (
+                <>
+                  <dt className="text-muted-foreground">Subagents available</dt>
+                  <dd>
+                    {agents.builtins.length} built-in · {agents.custom.length} from workspace files
+                  </dd>
+                </>
+              )}
             </dl>
             {listed.length > 0 && (
               <div>
@@ -747,7 +802,7 @@ function InstructionsBlock({ session: s, workspace: w }: { session: Session; wor
 
         <p className="text-xs">
           <Link to={`/w/${w.id}/instructions`} className="text-muted-foreground underline underline-offset-2 hover:text-foreground">
-            See all instructions and skills in this workspace →
+            See all instructions, skills and agents in this workspace →
           </Link>
         </p>
       </div>
@@ -881,8 +936,14 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
         : "Available when the agent is waiting for you."
   const act = (task: () => Result<unknown> | Promise<Result<unknown>>, done: string) => run(async () => void toastResult(await task(), done))
   const summarize = async () => {
-    setSummarizing(true)
-    toastResult(await compactContext(s.id), "Earlier conversation summarized")
+    const r = await withTakeover(async (c) => {
+      // Show "Summarizing…" only while it really runs, not while the takeover question is open.
+      setSummarizing(true)
+      const res = await compactContext(s.id, c)
+      if (!res.ok) setSummarizing(false)
+      return res
+    }, "Stop them and summarize")
+    if (r) toastResult(r, "Earlier conversation summarized")
     setSummarizing(false)
   }
   const stop = () => act(() => interruptTurn(s.id), "Stopped")
@@ -923,23 +984,54 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
     if (!r.ok) return void toast.error(r.error)
     for (const id of r.value.attachmentIds) deleteUpload(id)
   }
+  const helpers = activeBackground(s).length
+  const stopsHelpers = helpers ? ` ${plural(helpers, "subagent", "subagents")} still working in the background ${helpers === 1 ? "is" : "are"} stopped.` : ""
   const rollback = async () => {
     const confirmed = await confirm({
       title: "Go back to Plan mode?",
-      description:
-        "The agent can only read and research again. Credentials and connectors are taken away from the session, and the agent forgets its work in Execution. Files it already changed are kept.",
+      description: `The agent can only read and research again. Credentials and connectors are taken away from the session, and the agent forgets its work in Execution. Files it already changed are kept.${stopsHelpers}`,
       confirmText: "Back to Plan mode",
     })
-    if (confirmed) await act(() => rollbackToPlan(s.id), "Back in Plan mode")
+    if (confirmed) await act(() => rollbackToPlan(s.id, true), "Back in Plan mode")
   }
   const close = async () => {
     const confirmed = await confirm({
       title: "Close this session?",
-      description: "A closed session can still be read, but not continued. Files in the workspace are kept.",
+      description: `A closed session can still be read, but not continued. Files in the workspace are kept.${stopsHelpers}`,
       confirmText: "Close session",
     })
-    if (confirmed) await act(() => closeSession(s.id), "Session closed")
+    if (confirmed) await act(() => closeSession(s.id, true), "Session closed")
   }
+  const sendNow = (m: PendingMessage) => {
+    composer.current?.focus()
+    toastResult(sendPendingNow(s.id, m.id))
+  }
+  const submit = async (text: string, attachmentIds: ID[]) => {
+    pinned.current = true
+    let r = sendMessage(s.id, text, attachmentIds)
+    if (!r.ok && r.code === "subagents_active") {
+      const go = await confirm({
+        title: "Take over this session?",
+        description: `${r.error} Their results so far stay visible in the conversation.`,
+        confirmText: "Stop them and send",
+        destructive: true,
+      })
+      if (!go) return false
+      r = sendMessage(s.id, text, attachmentIds, true)
+    }
+    if (!r.ok) toast.error(r.error)
+    else if (r.value.movedToBackground)
+      toast.message(
+        `${plural(r.value.movedToBackground, "subagent")} moved to the background so the agent can read your message next. Their results come back when they finish.`,
+      )
+    return r.ok
+  }
+  const waitingOn = activeForeground(s).length
+  const others = othersBackgroundRuns(s, me.id)
+  const othersHelpers = others.length ? others : null
+  const otherDriver = working && !!s.currentActorUserId && s.currentActorUserId !== me.id ? userName(db, s.currentActorUserId) : null
+  const queuedCount = detail.pendingMessages.filter((m) => !m.returned).length
+  const them = queuedCount === 1 ? "it" : "them"
   const note = summarizing
     ? "You can reply again once the summary is ready."
     : s.status === "awaiting_approval"
@@ -950,16 +1042,24 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
           ? "The session is paused until someone decides the safety check above."
           : s.status === "queued"
             ? queueText(s)
-            : s.status === "running"
-              ? "The agent is working. A message you send now waits until its current step is done."
-              : outOfBudget
-                ? "Add budget to continue."
-                : s.mode === "plan"
-                  ? "Plan mode: the agent reads and researches, then asks you to approve a plan."
-                  : "Execution mode: the agent can change files and use the internet."
+            : otherDriver
+              ? `The agent is working on ${otherDriver}'s request. You can reply once it's waiting again.`
+              : s.status === "running"
+                ? waitingOn
+                  ? "The agent is waiting for its subagents. A message you send now moves them to the background so it can read your message."
+                  : "The agent is working. A message you send now is read after its current step."
+                : outOfBudget
+                  ? "Add budget to continue."
+                  : othersHelpers
+                    ? `${userName(db, othersHelpers[0].actorUserId)}'s subagents are working in the background. Sending a message takes over the session and stops them.`
+                    : helpers
+                      ? "Subagents are working in the background. Keep chatting: the agent reports back when they finish."
+                      : s.mode === "plan"
+                        ? "Plan mode: the agent reads and researches, then asks you to approve a plan."
+                        : "Execution mode: the agent can change files and use the internet."
 
   return (
-    <>
+    <SubagentDrawerProvider session={s} workspace={w}>
       <TopBar
         border
         actions={
@@ -1137,6 +1237,7 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
           </EndBar>
         ) : s.isScheduled ? (
           <>
+            <BackgroundSubagentsBar session={s} />
             {banner}
             <EndBar
               icon={working ? <Spinner decorative className="size-4" /> : <CalendarClockIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />}
@@ -1203,14 +1304,16 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
                 <Spinner decorative className="size-3.5" /> Summarizing the earlier conversation…
               </p>
             )}
+            <BackgroundSubagentsBar session={s} />
             <PendingMessageList
               messages={detail.pendingMessages.filter((m) => !m.returned)}
+              onSendNow={s.status === "running" ? sendNow : undefined}
               note={
                 working
-                  ? "The agent reads them when its current step is done."
+                  ? `The agent reads ${them} when its current step is done.`
                   : s.status === "classifier_halted"
-                    ? "The agent reads them if it continues after the safety check above."
-                    : "The agent reads them if it continues after the request above is decided."
+                    ? `The agent reads ${them} if it continues after the safety check above.`
+                    : `The agent reads ${them} if it continues after the request above is decided.`
               }
               onEdit={waiting || working ? editPending : undefined}
               onRemove={removePending}
@@ -1224,15 +1327,13 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
               disabled={!waiting && !working}
               running={working}
               onStop={() => void stop()}
+              stopLabel={
+                waitingOn ? "Stop the agent and the subagents it's waiting for" : helpers ? "Stop the agent (subagents keep working)" : "Stop the agent"
+              }
               describedBy="composer-note"
               placeholder={waiting ? "Reply to hortus…" : working ? "Add a message for the agent…" : summarizing ? "Summarizing…" : "Waiting for a decision…"}
               planModeHint={s.mode === "plan" && waiting}
-              onSubmit={(text, attachmentIds) => {
-                pinned.current = true
-                const r = sendMessage(s.id, text, attachmentIds)
-                if (!r.ok) toast.error(r.error)
-                return r.ok
-              }}
+              onSubmit={submit}
             />
             <ComposerNote id="composer-note">{note}</ComposerNote>
           </>
@@ -1254,8 +1355,24 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
         {dialog === "budget" && <AddBudgetForm session={s} workspace={w} stoppedByLimit={stoppedByLimit} onDone={() => setDialog(null)} />}
         {dialog === "time" && <TimeLimitForm session={s} workspace={w} onDone={() => setDialog(null)} />}
       </FormDialog>
-    </>
+    </SubagentDrawerProvider>
   )
+}
+
+/** Runs a session action. If it would stop another member's background subagents, asks first and runs it again. */
+async function withTakeover(
+  action: (cancelSubagents: boolean) => Result<unknown> | Promise<Result<unknown>>,
+  confirmText: string,
+): Promise<Result<unknown> | null> {
+  const r = await action(false)
+  if (r.ok || r.code !== "subagents_active") return r
+  const go = await confirm({
+    title: "Take over this session?",
+    description: `${r.error} Their results so far stay visible in the conversation.`,
+    confirmText,
+    destructive: true,
+  })
+  return go ? action(true) : null
 }
 
 export function SessionPage() {

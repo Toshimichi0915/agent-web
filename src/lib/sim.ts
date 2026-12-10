@@ -1,9 +1,10 @@
 // Simulated hortusd session engine. It plays scripted agent turns against the
 // in-memory db so every lifecycle state in the spec can be exercised from the UI.
-import type { Draft } from "immer"
+import { current, isDraft, type Draft } from "immer"
 
 import {
   abortSessionDraft,
+  addUsage,
   createSiteFromApproval,
   insertScheduleDraft,
   markSiteRestartedDraft,
@@ -18,7 +19,7 @@ import {
   type Result,
 } from "./actions"
 import { CHECK_DEFAULTS, runResult, triggersToday } from "./checks"
-import { errorText, nowIso, resetTime, truncate, uid } from "./format"
+import { errorText, nowIso, plural, resetTime, truncate, uid } from "./format"
 import {
   blpOk,
   dailyHeadroom,
@@ -47,6 +48,19 @@ import {
 import { diskUsedMb } from "./ssh"
 import { getDb, getMe, mutate } from "./store"
 import {
+  activeBackground,
+  activeForeground,
+  BUILTIN_AGENTS,
+  discoverAgents,
+  readyBatches,
+  SUBAGENT_STATUS_LABEL,
+  subagentErrorText,
+  sweepSubagentsDraft,
+  undelivered,
+  wakesAgent,
+  type AgentDef,
+} from "./subagents"
+import {
   MAX_TIME_LIMIT_MIN,
   type Access,
   type ApprovalKind,
@@ -65,6 +79,9 @@ import {
   type ScheduleCheckRun,
   type ScheduleSpec,
   type Session,
+  type SubagentEvent,
+  type SubagentRun,
+  type SubagentStatus,
   type User,
   type WebSiteSpec,
   type Workspace,
@@ -88,9 +105,10 @@ type Step =
   | { t: "deny"; name: string; args: Record<string, unknown>; reasoning: string }
   | { t: "approval"; kind: ApprovalKind; tool: string; args: Record<string, unknown>; payload: ApprovalPayload; event: EventType }
   | { t: "notice"; text: string }
+  | { t: "subagents"; background: boolean; tasks: SubagentTask[]; after: Step[] }
 
 const ok = (): Result => ({ ok: true, value: undefined })
-const fail = (error: string): Result => ({ ok: false, error })
+const fail = <T = undefined>(error: string): Result<T> => ({ ok: false, error })
 
 const tokens = new Map<ID, { cancelled: boolean }>()
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
@@ -160,6 +178,7 @@ export function dropPendingDraft(db: D, s: Draft<Session>) {
 function halt(sid: ID, error: string, notice: string) {
   withSession(sid, (db, s, w) => {
     endRun(s)
+    pauseSubagentsDraft(s, error)
     if (s.isScheduled) {
       s.status = "failed"
       s.error = error
@@ -175,6 +194,21 @@ function halt(sid: ID, error: string, notice: string) {
     toWaiting(s)
     if (s.currentActorUserId) notify(db, [s.currentActorUserId], { workspaceId: w.id, sessionId: s.id, eventType: "budget_or_timeout_reached", title: s.title })
   })
+}
+
+/** A session-wide pause (limits, PAUSED, safety halt) interrupts every running subagent; background ones are reported later without waking the agent. */
+function pauseSubagentsDraft(s: Draft<Session>, error: string) {
+  if (s.isScheduled) return sweepSubagentsDraft(s, "failed", error)
+  const now = nowIso()
+  for (const r of s.subagentRuns) {
+    if (r.status !== "running") continue
+    r.status = "interrupted"
+    r.error = error
+    r.finished = now
+    r.activeTool = null
+    r.deliveredAt = r.executionMode === "foreground" ? now : null
+  }
+  s.reportAt = null
 }
 
 function closeUnanswered(db: D, s: Draft<Session>, output: string) {
@@ -236,12 +270,26 @@ async function play(sid: ID, steps: Step[]) {
   await sleep(700)
 
   let queue = [...steps]
+  let drained: SubagentRun[] = []
+  // Finished background subagents are handed to the agent at the next clean step, without an extra turn.
+  const drain = () =>
+    withSession(sid, (db, s) => {
+      if (s.status === "running") drained = [...drained, ...drainInboxDraft(db, s)]
+    })
   for (;;) {
     const step = queue.shift()
     if (!step) {
       const more = deliverPending(sid)
-      if (!more) break
-      queue = more
+      if (more) {
+        queue = more
+        continue
+      }
+      const cur = find(sid)
+      if (cur && cur.status === "running" && readyBatches(cur).length) drain()
+      // Subagents someone stopped are passed along quietly; only real results get a reply.
+      if (!drained.some(wakesAgent)) break
+      queue = [synthesis(drained, true)]
+      drained = []
       continue
     }
     if (token.cancelled) return
@@ -256,12 +304,21 @@ async function play(sid: ID, steps: Step[]) {
       continue
     }
 
+    if (step.t === "subagents") {
+      const next = await playSubagents(sid, step, token)
+      if (next === null || token.cancelled) return
+      queue = [...next, ...queue]
+      drain()
+      continue
+    }
+
     if (step.t === "say") {
       await sleep(600 + Math.min(step.text.length * 6, 1800))
       if (token.cancelled) return
       withSession(sid, (db, s) => pushEvent(db, s, "assistant_msg", { text: step.text }, 0.04 + step.text.length / 40000))
       const more = deliverPending(sid)
       if (more) queue = more
+      else drain()
       continue
     }
 
@@ -285,6 +342,7 @@ async function play(sid: ID, steps: Step[]) {
       await sleep(350)
       const more = deliverPending(sid)
       if (more) queue = more
+      else drain()
       continue
     }
 
@@ -318,6 +376,7 @@ async function play(sid: ID, steps: Step[]) {
             decidedAt: null,
           })
           endRun(s)
+          pauseSubagentsDraft(s, "parent_classifier_halted")
           s.status = "classifier_halted"
           notify(db, eligibleApprovers(db, s, w), { workspaceId: w.id, sessionId: s.id, eventType: "classifier_halted", title: s.title })
         } else {
@@ -365,8 +424,561 @@ async function play(sid: ID, steps: Step[]) {
       return
     }
     toWaiting(s)
-    if (s.currentActorUserId) notify(db, [s.currentActorUserId], { workspaceId: w.id, sessionId: s.id, eventType: "turn_completed", title: s.title })
+    // While background subagents still work, "turn completed" would be premature: the agent reports back later.
+    if (s.currentActorUserId && !activeBackground(s as Session).length)
+      notify(db, [s.currentActorUserId], { workspaceId: w.id, sessionId: s.id, eventType: "turn_completed", title: s.title })
   })
+  afterBackgroundSettle(sid)
+}
+
+// ───────────────────────── subagents ─────────────────────────
+
+export type SubagentTask = {
+  description: string
+  agent: string
+  prompt: string
+  cwd: string
+  browser?: boolean
+  steps: ChildStep[]
+  summary: string
+}
+type ChildStep = { name: string; args: Record<string, unknown>; output: string; ms: number; access?: Omit<Access, "firstSeen"> }
+
+/** Resolves a foreground batch the agent is waiting on: when every run finished, or when it's moved to the background. */
+const foregroundWaiters = new Map<string, (how: "done" | "detached") => void>()
+
+function pushChildEvent(db: D, s: Draft<Session>, run: Draft<SubagentRun>, kind: SubagentEvent["kind"], payload: EventPayload, usd = 0) {
+  const seq = run.events.length ? run.events[run.events.length - 1].seq + 1 : 0
+  const tokensIn = Math.round(usd * 42000)
+  const tokensOut = Math.round(usd * 6500)
+  run.events.push({ id: uid("sev"), seq, mode: run.mode, kind, payload, tokensIn, tokensOut, usd, created: nowIso() })
+  if (usd > 0) {
+    run.usageUsd = Math.round((run.usageUsd + usd) * 1000) / 1000
+    s.usageUsd = Math.round((s.usageUsd + usd) * 1000) / 1000
+    addUsage(db, s.workspaceId, usd, tokensIn + tokensOut)
+  }
+}
+
+function resolvedAgent(db: Db, w: Workspace, cwd: string, name: string): AgentDef | undefined {
+  const cat = discoverAgents(db, w, { cwd })
+  return [...cat.builtins, ...cat.custom].find((a) => a.handle === name || a.name === name)
+}
+
+function modelFor(db: Db, w: Workspace, tier: "inherit" | "fast"): string {
+  const preset = db.config.model_presets.find((p) => p.id === (w.modelPresetId ?? db.config.default_model_preset)) ?? db.config.model_presets[0]
+  const m = tier === "fast" ? (preset?.models.subagent_fast ?? preset?.models.agent) : preset?.models.agent
+  return m ? `${m.provider}/${m.model}` : "unknown"
+}
+
+/** Creates the runs of one `subagent` tool call. Returns their ids, or an error the agent would get back. */
+function spawnRuns(sid: ID, callId: string, tasks: SubagentTask[], background: boolean): Result<ID[]> {
+  const db = getDb()
+  const s = find(sid)
+  const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
+  if (!s || !w) return { ok: false, error: "Session not found." }
+  const free = db.config.subagents.max_concurrent_per_session - s.subagentRuns.filter((r) => r.status === "running").length
+  if (free <= 0) return { ok: false, error: `All ${db.config.subagents.max_concurrent_per_session} subagent slots of this session are in use.` }
+  const ids: ID[] = []
+  withSession(sid, (d, x) => {
+    for (const task of tasks.slice(0, free)) {
+      const agent = resolvedAgent(d as Db, w, x.cwd, task.agent) ?? BUILTIN_AGENTS[1]
+      const id = uid("sa")
+      ids.push(id)
+      const tier = agent.modelTier
+      const run: SubagentRun = {
+        id,
+        sessionId: sid,
+        actorUserId: x.isScheduled ? null : x.currentActorUserId,
+        batchId: callId,
+        executionMode: background ? "background" : "foreground",
+        mode: x.mode,
+        agentName: agent.handle,
+        agentSource: agent.source,
+        agentPath: agent.path ?? null,
+        description: task.description,
+        prompt: task.prompt,
+        cwd: task.cwd,
+        modelTier: tier,
+        modelResolved: modelFor(d as Db, w, tier),
+        status: "running",
+        deliveredAt: null,
+        turnsUsed: 0,
+        maxTurns: agent.maxTurns ?? d.config.subagents.default_max_turns,
+        resumeCount: 0,
+        usageUsd: 0,
+        piFlagged: false,
+        browser: !!task.browser && x.mode === "execution",
+        summary: "",
+        error: null,
+        created: nowIso(),
+        finished: null,
+        activeTool: null,
+        events: [],
+      }
+      x.subagentRuns.push(run)
+      const r = x.subagentRuns[x.subagentRuns.length - 1]
+      pushChildEvent(d, x, r, "task_prompt", { text: task.prompt, ...(agent.path ? { skillPath: agent.path } : {}) })
+      if (x.mode === "plan" || x.mode === "execution") x.workspaceRead = true
+    }
+  })
+  tasks.slice(0, ids.length).forEach((task, i) => void runChild(sid, ids[i], task))
+  return { ok: true, value: ids }
+}
+
+async function runChild(sid: ID, runId: ID, task: SubagentTask) {
+  const alive = () => {
+    const s = find(sid)
+    const r = s?.subagentRuns.find((x) => x.id === runId)
+    return !!s && !!r && r.status === "running" && !isTerminal(s)
+  }
+  await sleep(500 + Math.random() * 600)
+  for (const step of task.steps) {
+    if (!alive()) return
+    if (getDb().paused) return settleRun(sid, runId, "interrupted", "", "paused")
+    const callId = uid("scall")
+    withSession(sid, (d, s) => {
+      const r = s.subagentRuns.find((x) => x.id === runId)
+      if (!r || r.status !== "running") return
+      r.turnsUsed += 1
+      r.activeTool = step.name
+      pushChildEvent(d, s, r, "tool_call", { callId, name: step.name, args: step.args }, 0.008)
+      if (r.mode === "execution" && GATED.test(step.name) && gateCActive(d as Db, s as Session))
+        pushChildEvent(d, s, r, "classifier_decision", { gate: "C", name: step.name, callId, allowed: true, stage: 1 }, 0.001)
+    })
+    await sleep(step.ms * (0.8 + Math.random() * 0.5))
+    if (!alive()) return
+    withSession(sid, (d, s) => {
+      const r = s.subagentRuns.find((x) => x.id === runId)
+      if (!r || r.status !== "running") return
+      pushChildEvent(d, s, r, "tool_result", { callId, name: step.name, output: step.output }, 0.004)
+      r.activeTool = null
+      if (step.access) {
+        upsertAccess(s, step.access)
+        if (step.access.piFlagged) r.piFlagged = true
+      }
+    })
+  }
+  await sleep(900)
+  if (!alive()) return
+  withSession(sid, (d, s) => {
+    const r = s.subagentRuns.find((x) => x.id === runId)
+    if (r) pushChildEvent(d, s, r, "assistant_msg", { text: task.summary }, 0.012)
+  })
+  settleRun(sid, runId, "completed", task.summary)
+}
+
+/** Records how a run ended. Foreground results go straight back to the agent; background ones wait to be reported. */
+function settleRun(sid: ID, runId: ID, status: SubagentStatus, summary: string, error: string | null = null) {
+  let run: SubagentRun | undefined
+  withSession(sid, (_d, s) => {
+    const r = s.subagentRuns.find((x) => x.id === runId)
+    if (!r || r.status !== "running") return
+    r.status = status
+    r.summary = summary
+    r.error = error
+    r.finished = nowIso()
+    r.activeTool = null
+    r.deliveredAt = r.executionMode === "foreground" ? nowIso() : null
+    run = current(r) as SubagentRun
+  })
+  if (!run) return
+  if (run.executionMode === "foreground") {
+    const left = find(sid)?.subagentRuns.some((r) => r.batchId === run!.batchId && r.status === "running")
+    if (!left) foregroundWaiters.get(run.batchId)?.("done")
+    return
+  }
+  afterBackgroundSettle(sid)
+}
+
+/** When the agent is waiting and a whole background batch is finished, report back after a short settle delay. */
+function afterBackgroundSettle(sid: ID) {
+  const s = find(sid)
+  if (!s || s.status !== "waiting" || s.isScheduled || s.reportAt) return
+  if (!readyBatches(s).length) return
+  const at = new Date(Date.now() + REPORT_DELAY_MS).toISOString()
+  withSession(sid, (_d, x) => {
+    x.reportAt = at
+  })
+  setTimeout(() => {
+    const cur = find(sid)
+    if (!cur || cur.reportAt !== at) return
+    withSession(sid, (_d, x) => {
+      x.reportAt = null
+    })
+    if (
+      cur.status !== "waiting" ||
+      capReached(getDb(), cur) ||
+      blockedReason(
+        getDb(),
+        getDb().workspaces.find((w) => w.id === cur.workspaceId),
+      )
+    )
+      return
+    reportBack(sid)
+  }, REPORT_DELAY_MS)
+}
+
+export const REPORT_DELAY_MS = 1500
+
+/** Moves every finished, not yet reported background run into one notice for the agent. Returns the runs. */
+function drainInboxDraft(d: D, s: Draft<Session>): SubagentRun[] {
+  const runs = undelivered(s as Session).map((r) => (isDraft(r) ? current(r) : r))
+  if (!runs.length) return []
+  const now = nowIso()
+  for (const r of s.subagentRuns) if (runs.some((x) => x.id === r.id)) r.deliveredAt = now
+  pushEvent(d, s, "system_notice", { tag: "subagent_results", runIds: runs.map((r) => r.id) }, 0.004)
+  s.reportAt = null
+  return runs
+}
+
+function synthesis(runs: SubagentRun[], background: boolean): Step {
+  const lines = runs.map((r) =>
+    r.status === "completed" || r.status === "max_turns_reached"
+      ? `- **${r.description}**: ${r.summary}`
+      : `- **${r.description}** ${r.error === "cancelled_by_user" ? "was stopped before it finished" : `didn't finish (${subagentErrorText(r.error).toLowerCase() || SUBAGENT_STATUS_LABEL[r.status].toLowerCase()})`}.`,
+  )
+  const head = background ? "The background subagents are back. Here's what they found:" : "Here's what the subagents found:"
+  return { t: "say", text: `${head}\n\n${lines.join("\n")}\n\nWant me to act on any of this?` }
+}
+
+/** Reports finished background results to a waiting agent, which starts a short turn to summarize them. */
+function reportBack(sid: ID) {
+  let runs: SubagentRun[] = []
+  withSession(sid, (d, s) => {
+    runs = drainInboxDraft(d, s)
+  })
+  if (runs.length) start(sid, [synthesis(runs, true)])
+}
+
+/** Runs one `subagent` step of the agent's turn. Returns the steps to continue with, or null when the turn ended. */
+async function playSubagents(sid: ID, step: Extract<Step, { t: "subagents" }>, token: { cancelled: boolean }): Promise<Step[] | null> {
+  const callId = uid("call")
+  withSession(sid, (db, s) => {
+    pushEvent(
+      db,
+      s,
+      "tool_call",
+      {
+        callId,
+        name: "subagent",
+        args: { tasks: step.tasks.map((t) => ({ description: t.description, agent: t.agent, cwd: t.cwd, prompt: t.prompt })), background: step.background },
+        background: step.background,
+      },
+      0.012,
+    )
+  })
+  const spawned = spawnRuns(sid, callId, step.tasks, step.background)
+  if (!spawned.ok) {
+    withSession(sid, (db, s) => pushEvent(db, s, "tool_result", { callId, name: "subagent", output: spawned.error, isError: true }))
+    return []
+  }
+  withSession(sid, (_d, s) => {
+    const call = s.events.find((e) => e.payload.callId === callId && e.kind === "tool_call")
+    if (call) call.payload.runIds = spawned.value
+  })
+  if (step.background) {
+    await sleep(300)
+    withSession(sid, (db, s) =>
+      pushEvent(db, s, "tool_result", {
+        callId,
+        name: "subagent",
+        runIds: spawned.value,
+        background: true,
+        output: `Started ${plural(spawned.value.length, "subagent")} in the background.`,
+      }),
+    )
+    return step.after
+  }
+  const how = await new Promise<"done" | "detached">((resolve) => {
+    // Runs can also end from outside the engine (e.g. workspace files turned off), so check now and then too.
+    const check = () => !find(sid)?.subagentRuns.some((r) => r.batchId === callId && r.status === "running") && resolve("done")
+    const timer = setInterval(check, 600)
+    foregroundWaiters.set(callId, (how) => {
+      clearInterval(timer)
+      resolve(how)
+    })
+    check()
+  })
+  foregroundWaiters.get(callId)?.("done")
+  foregroundWaiters.delete(callId)
+  if (token.cancelled) return null
+  const runs = find(sid)?.subagentRuns.filter((r) => r.batchId === callId) ?? []
+  withSession(sid, (db, s) =>
+    pushEvent(db, s, "tool_result", {
+      callId,
+      name: "subagent",
+      runIds: spawned.value,
+      detached: how === "detached",
+      output:
+        how === "detached"
+          ? `Moved to the background: ${plural(runs.filter((r) => r.status === "running").length, "subagent")} still working.`
+          : `${plural(runs.length, "subagent")} finished.`,
+    }),
+  )
+  if (how === "detached")
+    return [
+      {
+        t: "say",
+        text: "These subagents now keep working in the background. I'll pick up their results when they finish.",
+      },
+    ]
+  return [synthesis(runs, false), ...step.after]
+}
+
+function runsOf(sid: ID) {
+  return find(sid)?.subagentRuns ?? []
+}
+
+/** Only the person currently driving the session can hand results to the agent or move work to the background. */
+function driverCheck(s: Session): string | null {
+  const me = getMe()
+  if (s.isScheduled) return "Scheduled runs work on their own."
+  if (s.currentActorUserId && s.currentActorUserId !== me.id)
+    return `Only ${userName(getDb(), s.currentActorUserId)}, who is driving this session now, can do this.`
+  return null
+}
+
+/** Stops one background subagent. It does not wake the agent: the agent hears about it on its next turn. */
+export function stopSubagent(sid: ID, runId: ID): Result {
+  const db = getDb()
+  const s = find(sid)
+  const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
+  const r = s?.subagentRuns.find((x) => x.id === runId)
+  if (!s || !w || !r) return fail("That subagent no longer exists.")
+  if (s.isScheduled) return fail("Subagents of a scheduled run can only be stopped by aborting the run.")
+  const me = getMe()
+  if (s.currentActorUserId !== me.id && !isWorkspaceAdmin(db, me, w))
+    return fail("Only the person driving this session or a Workspace Admin can stop its subagents.")
+  if (r.status !== "running") return fail("This subagent has already finished.")
+  if (r.executionMode === "foreground") return fail("The agent is waiting for this subagent. Move it to the background first, or stop the agent's turn.")
+  withSession(sid, (_d, x) => {
+    const run = x.subagentRuns.find((y) => y.id === runId)
+    if (run) run.stoppedBy = me.id
+  })
+  settleRun(sid, runId, "cancelled", "", "cancelled_by_user")
+  return ok()
+}
+
+export function stopAllSubagents(sid: ID): Result {
+  const running = runsOf(sid).filter((r) => r.status === "running" && r.executionMode === "background")
+  if (!running.length) return fail("No background subagents are running.")
+  for (const r of running) {
+    const res = stopSubagent(sid, r.id)
+    if (!res.ok) return res
+  }
+  return ok()
+}
+
+/** Moves the subagents the agent is waiting for to the background, so the agent can continue. */
+export function moveSubagentsToBackground(sid: ID): Result<{ detached: boolean }> {
+  const s = find(sid)
+  if (!s) return { ok: false, error: "Session not found." }
+  const why = driverCheck(s)
+  if (why) return { ok: false, error: why }
+  const fg = activeForeground(s)
+  if (!fg.length) return { ok: true, value: { detached: false } }
+  const batches = [...new Set(fg.map((r) => r.batchId))]
+  withSession(sid, (_d, x) => {
+    for (const r of x.subagentRuns) if (r.status === "running" && r.executionMode === "foreground") r.executionMode = "background"
+    for (const r of x.subagentRuns) if (batches.includes(r.batchId) && r.status !== "running" && !r.deliveredAt) r.deliveredAt = nowIso()
+  })
+  for (const b of batches) foregroundWaiters.get(b)?.("detached")
+  return { ok: true, value: { detached: true } }
+}
+
+/** "Deliver now" / "Send to agent": hands finished background results to the agent right away. */
+export function deliverSubagentResults(sid: ID): Result<{ delivered: boolean }> {
+  const db = getDb()
+  const s = find(sid)
+  const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
+  if (!s || !w) return { ok: false, error: "Session not found." }
+  const why = driverCheck(s)
+  if (why) return { ok: false, error: why }
+  if (!undelivered(s).length || s.status === "running" || s.status === "queued") return { ok: true, value: { delivered: false } }
+  if (s.status !== "waiting") return { ok: false, error: notWaiting(s) ?? "The agent can't take results right now." }
+  const cap = capReached(db, s)
+  if (cap) return { ok: false, error: CAP_TEXT[cap] }
+  const blocked = blockedReason(db, w)
+  if (blocked) return { ok: false, error: blocked }
+  reportBack(sid)
+  return { ok: true, value: { delivered: true } }
+}
+
+/** Stops the agent's current step and gives it this waiting message right away. Other waiting messages go back to the message box. */
+export function sendPendingNow(sid: ID, messageId: ID): Result {
+  const s = find(sid)
+  if (!s) return fail("Session not found.")
+  const m = s.pendingMessages.find((x) => x.id === messageId && !x.returned)
+  if (!m) return fail("This message is no longer waiting: the agent already has it, or it was removed.")
+  if (m.userId !== getMe().id) return fail("Only the person who wrote a waiting message can send it now.")
+  if (s.status === "queued") return fail("The agent hasn't started yet. It reads your message as soon as it starts.")
+  if (s.status !== "running") return fail("The agent isn't working right now.")
+  const token = tokens.get(sid)
+  if (token) token.cancelled = true
+  tokens.delete(sid)
+  withSession(sid, (db, x) => {
+    interruptForegroundDraft(x)
+    closeUnanswered(db, x, "interrupted")
+    for (const p of x.pendingMessages) if (p.id !== messageId) p.returned = true
+    endRun(x)
+    x.status = "waiting"
+  })
+  for (const r of runsOf(sid)) foregroundWaiters.get(r.batchId)?.("done")
+  const steps = deliverPending(sid)
+  if (steps) start(sid, steps)
+  return ok()
+}
+
+function interruptForegroundDraft(s: Draft<Session>) {
+  const now = nowIso()
+  for (const r of s.subagentRuns) {
+    if (r.status !== "running" || r.executionMode !== "foreground") continue
+    r.status = "interrupted"
+    r.error = "interrupted"
+    r.finished = now
+    r.activeTool = null
+    r.deliveredAt = now
+  }
+}
+
+/** Background subagents still running for someone else in a group session, which a takeover would stop. */
+export function othersBackgroundRuns(s: Session, userId: ID): SubagentRun[] {
+  return activeBackground(s).filter((r) => r.actorUserId && r.actorUserId !== userId)
+}
+
+/** Acting on a waiting session another member is driving takes it over, which stops their background subagents: ask first. */
+function takeoverGuard(s: Session, meId: ID, cancelSubagents: boolean, doing: string): { ok: false; error: string; code: string } | null {
+  const others = othersBackgroundRuns(s, meId)
+  if (!others.length || cancelSubagents) return null
+  return {
+    ok: false,
+    code: "subagents_active",
+    error: `${userName(getDb(), others[0].actorUserId)} has ${plural(others.length, "subagent", "subagents")} working in the background. ${doing} takes over the session and stops them.`,
+  }
+}
+
+/** Makes `meId` the driver. The previous driver's background work stops, and their unreported results stay theirs. */
+function takeoverDraft(x: Draft<Session>, meId: ID) {
+  if (x.currentActorUserId === meId) return
+  const now = nowIso()
+  for (const r of x.subagentRuns) {
+    if (r.actorUserId === meId) continue
+    if (r.status === "running") {
+      r.status = "cancelled"
+      r.error = "actor_handoff"
+      r.stoppedBy = meId
+      r.finished = now
+      r.activeTool = null
+    }
+    if (!r.deliveredAt) r.deliveredAt = now
+  }
+  x.reportAt = null
+  x.currentActorUserId = meId
+}
+
+const SUBAGENT_RE = /\b(in parallel|parallel|subagents?|fan out|background|meanwhile|audit|investigate)\b/i
+const BACKGROUND_RE = /\b(background|meanwhile|while (i|you)|keep (chatting|working|going)|later)\b/i
+
+/** Picks the subagent tasks a scripted turn hands out, based on the request. */
+function subagentStep(db: Db, s: Session, w: Workspace, text: string, after: Step[] = []): Step | null {
+  if (!db.config.subagents.enabled || !SUBAGENT_RE.test(text)) return null
+  const root = repoPath(w)
+  const rel = root.replace(/^\/workspace\/?/, "") || "."
+  const background = BACKGROUND_RE.test(text) && !s.isScheduled
+  const subject = topic(text)
+  const custom = discoverAgents(db, w, { cwd: s.cwd }).custom
+  const reviewer = custom.find((a) => a.name === "code-reviewer")
+  const tester = custom.find((a) => a.name === "test-runner")
+  const explore = (description: string, cwd: string, steps: ChildStep[], summary: string): SubagentTask => ({
+    description,
+    agent: "explore",
+    prompt: `${description} for: ${subject}. Report file paths and line numbers.`,
+    cwd,
+    steps,
+    summary,
+  })
+  const tasks: SubagentTask[] = [
+    explore(
+      "Trace how sync events are retried",
+      `${rel}/src/sync`,
+      [
+        { name: "Glob", args: { pattern: "**/*.ts" }, output: "retry.ts\nworker.ts\ndedupe.ts", ms: 1400 },
+        {
+          name: "Grep",
+          args: { pattern: "withRetry" },
+          output: "worker.ts:12: await withRetry(() => apply(evt), RETRY)\nretry.ts:10: export async function withRetry",
+          ms: 1800,
+        },
+        { name: "Read", args: { path: `${root}/src/sync/retry.ts` }, output: "export async function withRetry<T>(fn, opts) { … }", ms: 1600 },
+      ],
+      "`worker.ts` wraps every event in `withRetry` (`retry.ts:10`). Backoff doubles each attempt with no upper bound, and jitter is off by default.",
+    ),
+    explore(
+      "Find the tests that cover retries",
+      `${rel}/test`,
+      [
+        { name: "Grep", args: { pattern: "withRetry|backoff" }, output: 'retry.test.ts:2: import { withRetry } from "../src/sync/retry"', ms: 1500 },
+        { name: "Read", args: { path: `${root}/test/retry.test.ts` }, output: 'describe("withRetry", () => { it("backs off exponentially", …) })', ms: 2200 },
+      ],
+      "Only `test/retry.test.ts` covers retries, with a single happy-path case. Nothing tests the maximum delay or jitter.",
+    ),
+  ]
+  if (s.mode === "execution" && tester)
+    tasks.push({
+      description: "Run the test suite",
+      agent: tester.handle,
+      prompt: "Run the full test suite and report any failures with their output.",
+      cwd: rel,
+      steps: [
+        { name: "Bash", args: { command: "npm test" }, output: " Test Files  2 passed (2)\n      Tests  4 passed (4)", ms: 3200 },
+        { name: "Read", args: { path: `${root}/package.json` }, output: '{ "scripts": { "test": "vitest run" } }', ms: 900 },
+      ],
+      summary: "All 4 tests in 2 files pass (`npm test`, about 2 s).",
+    })
+  else if (reviewer)
+    tasks.push({
+      description: "Review recent changes to the sync code",
+      agent: reviewer.handle,
+      prompt: `Review the sync code for problems related to: ${subject}.`,
+      cwd: rel,
+      steps: [
+        { name: "Grep", args: { pattern: "TODO|FIXME" }, output: "src/sync/dedupe.ts:1: // TODO: evict old keys", ms: 1700 },
+        { name: "Read", args: { path: `${root}/src/sync/dedupe.ts` }, output: "const cache = new Map<string, number>() …", ms: 1900 },
+        { name: "Read", args: { path: `${root}/src/sync/worker.ts` }, output: "export async function handleEvent(evt: SyncEvent) { … }", ms: 1500 },
+      ],
+      summary: "The dedupe cache in `src/sync/dedupe.ts` is never cleared, so memory grows with every new event. Worth adding a time limit for old keys.",
+    })
+  else
+    tasks.push(
+      explore(
+        "Check incident notes for related decisions",
+        "notes",
+        [{ name: "Grep", args: { pattern: "retry|backoff" }, output: "2026-11-incident.md:4: Root cause: retry storm without jitter cap", ms: 2000 }],
+        "The 18 November incident was caused by a retry storm; the follow-up was to cap backoff and add jitter.",
+      ),
+    )
+  return { t: "subagents", background, tasks: tasks.slice(0, db.config.subagents.max_concurrent_per_session), after }
+}
+
+function subagentTurn(db: Db, s: Session, w: Workspace, text: string): Step[] | null {
+  const bg = BACKGROUND_RE.test(text) && !s.isScheduled
+  const step = subagentStep(db, s, w, text, [
+    {
+      t: "say",
+      text: "I've started the subagents in the background. You can keep chatting with me in the meantime: I'll report back when they finish.",
+    },
+  ])
+  if (!step) return null
+  if (step.t === "subagents" && !bg) step.after = []
+  return [
+    {
+      t: "say",
+      text: bg
+        ? `I'll hand this to ${plural((step as { tasks: unknown[] }).tasks.length, "subagent")} that work in the background.`
+        : `I'll split this up and have ${plural((step as { tasks: unknown[] }).tasks.length, "subagent")} look at different parts at the same time.`,
+    },
+    step,
+  ]
 }
 
 // ───────────────────────── scripts ─────────────────────────
@@ -697,6 +1309,8 @@ function planScript(db: Db, s: Session, w: Workspace, text: string, invocations:
 
   const web = webSteps(db, s, w, text, "plan")
   if (web) return web
+  const sub = subagentTurn(db, s, w, text)
+  if (sub) return [...(personalStep ? [personalStep] : []), ...sub]
 
   const privateDof = db.dofs.find((d) => w.enabledDofIds.includes(d.id) && d.confidentiality === "PRIVATE" && d.kind !== "workspace_logs")
   if (PRIVATE_RE.test(text) && privateDof) {
@@ -889,6 +1503,8 @@ function execScript(db: Db, s: Session, w: Workspace, text: string, invocations:
   }
 
   const personalStep = autoPersonalSkillStep(db, s, actor, text)
+  const sub = subagentTurn(db, s, w, text)
+  if (sub) return [...(personalStep ? [personalStep] : []), ...sub]
   const targetFile = /\bbilling|invoice\b/i.test(text) ? `${root}/src/billing/invoice.ts` : `${root}/src/sync/retry.ts`
   const steps: Step[] = [
     ...(personalStep ? [personalStep] : []),
@@ -1103,6 +1719,8 @@ export function createSession(input: {
       queueReason: null,
       vmWarm: false,
       pendingMessages: [],
+      subagentRuns: [],
+      reportAt: null,
     }
     d.sessions.unshift(session)
     const s = d.sessions[0]
@@ -1133,7 +1751,7 @@ function notWaiting(s: Session): string | null {
 }
 
 /** Sends a message. While the agent works, it waits above the message box until the agent's current step is done. */
-export function sendMessage(sid: ID, raw: string, attachmentIds: ID[] = []): Result {
+export function sendMessage(sid: ID, raw: string, attachmentIds: ID[] = [], cancelSubagents = false): Result<{ movedToBackground: number }> {
   const db = getDb()
   const s = db.sessions.find((x) => x.id === sid)
   const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
@@ -1146,9 +1764,16 @@ export function sendMessage(sid: ID, raw: string, attachmentIds: ID[] = []): Res
   const cap = capReached(db, s)
   if (cap) return fail(CAP_TEXT[cap])
   const me = getMe()
+  if (working && s.currentActorUserId && s.currentActorUserId !== me.id)
+    return fail(`${userName(db, s.currentActorUserId)} is driving this session right now. You can reply once the agent is waiting again.`)
+  const takeover = working ? null : takeoverGuard(s, me.id, cancelSubagents, "Sending a message")
+  if (takeover) return takeover
   const resolved = resolveSlashTurn(db, w, me, s, text, s.cwd)
   if (!resolved.ok) return fail(resolved.error)
   if (working) {
+    // A message to an agent that waits on subagents moves them to the background, so it's read at the next step.
+    const moved = activeForeground(s).length
+    if (moved) moveSubagentsToBackground(sid)
     withSession(sid, (_d, x) => {
       x.pendingMessages.push({
         id: uid("pm"),
@@ -1159,13 +1784,15 @@ export function sendMessage(sid: ID, raw: string, attachmentIds: ID[] = []): Res
         returned: false,
       })
     })
-    return ok()
+    return { ok: true, value: { movedToBackground: moved } }
   }
   const blocked = blockedReason(db, w)
   if (blocked) return fail(blocked)
 
+  let reported: SubagentRun[] = []
   withSession(sid, (d, x, dw) => {
-    x.currentActorUserId = me.id
+    takeoverDraft(x, me.id)
+    reported = drainInboxDraft(d, x)
     ensurePreTurnSnapshotDraft(d, x, dw as Workspace, me)
     pushEvent(d, x, "user_msg", { text, userId: me.id, attachmentIds })
     appendSkillInvocationsDraft(d, x, resolved.invocations)
@@ -1174,8 +1801,8 @@ export function sendMessage(sid: ID, raw: string, attachmentIds: ID[] = []): Res
       if (up) upsertAccess(x, { sourceKind: "upload", sourceRef: up.filename, confidentiality: "PUBLIC", integrity: "TAINTED", piFlagged: up.piFlagged })
     }
   })
-  start(sid, turnScript(sid, text, resolved.invocations))
-  return ok()
+  start(sid, [...(reported.some(wakesAgent) ? [synthesis(reported, true)] : []), ...turnScript(sid, text, resolved.invocations)])
+  return { ok: true, value: { movedToBackground: 0 } }
 }
 
 /** Takes a waiting message back from the agent, for its author to edit or remove. */
@@ -1200,18 +1827,35 @@ export function interruptTurn(sid: ID): Result {
   if (token) token.cancelled = true
   tokens.delete(sid)
   withSession(sid, (db, x) => {
+    interruptForegroundDraft(x)
     closeUnanswered(db, x, "interrupted")
     toWaiting(x)
   })
+  for (const r of runsOf(sid)) foregroundWaiters.get(r.batchId)?.("done")
+  afterBackgroundSettle(sid)
   return ok()
 }
 
-export function closeSession(sid: ID): Result {
+/** Mode changes, closing and takeovers stop background subagents, so they need an explicit go-ahead while any run. */
+function subagentsGuard(s: Session, cancelSubagents: boolean): Result | null {
+  const active = activeBackground(s)
+  if (!active.length || cancelSubagents) return null
+  return {
+    ok: false,
+    code: "subagents_active",
+    error: `${plural(active.length, "subagent is", "subagents are")} still working in the background. Confirm to stop ${active.length === 1 ? "it" : "them"} first.`,
+  }
+}
+
+export function closeSession(sid: ID, cancelSubagents = false): Result {
   const s = find(sid)
   if (!s) return fail("Session not found.")
   const why = notWaiting(s)
   if (why) return fail(s.isScheduled ? "Scheduled runs close automatically." : why)
+  const guard = subagentsGuard(s, cancelSubagents)
+  if (guard) return guard
   withSession(sid, (db, x) => {
+    sweepSubagentsDraft(x, "cancelled", "session_closed", { deliverAll: true })
     x.status = "done"
     x.closed = nowIso()
     x.vmWarm = false
@@ -1233,6 +1877,7 @@ export function abortSession(sid: ID): Result {
     abortSessionDraft(db, x, null)
     dropPendingDraft(db, x)
   })
+  for (const r of runsOf(sid)) foregroundWaiters.get(r.batchId)?.("done")
   return ok()
 }
 
@@ -1251,7 +1896,7 @@ function checkMount(db: Db, s: Session, credentialIds: ID[]): string | null {
   return col.length ? `${col[0].key} is defined by both ${col[0].names.join(" and ")}. Use only one of them.` : s ? null : "Session not found."
 }
 
-export function enterExecution(sid: ID, credentialIds: ID[], mcpServerIds: ID[], prompt: string): Result {
+export function enterExecution(sid: ID, credentialIds: ID[], mcpServerIds: ID[], prompt: string, cancelSubagents = false): Result {
   const db = getDb()
   const s = db.sessions.find((x) => x.id === sid)
   const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
@@ -1267,7 +1912,10 @@ export function enterExecution(sid: ID, credentialIds: ID[], mcpServerIds: ID[],
   const me = getMe()
   const resolved = resolveSlashTurn(db, w, me, s, text, s.cwd)
   if (!resolved.ok) return fail(resolved.error)
+  const guard = subagentsGuard(s, cancelSubagents)
+  if (guard) return guard
   withSession(sid, (d, x, dw) => {
+    sweepSubagentsDraft(x, "cancelled", "mode_changed")
     x.currentActorUserId = me.id
     pushEvent(d, x, "mode_transition", { from: "plan", to: "execution", phaseReset: false, userId: me.id })
     x.mode = "execution"
@@ -1326,25 +1974,32 @@ function doRollback(d: D, x: Draft<Session>, userId: ID, reason?: string) {
   x.vmWarm = false
 }
 
-export function rollbackToPlan(sid: ID): Result {
+export function rollbackToPlan(sid: ID, cancelSubagents = false): Result {
   const s = find(sid)
   if (!s) return fail("Session not found.")
   const why = notWaiting(s)
   if (why) return fail(why)
   if (s.mode !== "execution") return fail("This is only possible in Execution mode.")
+  const guard = subagentsGuard(s, cancelSubagents)
+  if (guard) return guard
   withSession(sid, (d, x) => {
+    sweepSubagentsDraft(x, "cancelled", "phase_changed", { deliverAll: true })
     x.currentActorUserId = getMe().id
     doRollback(d, x, getMe().id)
   })
   return ok()
 }
 
-export function compactContext(sid: ID): Promise<Result> {
+export function compactContext(sid: ID, cancelSubagents = false): Promise<Result> {
   const s = find(sid)
   if (!s) return Promise.resolve(fail("Session not found."))
   const why = notWaiting(s)
   if (why) return Promise.resolve(fail(why))
   if (getDb().paused) return Promise.resolve(fail("hortus is paused by a System Admin."))
+  const me = getMe()
+  const takeover = takeoverGuard(s, me.id, cancelSubagents, "Summarizing the conversation")
+  if (takeover) return Promise.resolve(takeover)
+  withSession(sid, (_d, x) => takeoverDraft(x, me.id))
   const last = [...s.events].reverse().find((e) => e.kind === "assistant_msg")?.payload.text ?? ""
   return sleep(1800).then(() => {
     withSession(sid, (d, x) => {
@@ -1454,6 +2109,8 @@ export function followUpInPlan(sid: ID): Result<ID> {
       ],
       vmWarm: false,
       pendingMessages: [],
+      subagentRuns: [],
+      reportAt: null,
       sourceSessionId: src.id,
     })
     const s = d.sessions[0]
@@ -1770,6 +2427,29 @@ export function bootEngine() {
   if (booted) return
   booted = true
   resumeWebSandboxes()
+  // Subagents don't survive a restart; finished-but-unreported results stay until the next message or "Send to agent".
+  for (const s of getDb().sessions) {
+    if (!s.subagentRuns.some((r) => r.status === "running") && !s.reportAt) continue
+    withSession(s.id, (db, x) => {
+      const hadRunning = x.subagentRuns.some((r) => r.status === "running")
+      for (const r of x.subagentRuns) {
+        if (r.status !== "running") continue
+        for (const e of r.events)
+          if (e.kind === "tool_call" && !r.events.some((y) => y.kind === "tool_result" && y.payload.callId === e.payload.callId))
+            r.events.push({
+              ...e,
+              id: uid("sev"),
+              seq: r.events.length,
+              kind: "tool_result",
+              payload: { callId: e.payload.callId, name: e.payload.name, output: "interrupted", synthetic: true, isError: true },
+              usd: 0,
+            })
+      }
+      sweepSubagentsDraft(x, x.isScheduled ? "failed" : "interrupted", "daemon_restarted")
+      if (hadRunning && x.status === "waiting")
+        pushEvent(db, x, "system_notice", { text: "hortus restarted while subagents were working. They were stopped.", tag: "crash" })
+    })
+  }
   for (const s of getDb().sessions) {
     if (s.status !== "running") continue
     if (s.isScheduled) {
@@ -2091,6 +2771,8 @@ function insertScheduledRunDraft(d: D, sch: Draft<Schedule>, w: Draft<Workspace>
     queueReason: null,
     vmWarm: false,
     pendingMessages: [],
+    subagentRuns: [],
+    reportAt: null,
   }
   d.sessions.unshift(session)
   const s = d.sessions[0]

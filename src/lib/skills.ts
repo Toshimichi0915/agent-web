@@ -274,7 +274,7 @@ function getChild(dir: FsNode, name: string, type?: "dir" | "file"): FsNode | un
   return dir.children?.find((c) => c.name === name && (!type || c.type === type))
 }
 
-function findNode(root: FsNode, relPath: string): FsNode | null {
+export function findNode(root: FsNode, relPath: string): FsNode | null {
   let cur: FsNode = root
   for (const p of relPath.split("/").filter(Boolean)) {
     const next = cur.children?.find((c) => c.name === p)
