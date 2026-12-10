@@ -11,7 +11,6 @@ import {
   pushEvent,
   recordCheckRunDraft,
   resumeWebSandboxes,
-  simulateScheduleSkillCheck,
   validateSchedule,
   validateSiteSpec,
   voidPendingApprovals,
@@ -36,13 +35,13 @@ import {
 } from "./perms"
 import { budgetAddableToday, isWorking, sessionTimeLimit } from "./sessions"
 import {
-  ancestorInstructionsFor,
   buildContextSnapshotPayload,
-  discoverWorkspaceContext,
+  cwdLabel,
+  effectiveCwd,
   latestPostPhaseResetSnapshot,
+  lazyInstructionsFor,
   resolveSlashTurn,
-  seenInstructionsInSession,
-  seenSkillsInSession,
+  validateCwd,
   type ResolvedSkillInvocation,
 } from "./skills"
 import { diskUsedMb } from "./ssh"
@@ -66,7 +65,6 @@ import {
   type ScheduleCheckRun,
   type ScheduleSpec,
   type Session,
-  type SkillInvocationInput,
   type User,
   type WebSiteSpec,
   type Workspace,
@@ -198,17 +196,19 @@ function deliverPending(sid: ID): Step[] | null {
   const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
   const waiting = s?.pendingMessages.filter((m) => !m.returned) ?? []
   if (!s || !w || !waiting.length) return null
-  const resolved: { m: PendingMessage; text: string; invocations: ResolvedSkillInvocation[] }[] = waiting.map((m) => {
+  const resolved: { m: PendingMessage; text: string; invocations: ResolvedSkillInvocation[]; error: string | null }[] = waiting.map((m) => {
     const author = db.users.find((u) => u.id === m.userId)
-    const r = author ? resolveSlashTurn(db, w, author, s, m.text, m.skillInvocations ?? []) : null
-    return r?.ok ? { m, text: r.text, invocations: r.invocations } : { m, text: m.text, invocations: [] }
+    const r = author ? resolveSlashTurn(db, w, author, s, m.text, s.cwd) : null
+    return { m, text: m.text, invocations: r?.ok ? r.invocations : [], error: r && !r.ok ? r.error : null }
   })
   withSession(sid, (d, x, dw) => {
-    for (const { m, text, invocations } of resolved) {
+    for (const { m, text, invocations, error } of resolved) {
       const author = d.users.find((u) => u.id === m.userId)
       x.currentActorUserId = m.userId
       if (author) ensurePreTurnSnapshotDraft(d, x, dw as Workspace, author as User)
       pushEvent(d, x, "user_msg", { text, userId: m.userId, attachmentIds: m.attachmentIds })
+      // The skills changed while the message waited: it goes to the agent as plain text, and the transcript says why.
+      if (error) pushEvent(d, x, "system_notice", { text: `No skill was run for this message, so it was sent as plain text. ${error}` })
       appendSkillInvocationsDraft(d, x, invocations)
       for (const upId of m.attachmentIds) {
         const up = d.uploads.find((u) => u.id === upId)
@@ -394,8 +394,10 @@ const topic = (text: string) =>
     80,
   )
 
-function repoPath(w: Workspace): string {
-  return `/workspace/${w.repos[0]?.path ?? ""}`.replace(/\/$/, "")
+/** Where the simulated agent works: the session's working folder, else the workspace's first repository. */
+function repoPath(w: Workspace, s?: Session): string {
+  const cwd = s ? effectiveCwd(w, s.cwd).cwd : ""
+  return `/workspace/${cwd || w.repos[0]?.path || ""}`.replace(/\/$/, "")
 }
 
 function enabledCreds(db: Db, w: Workspace): Credential[] {
@@ -405,15 +407,10 @@ function enabledMcp(db: Db, w: Workspace): McpServer[] {
   return db.mcpServers.filter((c) => w.enabledMcpServerIds.includes(c.id))
 }
 
-function scheduleSpec(db: Db, w: Workspace, text: string): ScheduleSpec {
+function scheduleSpec(text: string): ScheduleSpec {
   const weekly = /week|monday/i.test(text)
   const hourly = /hour/i.test(text)
   const next = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)
-  // Attach a matching workspace skill if the prompt mentions one and workspace files are enabled.
-  const wsSkills = w.loadWorkspaceInstructions
-    ? discoverWorkspaceContext(db, w, null).skills.filter((s) => s.source === "workspace" && s.scopeKind !== "nested")
-    : []
-  const matchedSkill = wsSkills.find((s) => new RegExp(`(?:/|\\b)${s.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text))
   return {
     name: truncate(
       topic(text)
@@ -423,8 +420,6 @@ function scheduleSpec(db: Db, w: Workspace, text: string): ScheduleSpec {
     ),
     prompt: text.trim(),
     mode: "plan",
-    skillPath: matchedSkill?.path ?? null,
-    skillSha256: matchedSkill?.sha256 ?? null,
     credentialIds: [],
     mcpServerIds: [],
     rrule: hourly ? "FREQ=HOURLY;INTERVAL=1;BYMINUTE=0" : weekly ? "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0" : "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
@@ -608,34 +603,10 @@ function autoPersonalSkillStep(db: Db, s: Session, user: User | undefined, text:
   }
 }
 
-function billingLazyExtra(db: Db, s: Session, w: Workspace, targetPath: string): EventPayload {
-  if (!w.loadWorkspaceInstructions) return { resolvedTargetPath: targetPath }
-  const seen = seenInstructionsInSession(s)
-  const injected = ancestorInstructionsFor(db, w, targetPath, seen)
-  const seenSkills = seenSkillsInSession(s)
-  const ctx = discoverWorkspaceContext(db, w, null, { session: s })
-  const delta = targetPath.includes("billing")
-    ? ctx.skills
-        .filter((sk) => {
-          if (sk.source !== "workspace" || !sk.subdir?.includes("billing") || sk.disableModelInvocation) return false
-          const key = sk.canonicalPath ?? `${sk.source}:${sk.name}`
-          return !seenSkills.has(key)
-        })
-        .map((sk) => ({
-          source: "workspace" as const,
-          name: sk.name,
-          handle: sk.handle,
-          path: sk.path,
-          canonicalPath: sk.canonicalPath,
-          description: sk.description,
-          piFlagged: sk.metadataPiFlagged,
-        }))
-    : []
-  return {
-    resolvedTargetPath: targetPath,
-    ...(injected.length ? { injectedInstructions: injected } : {}),
-    ...(delta.length ? { availableSkillsDelta: delta } : {}),
-  }
+/** A file read result, with any AGENTS.md files from its folders that the agent hasn't seen yet. */
+function lazyExtra(db: Db, s: Session, w: Workspace, targetPath: string): EventPayload {
+  const injected = lazyInstructionsFor(db, w, s, targetPath)
+  return { resolvedTargetPath: targetPath, ...(injected.length ? { injectedInstructions: injected } : {}) }
 }
 
 function listAnd(items: string[]): string {
@@ -645,10 +616,10 @@ function listAnd(items: string[]): string {
 }
 
 function skillTurnSteps(db: Db, s: Session, w: Workspace, text: string, invocations: ResolvedSkillInvocation[]): Step[] {
-  const root = repoPath(w)
+  const root = repoPath(w, s)
   const names = listAnd(invocations.map((i) => `\`/${i.handle}\``))
   const steps: Step[] = []
-  const hasBilling = /\bbilling|invoice|reconcil/i.test(text) || invocations.some((i) => i.name.includes("reconcile") || i.canonicalPath?.includes("billing"))
+  const hasBilling = /\bbilling|invoice|reconcil/i.test(text) || invocations.some((i) => i.name.includes("reconcile") || i.path?.includes("billing"))
   const readTarget = hasBilling ? `${root}/src/billing/invoice.ts` : `${root}/src/sync/worker.ts`
 
   steps.push({
@@ -658,7 +629,7 @@ function skillTurnSteps(db: Db, s: Session, w: Workspace, text: string, invocati
     output: hasBilling
       ? "export function totalCents(lines: { cents: number; qty: number }[]) {\n  return lines.reduce((sum, l) => sum + l.cents * l.qty, 0)\n}"
       : 'import { withRetry } from "./retry"\nimport { dedupeKey, seen } from "./dedupe"\n\nexport async function handleEvent(evt: SyncEvent) { … }',
-    extra: billingLazyExtra(db, s, w, readTarget),
+    extra: lazyExtra(db, s, w, readTarget),
   })
 
   if (s.mode === "execution") {
@@ -671,19 +642,15 @@ function skillTurnSteps(db: Db, s: Session, w: Workspace, text: string, invocati
     })
   }
 
-  const trustNote = invocations.some((i) => i.source === "workspace" && i.trust === "unpinned_workspace")
-    ? "\n\n*Tip:* This workspace skill isn't trusted yet, so safety checks review its actions more closely. A Workspace Admin can trust this version directly from the skill card above."
-    : ""
-
   steps.push({
     t: "say",
-    text: `Ran ${names}${s.mode === "plan" ? " in read-only Plan mode" : ""}:\n\n- Followed the instructions from ${names}\n- Inspected \`${readTarget.replace("/workspace/", "")}\`${s.mode === "execution" ? "\n- Verified the test suite (**4 passed**)" : ""}\n\n${s.mode === "plan" ? "Everything checked out. Switch to Execution or ask me to apply changes when you're ready." : "All steps from the skill completed cleanly."}${trustNote}`,
+    text: `Ran ${names}${s.mode === "plan" ? " in read-only Plan mode" : ""}:\n\n- Followed the instructions from ${names}\n- Inspected \`${readTarget.replace("/workspace/", "")}\`${s.mode === "execution" ? "\n- Verified the test suite (**4 passed**)" : ""}\n\n${s.mode === "plan" ? "Everything checked out. Switch to Execution or ask me to apply changes when you're ready." : "All steps from the skill completed cleanly."}`,
   })
   return steps
 }
 
 function planScript(db: Db, s: Session, w: Workspace, text: string, invocations: ResolvedSkillInvocation[] = []): Step[] {
-  const root = repoPath(w)
+  const root = repoPath(w, s)
   const steps: Step[] = []
   const actor = s.currentActorUserId ? db.users.find((u) => u.id === s.currentActorUserId) : undefined
   const facts: string[] = []
@@ -693,7 +660,7 @@ function planScript(db: Db, s: Session, w: Workspace, text: string, invocations:
   }
 
   if (SCHEDULE_RE.test(text)) {
-    const spec = scheduleSpec(db, w, text)
+    const spec = scheduleSpec(text)
     return [
       {
         t: "tool",
@@ -707,29 +674,19 @@ function planScript(db: Db, s: Session, w: Workspace, text: string, invocations:
       },
       {
         t: "say",
-        text: `I can set this up as a recurring task${spec.skillPath ? ` using \`${spec.skillPath}\`` : ""}. I've proposed a schedule below — a Workspace Admin can review the prompt${spec.skillPath ? ", skill preview," : ""} and timing before approving.`,
+        text: "I can set this up as a recurring task. I've proposed a schedule below — a Workspace Admin can review the prompt and timing before approving.",
       },
       {
         t: "approval",
         kind: "schedule_register",
         tool: "request_schedule",
-        args: { name: spec.name, mode: spec.mode, rrule: spec.rrule, ...(spec.skillPath ? { skill_path: spec.skillPath } : {}) },
+        args: { name: spec.name, mode: spec.mode, rrule: spec.rrule },
         event: "schedule_approval_needed",
         payload: {
           schedule: spec,
           originMode: "plan",
           reason: `Automate “${topic(text)}” on a recurring schedule as requested.`,
-          gateB: [
-            { severity: "info", text: "Schedule prompt matches the user's request. Plan-mode schedules use no credentials." },
-            ...(spec.skillPath
-              ? [
-                  {
-                    severity: "warn" as const,
-                    text: `Runs workspace skill ${spec.skillPath}. Preview the skill and choose whether to trust this exact version.`,
-                  },
-                ]
-              : []),
-          ],
+          gateB: [{ severity: "info", text: "Schedule prompt matches the user's request. Plan-mode schedules use no credentials." }],
         },
       },
     ]
@@ -789,7 +746,7 @@ function planScript(db: Db, s: Session, w: Workspace, text: string, invocations:
     output: /\bbilling|invoice\b/i.test(text)
       ? "export function totalCents(lines: { cents: number; qty: number }[]) {\n  return lines.reduce((sum, l) => sum + l.cents * l.qty, 0)\n}"
       : 'import { withRetry } from "./retry"\nimport { dedupeKey, seen } from "./dedupe"\n\nexport async function handleEvent(evt: SyncEvent) { … }',
-    extra: billingLazyExtra(db, s, w, readPath),
+    extra: lazyExtra(db, s, w, readPath),
   })
 
   if (ACTION_RE.test(text)) {
@@ -832,7 +789,7 @@ function planScript(db: Db, s: Session, w: Workspace, text: string, invocations:
 }
 
 function execScript(db: Db, s: Session, w: Workspace, text: string, invocations: ResolvedSkillInvocation[] = []): Step[] {
-  const root = repoPath(w)
+  const root = repoPath(w, s)
   const actor = s.currentActorUserId ? db.users.find((u) => u.id === s.currentActorUserId) : undefined
   const mountedCreds = db.credentials.filter((c) => s.approvedCredentialIds.includes(c.id))
   const mountedMcp = db.mcpServers.filter((c) => s.approvedMcpServerIds.includes(c.id))
@@ -845,30 +802,20 @@ function execScript(db: Db, s: Session, w: Workspace, text: string, invocations:
 
   if (!s.isScheduled) {
     if (SCHEDULE_RE.test(text)) {
-      const spec = { ...scheduleSpec(db, w, text), mode: "execution" as const }
+      const spec = { ...scheduleSpec(text), mode: "execution" as const }
       return [
         { t: "say", text: "I'll propose a recurring schedule for this. It needs a Workspace Admin's approval before it is registered." },
         {
           t: "approval",
           kind: "schedule_register",
           tool: "request_schedule",
-          args: { name: spec.name, mode: spec.mode, rrule: spec.rrule, ...(spec.skillPath ? { skill_path: spec.skillPath } : {}) },
+          args: { name: spec.name, mode: spec.mode, rrule: spec.rrule },
           event: "schedule_approval_needed",
           payload: {
             schedule: spec,
             originMode: "execution",
             reason: `Automate “${topic(text)}” on a recurring schedule as requested.`,
-            gateB: [
-              { severity: "info", text: "Schedule prompt matches the user's request." },
-              ...(spec.skillPath
-                ? [
-                    {
-                      severity: "warn" as const,
-                      text: `Runs workspace skill ${spec.skillPath}. Preview the skill and choose whether to trust this exact version.`,
-                    },
-                  ]
-                : []),
-            ],
+            gateB: [{ severity: "info", text: "Schedule prompt matches the user's request." }],
           },
         },
       ]
@@ -952,7 +899,7 @@ function execScript(db: Db, s: Session, w: Workspace, text: string, invocations:
       output: /\bbilling|invoice\b/i.test(text)
         ? "export function totalCents(lines: { cents: number; qty: number }[]) {\n  return lines.reduce((sum, l) => sum + l.cents * l.qty, 0)\n}"
         : "export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions): Promise<T> { … }",
-      extra: billingLazyExtra(db, s, w, targetFile),
+      extra: lazyExtra(db, s, w, targetFile),
     },
     {
       t: "tool",
@@ -1006,14 +953,25 @@ function turnScript(sid: ID, text: string, invocations: ResolvedSkillInvocation[
   return s.mode === "plan" ? planScript(db, s, w, text, invocations) : execScript(db, s, w, text, invocations)
 }
 
-function appendSnapshotDraft(d: D, s: Draft<Session>, w: Workspace, actor: User | null, trigger: "start" | "phase_reset" | "actor_handoff" | "reload") {
-  const snap = buildContextSnapshotPayload(d as Db, w, actor, trigger)
+function appendSnapshotDraft(d: D, s: Draft<Session>, w: Workspace, actor: User | null, trigger: "start" | "phase_reset" | "actor_handoff") {
+  noteMissingCwdDraft(d, s, w)
+  const snap = buildContextSnapshotPayload(d as Db, w, actor, s.cwd, trigger)
   pushEvent(d, s, "workspace_context_snapshot", snap.payload)
   if (s.mode === "plan" && snap.loadedWorkspaceFiles) s.workspaceRead = true
 }
 
+/** When a session's working folder was deleted, it falls back to /workspace and says so once. */
+function noteMissingCwdDraft(d: D, s: Draft<Session>, w: Workspace) {
+  if (!effectiveCwd(w, s.cwd).missing || s.events.some((e) => e.kind === "system_notice" && e.payload.tag === "cwd_missing")) return
+  pushEvent(d, s, "system_notice", {
+    tag: "cwd_missing",
+    text: `The working folder ${cwdLabel(s.cwd)} no longer exists, so the agent now works in /workspace.`,
+  })
+}
+
 /** Unified pre-turn snapshot & group actor handoff invariant. */
 function ensurePreTurnSnapshotDraft(d: D, s: Draft<Session>, w: Workspace, actor: User) {
+  noteMissingCwdDraft(d, s, w)
   const latest = latestPostPhaseResetSnapshot(s as Session)
   if (!latest) appendSnapshotDraft(d, s, w, actor, "start")
   else if (latest.payload.actorUserId !== actor.id) appendSnapshotDraft(d, s, w, actor, "actor_handoff")
@@ -1023,16 +981,14 @@ function appendSkillInvocationsDraft(d: D, s: Draft<Session>, invocations: Resol
   for (const inv of invocations) {
     pushEvent(d, s, "skill_invocation", {
       skillSource: inv.source,
-      skillTrust: inv.trust,
       skillName: inv.name,
       skillHandle: inv.handle,
       skillPath: inv.path,
-      canonicalPath: inv.canonicalPath,
+      canonicalPath: inv.path,
       skillDir: inv.dir,
-      sha256: inv.sha256,
       skillArgs: inv.args,
+      ...(inv.argsTruncated ? { argsTruncated: true } : {}),
       bodyMd: inv.bodyMd,
-      piFlagged: inv.piFlagged,
       ...(inv.injectedInstructions.length ? { injectedInstructions: inv.injectedInstructions } : {}),
     })
     if (s.mode === "plan" && inv.source === "workspace") s.workspaceRead = true
@@ -1091,7 +1047,7 @@ export function createSession(input: {
   attachmentIds: ID[]
   credentialIds: ID[]
   mcpServerIds: ID[]
-  skillInvocations?: SkillInvocationInput[]
+  cwd?: string
 }): Result<ID> {
   const db = getDb()
   const w = db.workspaces.find((x) => x.id === input.workspaceId)
@@ -1101,9 +1057,12 @@ export function createSession(input: {
   const col = envCollisions(creds)
   if (col.length) return { ok: false, error: `${col[0].key} is defined by both ${col[0].names.join(" and ")}. Use only one of them.` }
   const me = getMe()
-  const resolved = resolveSlashTurn(db, w, me, null, input.text, input.skillInvocations ?? [])
+  const cwd = validateCwd(w, input.cwd ?? "")
+  if (!cwd.ok) return { ok: false, error: cwd.error }
+  const text = input.text.trim()
+  if (!text && !input.attachmentIds.length) return { ok: false, error: "Type a message to start a session." }
+  const resolved = resolveSlashTurn(db, w, me, null, text, cwd.value)
   if (!resolved.ok) return { ok: false, error: resolved.error }
-  if (!resolved.text && resolved.invocations.length === 0 && !input.attachmentIds.length) return { ok: false, error: "Type a message to start a session." }
 
   const id = uid("s")
   const mode = input.entry === "plan" ? "plan" : "execution"
@@ -1119,9 +1078,10 @@ export function createSession(input: {
       isScheduled: false,
       schedulePrompt: null,
       entryMode: input.entry,
+      cwd: cwd.value,
       mode,
       status: "queued",
-      title: truncate(resolved.text.replace(/\s+/g, " ").trim(), 80) || resolved.invocations.map((i) => `/${i.handle}`).join(" ") || "New session",
+      title: truncate(text.replace(/\s+/g, " "), 80) || "New session",
       workspaceRead: mode === "execution",
       approvedPlanMd: null,
       approvedCredentialIds: mode === "execution" ? input.credentialIds : [],
@@ -1147,15 +1107,15 @@ export function createSession(input: {
     d.sessions.unshift(session)
     const s = d.sessions[0]
     appendSnapshotDraft(d, s, dw as Workspace, me, "start")
-    pushEvent(d, s, "user_msg", { text: resolved.text, userId: me.id, attachmentIds: input.attachmentIds })
+    pushEvent(d, s, "user_msg", { text, userId: me.id, attachmentIds: input.attachmentIds })
     appendSkillInvocationsDraft(d, s, resolved.invocations)
     for (const upId of input.attachmentIds) {
       const up = d.uploads.find((u) => u.id === upId)
       if (up) upsertAccess(s, { sourceKind: "upload", sourceRef: up.filename, confidentiality: "PUBLIC", integrity: "TAINTED", piFlagged: up.piFlagged })
     }
   })
-  if (resolved.text) nameSession(id, resolved.text)
-  start(id, turnScript(id, resolved.text, resolved.invocations))
+  if (text) nameSession(id, text)
+  start(id, turnScript(id, text, resolved.invocations))
   return { ok: true, value: id }
 }
 
@@ -1173,26 +1133,28 @@ function notWaiting(s: Session): string | null {
 }
 
 /** Sends a message. While the agent works, it waits above the message box until the agent's current step is done. */
-export function sendMessage(sid: ID, text: string, attachmentIds: ID[] = [], skillInvocations: SkillInvocationInput[] = []): Result {
+export function sendMessage(sid: ID, raw: string, attachmentIds: ID[] = []): Result {
   const db = getDb()
   const s = db.sessions.find((x) => x.id === sid)
   const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
   if (!s || !w) return fail("Session not found.")
-  if (!text.trim() && !attachmentIds.length && !skillInvocations.length) return fail("Type a message first.")
+  const text = raw.trim()
+  if (!text && !attachmentIds.length) return fail("Type a message first.")
   const working = isWorking(s) && !s.isScheduled
   const why = working ? null : notWaiting(s)
   if (why) return fail(why)
   const cap = capReached(db, s)
   if (cap) return fail(CAP_TEXT[cap])
   const me = getMe()
+  const resolved = resolveSlashTurn(db, w, me, s, text, s.cwd)
+  if (!resolved.ok) return fail(resolved.error)
   if (working) {
     withSession(sid, (_d, x) => {
       x.pendingMessages.push({
         id: uid("pm"),
         userId: me.id,
-        text: text.trim(),
+        text,
         attachmentIds: [...new Set(attachmentIds)],
-        skillInvocations,
         created: nowIso(),
         returned: false,
       })
@@ -1201,20 +1163,18 @@ export function sendMessage(sid: ID, text: string, attachmentIds: ID[] = [], ski
   }
   const blocked = blockedReason(db, w)
   if (blocked) return fail(blocked)
-  const resolved = resolveSlashTurn(db, w, me, s, text, skillInvocations)
-  if (!resolved.ok) return fail(resolved.error)
 
   withSession(sid, (d, x, dw) => {
     x.currentActorUserId = me.id
     ensurePreTurnSnapshotDraft(d, x, dw as Workspace, me)
-    pushEvent(d, x, "user_msg", { text: resolved.text, userId: me.id, attachmentIds })
+    pushEvent(d, x, "user_msg", { text, userId: me.id, attachmentIds })
     appendSkillInvocationsDraft(d, x, resolved.invocations)
     for (const upId of attachmentIds) {
       const up = d.uploads.find((u) => u.id === upId)
       if (up) upsertAccess(x, { sourceKind: "upload", sourceRef: up.filename, confidentiality: "PUBLIC", integrity: "TAINTED", piFlagged: up.piFlagged })
     }
   })
-  start(sid, turnScript(sid, resolved.text, resolved.invocations))
+  start(sid, turnScript(sid, text, resolved.invocations))
   return ok()
 }
 
@@ -1229,23 +1189,6 @@ export function takePendingMessage(sid: ID, messageId: ID): Result<PendingMessag
     x.pendingMessages = x.pendingMessages.filter((y) => y.id !== messageId)
   })
   return { ok: true, value: m }
-}
-
-/** Reloads instructions & skills into a waiting interactive session without cold-booting a sandbox. Works even while paused. */
-export function reloadSessionContext(sid: ID): Result {
-  const db = getDb()
-  const s = db.sessions.find((x) => x.id === sid)
-  const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
-  if (!s || !w) return fail("Session not found.")
-  const me = db.authUserId ? db.users.find((u) => u.id === db.authUserId) : undefined
-  if (!me || me.disabled || !isMember(db, me, w)) return fail("Only active workspace members can reload instructions and skills.")
-  if (s.isScheduled) return fail("Scheduled runs cannot reload instructions mid-run.")
-  if (s.status !== "waiting") return fail("You can reload instructions and skills only while the session is waiting for you.")
-  withSession(sid, (d, x, dw) => {
-    x.currentActorUserId = me.id
-    appendSnapshotDraft(d, x, dw as Workspace, me, "reload")
-  })
-  return ok()
 }
 
 export function interruptTurn(sid: ID): Result {
@@ -1308,7 +1251,7 @@ function checkMount(db: Db, s: Session, credentialIds: ID[]): string | null {
   return col.length ? `${col[0].key} is defined by both ${col[0].names.join(" and ")}. Use only one of them.` : s ? null : "Session not found."
 }
 
-export function enterExecution(sid: ID, credentialIds: ID[], mcpServerIds: ID[], prompt: string, skillInvocations: SkillInvocationInput[] = []): Result {
+export function enterExecution(sid: ID, credentialIds: ID[], mcpServerIds: ID[], prompt: string): Result {
   const db = getDb()
   const s = db.sessions.find((x) => x.id === sid)
   const w = s && db.workspaces.find((x) => x.id === s.workspaceId)
@@ -1317,11 +1260,12 @@ export function enterExecution(sid: ID, credentialIds: ID[], mcpServerIds: ID[],
   if (why) return fail(why)
   const err = checkMount(db, s, credentialIds)
   if (err) return fail(err)
-  const hasTurn = !!prompt.trim() || skillInvocations.length > 0
+  const text = prompt.trim()
+  const hasTurn = !!text
   const blocked = hasTurn ? blockedReason(db, w) : null
   if (blocked) return fail(blocked)
   const me = getMe()
-  const resolved = hasTurn ? resolveSlashTurn(db, w, me, s, prompt, skillInvocations) : { ok: true as const, text: "", invocations: [] }
+  const resolved = resolveSlashTurn(db, w, me, s, text, s.cwd)
   if (!resolved.ok) return fail(resolved.error)
   withSession(sid, (d, x, dw) => {
     x.currentActorUserId = me.id
@@ -1333,11 +1277,11 @@ export function enterExecution(sid: ID, credentialIds: ID[], mcpServerIds: ID[],
     x.vmWarm = false
     if (hasTurn) {
       ensurePreTurnSnapshotDraft(d, x, dw as Workspace, me)
-      pushEvent(d, x, "user_msg", { text: resolved.text, userId: me.id })
+      pushEvent(d, x, "user_msg", { text, userId: me.id })
       appendSkillInvocationsDraft(d, x, resolved.invocations)
     }
   })
-  if (hasTurn) start(sid, turnScript(sid, resolved.text, resolved.invocations))
+  if (hasTurn) start(sid, turnScript(sid, text, resolved.invocations))
   return ok()
 }
 
@@ -1478,6 +1422,7 @@ export function followUpInPlan(sid: ID): Result<ID> {
       isScheduled: false,
       schedulePrompt: null,
       entryMode: "plan",
+      cwd: "",
       mode: "plan",
       status: "waiting",
       title: `Follow-up: ${src.title}`,
@@ -1589,7 +1534,7 @@ export function decideApproval(
           pushEvent(d, x, "user_msg", { text: reason, userId: me.id })
         })
         start(sid, [
-          { t: "tool", name: "Read", args: { path: `${repoPath(w)}/README.md` }, output: "# acme/api\n\nSync + billing API." },
+          { t: "tool", name: "Read", args: { path: `${repoPath(w, s)}/README.md` }, output: "# acme/api\n\nSync + billing API." },
           { t: "say", text: "Thanks — I've revised the plan based on your feedback. Please take another look." },
           {
             t: "approval",
@@ -1642,7 +1587,7 @@ export function decideApproval(
                 args: {
                   command: res?.name.includes("aws")
                     ? "aws ecs update-service --cluster stg --service api --force-new-deployment"
-                    : `cd ${repoPath(w)} && git push -u origin HEAD`,
+                    : `cd ${repoPath(w, s)} && git push -u origin HEAD`,
                 },
                 output: res?.name.includes("aws")
                   ? '{ "service": { "serviceName": "api", "status": "ACTIVE", "deployments": [{ "rolloutState": "IN_PROGRESS" }] } }'
@@ -2103,7 +2048,6 @@ function suppressionOf(db: Db, sch: Schedule, w: Workspace, failures: number, no
 
 function launchProblem(db: Db, sch: Schedule, w: Workspace): string | null {
   if (unavailableAccess(db, w, sch.credentialIds, sch.mcpServerIds).length) return "a credential or connector it uses is no longer available in this workspace"
-  if (sch.skillPath && !w.loadWorkspaceInstructions) return "workspace files are turned off, so its skill can't be loaded"
   return null
 }
 
@@ -2122,6 +2066,7 @@ function insertScheduledRunDraft(d: D, sch: Draft<Schedule>, w: Draft<Workspace>
     isScheduled: true,
     schedulePrompt: sch.prompt,
     entryMode: mode === "plan" ? "plan" : "direct_execution",
+    cwd: "",
     mode,
     status: "queued",
     title: sch.name,
@@ -2150,26 +2095,6 @@ function insertScheduledRunDraft(d: D, sch: Draft<Schedule>, w: Draft<Workspace>
   d.sessions.unshift(session)
   const s = d.sessions[0]
   appendSnapshotDraft(d, s, w as Workspace, null, "start")
-  if (sch.skillPath) {
-    const skill = discoverWorkspaceContext(d as Db, w as Workspace, null).skills.find((x) => x.source === "workspace" && x.canonicalPath === sch.skillPath)
-    if (skill)
-      appendSkillInvocationsDraft(d, s, [
-        {
-          source: "workspace",
-          trust: sch.skillSha256 ? "pinned_schedule" : "unpinned_schedule",
-          name: skill.name,
-          handle: skill.handle,
-          path: skill.path,
-          canonicalPath: skill.canonicalPath,
-          dir: skill.dir,
-          sha256: skill.sha256,
-          args: "",
-          bodyMd: skill.bodyMd,
-          piFlagged: skill.piFlagged,
-          injectedInstructions: [],
-        },
-      ])
-  }
   if (probe && sch.checkKind !== "none") {
     pushEvent(d, s, "system_notice", {
       text: probe.output,
@@ -2382,12 +2307,6 @@ export async function simulateScheduledTime(id: ID): Promise<Result<string>> {
   if (!sch || !w) return failv("That schedule was deleted.")
   if (!isWorkspaceAdmin(db, getMe(), w)) return failv("Only a Workspace Admin can do this.")
   if (!sch.enabled) return failv("Turn the schedule on first.")
-  if (sch.skillPath) {
-    const skill = simulateScheduleSkillCheck(id)
-    if (!skill.ok) return failv(skill.error)
-    const now = getDb().schedules.find((x) => x.id === id)
-    if (!now?.enabled) return okv(`${skill.value} No run started.`)
-  }
   if (sch.checkKind === "none") {
     const active = db.sessions.some((x) => x.id === sch.activeSessionId && !isTerminal(x))
     const blocked = blockedReason(db, w)

@@ -39,15 +39,6 @@ export type UserSkill = {
   updated: string
 }
 
-/** SHA-256 trust pin for a specific version of a workspace skill (workspace_skill_trust_pins). */
-export type SkillTrustPin = {
-  workspaceId: ID
-  canonicalPath: string // workspace-relative canonical path
-  contentSha256: string // 64-char lowercase hex SHA-256 of the complete file
-  pinnedBy: ID | null
-  created: string
-}
-
 export type Passkey = {
   id: ID
   userId: ID
@@ -209,7 +200,6 @@ export type Workspace = {
   quotaMb: number
   egressAllowCidrs: CidrRule[]
   alwaysEnableSafetyChecks: boolean
-  loadWorkspaceInstructions: boolean // Workspace Admin toggle: load AGENTS.md/CLAUDE.md/skills from /workspace
   customInstructions: string // <= 16 KB Workspace Admin-managed workspace instructions
   approvalPolicy: "actor_or_admin" | "any_member"
   sshEnabled: boolean // set by Workspace Admins
@@ -367,8 +357,6 @@ export type ScheduleSpec = {
   name: string
   mode: ScheduleMode
   prompt: string
-  skillPath: string | null // mock (spec v10.5): optional workspace skill/command root-relative path
-  skillSha256: string | null // non-null = fixed version (trusted); null with skillPath = always latest file
   credentialIds: ID[]
   mcpServerIds: ID[]
   rrule: string
@@ -407,7 +395,7 @@ export type Schedule = ScheduleSpec & {
   lastTriggerAt: string | null
   triggersToday: number // mock: counted for the UTC day of lastTriggerAt (see triggersToday in lib/checks)
   triggeredSinceOk: boolean // mock: server-side state for on_transition
-  lastError: string | null // e.g. skill_hash_mismatch | skill_unavailable | schedule_unauthorized
+  lastError: string | null // e.g. credential_revoked | resource_revoked | schedule_unauthorized
   created: string
 }
 
@@ -453,15 +441,14 @@ export type Access = {
   firstSeen: string
 }
 
+/** An AGENTS.md file loaded into a session (at the start of a phase, or later when the agent opens its folder). */
 export type LoadedInstruction = {
   path: string // e.g. /workspace/api/AGENTS.md
   canonicalPath: string // e.g. api/AGENTS.md
   sha256: string
   bytes: number
-  piFlagged: boolean
   truncated?: boolean
   truncatedByBudget?: boolean
-  kind: "primary" | "companion" | "rules"
 }
 
 export type AvailableSkillSummary = {
@@ -471,12 +458,7 @@ export type AvailableSkillSummary = {
   path?: string
   canonicalPath?: string
   description: string
-  piFlagged: boolean
 }
-
-export type SkillTrust = "personal" | "pinned_workspace" | "unpinned_workspace" | "pinned_schedule" | "unpinned_schedule"
-
-export type SkillInvocationInput = { source: "personal"; id: ID; args?: string } | { source: "workspace"; path: string; args?: string }
 
 export type EventKind =
   | "user_msg"
@@ -504,25 +486,23 @@ export type EventPayload = {
   piFlagged?: boolean
   // workspace_context_snapshot
   actorUserId?: ID | null
-  snapshotTrigger?: "start" | "phase_reset" | "actor_handoff" | "reload"
+  snapshotTrigger?: "start" | "phase_reset" | "actor_handoff"
+  cwd?: string // the session's working folder ('' = /workspace)
   userCustomInstructions?: string
   workspaceCustomInstructions?: string
   loadedInstructions?: LoadedInstruction[]
+  seenInstructions?: string[] // `${canonicalPath}:${sha256}` incl. identical worktree copies, so they aren't loaded twice
   multiRepoIndex?: string[]
   availableSkills?: AvailableSkillSummary[]
-  personalSkillCatalogHash?: string
-  workspaceFileHashes?: Record<string, string>
-  workspaceInstructionsEnabled?: boolean
   // skill_invocation
   skillSource?: "personal" | "workspace"
-  skillTrust?: SkillTrust
   skillName?: string
   skillHandle?: string
   skillPath?: string
   canonicalPath?: string
   skillDir?: string
-  sha256?: string
   skillArgs?: string
+  argsTruncated?: boolean
   bodyMd?: string
   // tool_call / tool_result
   callId?: string
@@ -534,7 +514,6 @@ export type EventPayload = {
   screenshot?: { title: string; url: string }
   resolvedTargetPath?: string
   injectedInstructions?: LoadedInstruction[]
-  availableSkillsDelta?: AvailableSkillSummary[]
   // classifier_decision
   gate?: "A" | "B" | "C"
   allowed?: boolean
@@ -580,7 +559,6 @@ export type PendingMessage = {
   userId: ID
   text: string
   attachmentIds: ID[]
-  skillInvocations?: SkillInvocationInput[]
   created: string
   returned: boolean
 }
@@ -597,6 +575,7 @@ export type Session = {
   isScheduled: boolean
   schedulePrompt: string | null
   entryMode: "plan" | "direct_execution"
+  cwd: string // working folder relative to /workspace ('' = /workspace). Chosen at start; scheduled and chat-started sessions use ''
   mode: Mode
   status: SessionStatus
   title: string
@@ -689,7 +668,6 @@ export const EVENT_TYPES = [
   "web_vm_stopped",
   "schedule_check_failed",
   "schedule_check_error",
-  "schedule_skill_changed",
 ] as const
 export type EventType = (typeof EVENT_TYPES)[number]
 
@@ -809,7 +787,6 @@ export type Db = {
   authUserId: ID | null // logged-in Console user (null = signed out)
   users: User[]
   userSkills: UserSkill[]
-  skillTrustPins: SkillTrustPin[]
   passkeys: Passkey[]
   sshKeys: SshKey[]
   lastAuthAt: Record<ID, string> // when each user last signed in or confirmed their password/passkey

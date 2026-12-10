@@ -1,42 +1,25 @@
-import {
-  CalendarClockIcon,
-  ClockIcon,
-  EyeIcon,
-  FileSearchIcon,
-  HistoryIcon,
-  PencilIcon,
-  PlayIcon,
-  PlusIcon,
-  ShieldCheckIcon,
-  SparklesIcon,
-  Trash2Icon,
-} from "lucide-react"
+import { CalendarClockIcon, ClockIcon, HistoryIcon, PencilIcon, PlayIcon, PlusIcon, Trash2Icon } from "lucide-react"
 import * as React from "react"
 import { Link, useParams, useSearchParams } from "react-router"
 
-import { Markdown } from "@/components/chat/markdown"
 import { FormDialog, useEdit } from "@/components/editors"
 import { TopBar } from "@/components/layout/app-shell"
 import { canTest, CheckButton, checkLogButtonId, CheckLogDialog, CheckSandboxPanel, runFullCheck, useCheckRunning } from "@/components/schedule-checks"
 import { ScheduleForm } from "@/components/schedule-form"
 import { BlockedNotice, ModeBadge, StatusBadge } from "@/components/sessions"
-import { Callout, DemoTag, EmptyState, PageHeader, PiBadge, Pill, RowMenu, toastResult } from "@/components/shared"
-import { SkillPreviewSheet } from "@/components/skills"
+import { Callout, DemoTag, EmptyState, PageHeader, Pill, RowMenu, toastResult } from "@/components/shared"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { Switch } from "@/components/ui/switch"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useBusy } from "@/hooks/use-busy"
-import { deleteSchedule, recoverScheduleSkill, saveSchedule, simulateScheduleSkillCheck } from "@/lib/actions"
+import { deleteSchedule, saveSchedule } from "@/lib/actions"
 import { CHECK_KIND_LABEL, checkStatusLabel, checkSummary, isSkip, triggersToday, upcomingRuns, whenFound } from "@/lib/checks"
 import { useRowAction } from "@/lib/focus"
-import { ACCESS_NOUN, bytes, CREDENTIAL_NOUN, fullTime, namesYouSee, plural, relTime, truncate } from "@/lib/format"
+import { ACCESS_NOUN, CREDENTIAL_NOUN, fullTime, namesYouSee, plural, relTime, truncate } from "@/lib/format"
 import { canDecide, isMember, isWorkspaceAdmin, unavailableAccess, userName, workspaceAdminNames } from "@/lib/perms"
 import { describeRule, NO_RUNS, ruleEnded, runTime } from "@/lib/rrule"
 import { startBlocked, type Block } from "@/lib/sessions"
 import { simulateScheduledTime } from "@/lib/sim"
-import { discoverWorkspaceContext, shortHash, type DiscoveredSkill } from "@/lib/skills"
 import { confirm, useDb, useMe } from "@/lib/store"
 import { toast } from "@/lib/toast"
 import type { CheckKind, CheckStatus, ID, Schedule, ScheduleBody, Workspace } from "@/lib/types"
@@ -55,25 +38,10 @@ const RUNS_WHILE: Record<Block["kind"], string> = {
   workspace_limit: " A run that starts before then ends as failed.",
 }
 
-const SKILL_ERROR: Record<string, { pill: string; title: string; text: string }> = {
-  skill_hash_mismatch: {
-    pill: "Skill changed",
-    title: "hortus turned this schedule off: its trusted skill file changed",
-    text: "The skill file this schedule trusts was changed, so no run used instructions nobody reviewed. Review the new version to turn the schedule back on.",
-  },
-  skill_unavailable: {
-    pill: "Skill unavailable",
-    title: "hortus turned this schedule off: its skill file can't be read",
-    text: "The skill file is missing, can't be read, or workspace files are turned off for this workspace.",
-  },
-}
-
 const bodyOf = (s: Schedule): ScheduleBody => ({
   name: s.name,
   prompt: s.prompt,
   mode: s.mode,
-  skillPath: s.skillPath,
-  skillSha256: s.skillSha256,
   credentialIds: s.credentialIds,
   mcpServerIds: s.mcpServerIds,
   rrule: s.rrule,
@@ -104,31 +72,18 @@ function CheckStatusPill({ status, kind }: { status: CheckStatus; kind: CheckKin
   )
 }
 
-function skillLabel(skill: DiscoveredSkill | null, path: string): string {
-  if (skill) return skill.userInvocable ? `/${skill.handle}` : skill.name
-  const parts = path.split("/").filter(Boolean)
-  const last = parts[parts.length - 1] ?? path
-  return last.toLowerCase() === "skill.md" && parts.length >= 2 ? `/${parts[parts.length - 2]}` : last.replace(/\.md$/i, "")
-}
-
 function ScheduleCard({
   schedule: s,
   workspace: w,
   admin,
-  skill,
   onEdit,
   onLog,
-  onReviewSkill,
-  onPreviewSkill,
 }: {
   schedule: Schedule
   workspace: Workspace
   admin: boolean
-  skill: DiscoveredSkill | null
   onEdit: () => void
   onLog: () => void
-  onReviewSkill: () => void
-  onPreviewSkill: () => void
 }) {
   const db = useDb()
   const me = useMe()
@@ -144,15 +99,10 @@ function ScheduleCard({
   const check = s.checkKind !== "none"
   const script = s.mode === "script"
   const checking = useCheckRunning(s.id)
-  const skillError = s.lastError ? SKILL_ERROR[s.lastError] : undefined
-  const skillChanged = !!s.skillPath && !!s.skillSha256 && !!skill && skill.sha256 !== s.skillSha256
-  const filesOff = !!s.skillPath && s.enabled && !w.loadWorkspaceInstructions
-  const toggle = (enabled: boolean) => {
-    if (enabled && s.skillPath && (skillError || skillChanged)) return onReviewSkill()
-    return run(async () => {
+  const toggle = (enabled: boolean) =>
+    run(async () => {
       toastResult(saveSchedule(w.id, s.id, { ...bodyOf(s), enabled }), enabled ? "Schedule turned on" : "Schedule turned off")
     })
-  }
   const remove = async () => {
     const abort = {
       title: "A run is in progress",
@@ -194,15 +144,6 @@ function ScheduleCard({
             <ModeBadge mode={s.mode} />
             {check && <Pill>{CHECK_KIND_LABEL[s.checkKind]}</Pill>}
             {!s.enabled && <Pill tone={s.lastError ? "amber" : "neutral"}>{ended ? "Ended" : s.lastError ? "Turned off by hortus" : "Turned off"}</Pill>}
-            {filesOff && (
-              <Pill
-                tone="amber"
-                focusable
-                title="“Load instructions and skills from workspace files” is turned off for this workspace, so runs can't use the skill."
-              >
-                Workspace files off
-              </Pill>
-            )}
           </h2>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {describeRule(s)}
@@ -231,25 +172,9 @@ function ScheduleCard({
                 <PlayIcon /> Run full check now
               </DropdownMenuItem>
             )}
-            {s.skillPath && (skillError || skillChanged) && (
-              <DropdownMenuItem onSelect={onReviewSkill}>
-                <ShieldCheckIcon /> Review the skill file
-              </DropdownMenuItem>
-            )}
             {s.enabled && (
               <DropdownMenuItem onSelect={() => void simulate()}>
                 <ClockIcon /> Simulate the scheduled time <DemoTag />
-              </DropdownMenuItem>
-            )}
-            {s.skillPath && (
-              <DropdownMenuItem
-                onSelect={() => {
-                  const r = simulateScheduleSkillCheck(s.id)
-                  if (r.ok) toast.message(r.value)
-                  else toast.error(r.error)
-                }}
-              >
-                <FileSearchIcon /> Simulate the skill file check <DemoTag />
               </DropdownMenuItem>
             )}
             <DropdownMenuSeparator />
@@ -365,33 +290,6 @@ function ScheduleCard({
             </dd>
           </>
         )}
-        {s.skillPath && (
-          <>
-            <dt className="text-muted-foreground">Skill</dt>
-            <dd className="flex flex-wrap items-center gap-1.5">
-              {skill ? (
-                <button
-                  type="button"
-                  onClick={onPreviewSkill}
-                  className="font-mono text-[0.8125rem] underline underline-offset-2"
-                  aria-label={`Preview skill ${skillLabel(skill, s.skillPath)}`}
-                >
-                  {skillLabel(skill, s.skillPath)}
-                </button>
-              ) : (
-                <span className="font-mono text-[0.8125rem]">{skillLabel(null, s.skillPath)}</span>
-              )}
-              <Pill
-                tone={skillChanged ? "amber" : s.skillSha256 ? "emerald" : "neutral"}
-                icon={s.skillSha256 ? <ShieldCheckIcon /> : <SparklesIcon />}
-                focusable
-                title={s.skillSha256 ? `${s.skillPath} · trusted version ${shortHash(s.skillSha256)}` : `${s.skillPath} · always the latest file`}
-              >
-                {skillError ? skillError.pill : skillChanged ? "Changed" : s.skillSha256 ? "Trusted version" : "Latest file"}
-              </Pill>
-            </dd>
-          </>
-        )}
         {s.checkKind === "command" && (
           <>
             <dt className="text-muted-foreground">Command uses</dt>
@@ -422,41 +320,8 @@ function ScheduleCard({
       )}
       {s.lastError && !s.enabled && (
         <div className="mt-3">
-          {skillError ? (
-            <Callout
-              tone="amber"
-              title={skillError.title}
-              action={
-                admin ? (
-                  <Button size="sm" variant="outline" onClick={onReviewSkill}>
-                    <EyeIcon /> Review and turn on
-                  </Button>
-                ) : undefined
-              }
-            >
-              {skillError.text}
-            </Callout>
-          ) : (
-            <Callout tone="amber" title="hortus turned this schedule off">
-              {scheduleErrorText(s.lastError)}
-            </Callout>
-          )}
-        </div>
-      )}
-      {s.enabled && skillChanged && (
-        <div className="mt-3">
-          <Callout
-            tone="amber"
-            title="The trusted skill file changed"
-            action={
-              admin ? (
-                <Button size="sm" variant="outline" onClick={onReviewSkill}>
-                  <EyeIcon /> Review
-                </Button>
-              ) : undefined
-            }
-          >
-            hortus turns this schedule off at its next run unless {admin ? "you trust" : "a Workspace Admin trusts"} the new version.
+          <Callout tone="amber" title="hortus turned this schedule off">
+            {scheduleErrorText(s.lastError)}
           </Callout>
         </div>
       )}
@@ -481,136 +346,6 @@ function ScheduleCard({
   )
 }
 
-function SkillReviewDialog({
-  schedule: s,
-  workspace: w,
-  skill,
-  onClose,
-}: {
-  schedule: Schedule | null
-  workspace: Workspace
-  skill: DiscoveredSkill | null
-  onClose: () => void
-}) {
-  const me = useMe()
-  const [tab, setTab] = React.useState("preview")
-  const off = !!s && !s.enabled
-  const recover = (mode: "repin" | "live") => {
-    if (!s || !skill) return
-    const done =
-      mode === "repin"
-        ? off
-          ? "New version trusted and schedule turned on"
-          : "New version trusted"
-        : off
-          ? "Schedule now uses the latest file and is turned on"
-          : "Schedule now uses the latest file"
-    if (toastResult(recoverScheduleSkill(s.id, mode, me.id, mode === "repin" ? skill.sha256 : undefined), done)) onClose()
-  }
-  return (
-    <Dialog open={!!s} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="flex max-h-[92svh] flex-col gap-0 p-0 sm:max-w-2xl">
-        {s && (
-          <>
-            <DialogHeader className="border-b px-5 py-4">
-              <DialogTitle className="break-words">Review the skill of “{s.name}”</DialogTitle>
-              <DialogDescription>
-                {off
-                  ? "hortus turned this schedule off because its skill file changed or can't be read. Read the file as it is now before you turn the schedule back on."
-                  : "The skill file this schedule trusts has changed. Trust the new version, or the schedule turns itself off at its next run."}
-              </DialogDescription>
-            </DialogHeader>
-            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
-              <dl className="grid gap-x-6 gap-y-1.5 text-sm sm:grid-cols-[auto_1fr]">
-                <dt className="text-muted-foreground">Skill file</dt>
-                <dd className="font-mono text-[0.8125rem] break-all">{s.skillPath}</dd>
-                {s.skillSha256 && (
-                  <>
-                    <dt className="text-muted-foreground">Trusted version</dt>
-                    <dd className="font-mono text-[0.8125rem]">{shortHash(s.skillSha256)}</dd>
-                  </>
-                )}
-                {skill && (
-                  <>
-                    <dt className="text-muted-foreground">Version now</dt>
-                    <dd className="font-mono text-[0.8125rem]">
-                      {shortHash(skill.sha256)} <span className="font-sans text-muted-foreground">· {bytes(skill.bytes)}</span>
-                    </dd>
-                  </>
-                )}
-              </dl>
-              {!w.loadWorkspaceInstructions && (
-                <Callout tone="amber" title="Workspace files are turned off">
-                  Turn on “Load instructions and skills from workspace files” in{" "}
-                  <Link className="underline underline-offset-2" to={`/settings/workspace/${w.id}/instructions`} onClick={onClose}>
-                    Workspace settings
-                  </Link>{" "}
-                  first, or edit the schedule to remove the skill.
-                </Callout>
-              )}
-              {!skill ? (
-                <Callout tone="rose" title="The skill file can't be read">
-                  Restore <span className="font-mono">{s.skillPath}</span> in the workspace, or edit the schedule to choose another skill.
-                </Callout>
-              ) : (
-                <>
-                  {skill.piFlagged && (
-                    <Callout tone="amber" title="Hidden text or comments found">
-                      <div className="mb-1">
-                        <PiBadge />
-                      </div>
-                      <ul className="list-disc space-y-0.5 pl-4">
-                        {skill.piReasons.map((r) => (
-                          <li key={r}>{r}</li>
-                        ))}
-                      </ul>
-                    </Callout>
-                  )}
-                  <Tabs value={tab} onValueChange={setTab}>
-                    <TabsList>
-                      <TabsTrigger value="preview">Preview</TabsTrigger>
-                      <TabsTrigger value="raw">File</TabsTrigger>
-                    </TabsList>
-                    <TabsContent value="preview">
-                      <div className="max-h-72 overflow-y-auto rounded-lg border bg-background px-4 py-3">
-                        <Markdown headingBase={4}>{skill.fullBodyMd || skill.bodyMd || skill.rawContent}</Markdown>
-                      </div>
-                    </TabsContent>
-                    <TabsContent value="raw">
-                      <pre
-                        tabIndex={0}
-                        aria-label={`Contents of ${s.skillPath}`}
-                        className="max-h-72 overflow-auto rounded-lg border bg-muted/50 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      >
-                        {skill.rawContent}
-                      </pre>
-                    </TabsContent>
-                  </Tabs>
-                </>
-              )}
-            </div>
-            <DialogFooter className="m-0 flex-wrap gap-2 border-t px-5 py-3">
-              <Button type="button" variant="outline" onClick={onClose}>
-                Cancel
-              </Button>
-              {skill && w.loadWorkspaceInstructions && (
-                <>
-                  <Button type="button" variant="outline" onClick={() => recover("live")}>
-                    {off ? "Use the latest file and turn on" : "Use the latest file"}
-                  </Button>
-                  <Button type="button" onClick={() => recover("repin")}>
-                    <ShieldCheckIcon /> {off ? "Trust this version and turn on" : "Trust this version"}
-                  </Button>
-                </>
-              )}
-            </DialogFooter>
-          </>
-        )}
-      </DialogContent>
-    </Dialog>
-  )
-}
-
 function Schedules({
   workspace: w,
   admin,
@@ -624,13 +359,6 @@ function Schedules({
 }) {
   const db = useDb()
   const [params, setParams] = useSearchParams()
-  const [reviewing, setReviewing] = React.useState<ID | null>(null)
-  const [previewing, setPreviewing] = React.useState<ID | null>(null)
-  const skills = React.useMemo(
-    () => discoverWorkspaceContext(db, w, null, { includeDisabledWorkspace: true }).skills.filter((s) => s.source === "workspace" && !!s.canonicalPath),
-    [db, w],
-  )
-  const skillOf = (s: Schedule | undefined) => (s?.skillPath ? (skills.find((x) => x.canonicalPath === s.skillPath) ?? null) : null)
   const schedules = db.schedules.filter((s) => s.workspaceId === w.id).sort((a, b) => a.name.localeCompare(b.name))
   const blocked = startBlocked(db, w)
   const logOf = schedules.find((s) => s.id === params.get("log") && s.checkKind !== "none")
@@ -644,8 +372,6 @@ function Schedules({
       },
       { replace: true },
     )
-  const review = schedules.find((s) => s.id === reviewing) ?? null
-  const preview = schedules.find((s) => s.id === previewing)
   return (
     <>
       <BlockedNotice block={blocked} title="Scheduled runs can't go ahead right now" className="mb-4">
@@ -685,17 +411,7 @@ function Schedules({
       ) : (
         <ul className="space-y-3">
           {schedules.map((s) => (
-            <ScheduleCard
-              key={s.id}
-              schedule={s}
-              workspace={w}
-              admin={admin}
-              skill={skillOf(s)}
-              onEdit={() => edit.open(s)}
-              onLog={() => showLog(s.id)}
-              onReviewSkill={() => setReviewing(s.id)}
-              onPreviewSkill={() => setPreviewing(s.id)}
-            />
+            <ScheduleCard key={s.id} schedule={s} workspace={w} admin={admin} onEdit={() => edit.open(s)} onLog={() => showLog(s.id)} />
           ))}
         </ul>
       )}
@@ -704,8 +420,6 @@ function Schedules({
       <FormDialog {...edit.dialog}>
         <ScheduleForm key={edit.item?.id ?? "new"} workspace={w} schedule={edit.item} onDone={edit.close} />
       </FormDialog>
-      <SkillReviewDialog schedule={review} workspace={w} skill={skillOf(review ?? undefined)} onClose={() => setReviewing(null)} />
-      <SkillPreviewSheet open={!!preview && !!skillOf(preview)} onOpenChange={(open) => !open && setPreviewing(null)} skill={skillOf(preview)} workspace={w} />
     </>
   )
 }

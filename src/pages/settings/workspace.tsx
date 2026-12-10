@@ -1086,7 +1086,7 @@ export function WorkspaceSection({ workspace: w, section }: { workspace: Workspa
         ) : (
           <MembersOnly
             title="Instructions & skills"
-            description="Shared instructions for this workspace, and loading instructions and skills from its files."
+            description="Shared instructions for every session in this workspace, and the AGENTS.md files and skills found in its files."
             what="instructions and skills"
           />
         )

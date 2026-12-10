@@ -1,8 +1,10 @@
-import { ChevronDownIcon, CpuIcon, KeyRoundIcon, MapIcon, ZapIcon } from "lucide-react"
+import { CheckIcon, ChevronDownIcon, CpuIcon, FolderGit2Icon, FolderIcon, KeyRoundIcon, MapIcon, ZapIcon } from "lucide-react"
+import * as React from "react"
 import { Link } from "react-router"
 
 import { ACCESS_NOTE, ResourceChecklist } from "@/components/sessions"
 import { Button } from "@/components/ui/button"
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -15,6 +17,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { workspaceModelPreset } from "@/lib/actions"
 import { LLM_ROLE_LABELS, LLM_ROLES } from "@/lib/llm"
 import { usableConnectors, usableCredentials } from "@/lib/perms"
+import { cwdLabel, validateCwd, workspaceFolders } from "@/lib/skills"
 import { useDb } from "@/lib/store"
 import type { ID, Workspace } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -158,6 +161,120 @@ export function ModelsChip({ workspace, canChange }: { workspace: Workspace; can
             {canChange ? "Change in workspace settings" : "See workspace AI model settings"}
           </Link>
         </div>
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+/**
+ * Where a new session works. The agent starts in this folder and loads its AGENTS.md and skills;
+ * it can still open any file in /workspace. Can't be changed once the session starts.
+ */
+export function FolderPicker({
+  workspace,
+  value,
+  onChange,
+  disabled,
+  showDetailsLink,
+}: {
+  workspace: Workspace
+  value: string
+  onChange: (cwd: string) => void
+  disabled?: boolean
+  /** Link to the page that shows which AGENTS.md files and skills the chosen folder brings in. */
+  showDetailsLink?: boolean
+}) {
+  const [open, setOpen] = React.useState(false)
+  const [query, setQuery] = React.useState("")
+  const folders = React.useMemo(() => workspaceFolders(workspace), [workspace])
+  const q = query
+    .trim()
+    .replace(/^\/workspace\/?/, "")
+    .replace(/^\/+/, "")
+    .toLowerCase()
+  const shown = q ? folders.filter((f) => f.path.toLowerCase().includes(q)) : folders
+  const typed = q ? validateCwd(workspace, query) : null
+  const custom = typed?.ok && typed.value && !folders.some((f) => f.path === typed.value) ? typed.value : null
+  // Long paths keep their end (the folder itself), e.g. "…/packages/api".
+  const label = !value ? "/workspace" : value.length > 24 ? `…${value.slice(-23)}` : value
+  const choose = (cwd: string) => {
+    onChange(cwd)
+    setOpen(false)
+    setQuery("")
+  }
+  return (
+    <Popover open={open} onOpenChange={(o) => (setOpen(o), o || setQuery(""))}>
+      <PopoverTrigger asChild>
+        <Button
+          variant="ghost"
+          disabled={disabled}
+          className={cn("max-w-48 rounded-full px-2.5 text-muted-foreground hover:text-foreground", value && "text-foreground")}
+          aria-label={`Working folder: ${cwdLabel(value)}`}
+          title={cwdLabel(value)}
+        >
+          <FolderIcon /> <span className="truncate font-mono text-[0.8125rem]">{label}</span> <ChevronDownIcon className="opacity-60" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="start" aria-labelledby="folder-picker-title" className="w-[min(22rem,calc(100vw-2rem))] p-0">
+        <div className="border-b px-3 py-2.5">
+          <p id="folder-picker-title" className="text-sm font-medium">
+            Working folder
+          </p>
+          <p className="text-xs text-muted-foreground">
+            The agent starts here and follows this folder's AGENTS.md and skills. It can still open files anywhere in /workspace.
+          </p>
+        </div>
+        <Command shouldFilter={false}>
+          <CommandInput value={query} onValueChange={setQuery} placeholder="Search or type a folder path…" aria-label="Search folders or type a path" />
+          <CommandList className="max-h-64">
+            <CommandEmpty className="px-3 py-4 text-center text-xs text-muted-foreground">
+              {typed && !typed.ok ? typed.error : "No folder matches. Type its path, e.g. packages/api."}
+            </CommandEmpty>
+            {!q && (
+              <CommandGroup>
+                <CommandItem value="/workspace" onSelect={() => choose("")}>
+                  <FolderIcon />
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-mono text-[0.8125rem]">/workspace</span>
+                    <span className="block text-xs text-muted-foreground">Everything. Best for work across several repositories.</span>
+                  </span>
+                  {value === "" && <CheckIcon className="text-foreground" />}
+                </CommandItem>
+              </CommandGroup>
+            )}
+            {(shown.length > 0 || custom) && (
+              <CommandGroup heading={q ? undefined : "Folders"}>
+                {custom && (
+                  <CommandItem value={`custom:${custom}`} onSelect={() => choose(custom)}>
+                    <FolderIcon />
+                    <span className="min-w-0 flex-1 truncate font-mono text-[0.8125rem]">{cwdLabel(custom)}</span>
+                    {value === custom && <CheckIcon className="text-foreground" />}
+                  </CommandItem>
+                )}
+                {shown.map((f) => (
+                  <CommandItem key={f.path} value={f.path} onSelect={() => choose(f.path)}>
+                    {f.git ? <FolderGit2Icon /> : <FolderIcon />}
+                    <span className="min-w-0 flex-1 truncate font-mono text-[0.8125rem]" title={cwdLabel(f.path)}>
+                      {f.path}
+                    </span>
+                    {f.git && <span className="text-[0.6875rem] text-muted-foreground">git</span>}
+                    {value === f.path && <CheckIcon className="text-foreground" />}
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            )}
+          </CommandList>
+        </Command>
+        {showDetailsLink && (
+          <div className="border-t px-3 py-2 text-xs">
+            <Link
+              to={`/w/${workspace.id}/instructions${value ? `?cwd=${encodeURIComponent(value)}` : ""}`}
+              className="text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            >
+              See the AGENTS.md files and skills {value ? `in ${cwdLabel(value)}` : "a session gets"} →
+            </Link>
+          </div>
+        )}
       </PopoverContent>
     </Popover>
   )

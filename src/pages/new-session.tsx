@@ -1,7 +1,7 @@
 import { Link, useNavigate, useParams } from "react-router"
 
 import { Composer, ComposerNote } from "@/components/chat/composer"
-import { EntrySelect, ModelsChip, ResourcePicker, type Entry } from "@/components/chat/pickers"
+import { EntrySelect, FolderPicker, ModelsChip, ResourcePicker, type Entry } from "@/components/chat/pickers"
 import { TopBar } from "@/components/layout/app-shell"
 import { BlockedNotice, envClashes } from "@/components/sessions"
 import { NeedsSetup } from "@/components/shared"
@@ -9,13 +9,14 @@ import { Button } from "@/components/ui/button"
 import { isMember, isSysAdmin, isWorkspaceAdmin, usableConnectors, usableCredentials } from "@/lib/perms"
 import { startBlocked, type Block } from "@/lib/sessions"
 import { createSession } from "@/lib/sim"
+import { effectiveCwd, workspaceFolders } from "@/lib/skills"
 import { diskUsedMb } from "@/lib/ssh"
 import { setDraft, useDb, useDraft, useMe } from "@/lib/store"
 import { toast } from "@/lib/toast"
 import type { Db, ID, Workspace } from "@/lib/types"
 import { WorkspaceUnavailable } from "@/pages/workspace"
 
-const BLANK: { entry: Entry; credentialIds: ID[]; mcpServerIds: ID[] } = { entry: "plan", credentialIds: [], mcpServerIds: [] }
+const BLANK: { entry: Entry; credentialIds: ID[]; mcpServerIds: ID[]; cwd?: string } = { entry: "plan", credentialIds: [], mcpServerIds: [], cwd: "" }
 
 function blockOf(db: Db, w: Workspace): Block | null {
   const block = startBlocked(db, w)
@@ -43,6 +44,8 @@ function NewSession() {
   const entry = setup.entry
   const credentialIds = setup.credentialIds.filter((id) => usableCredentials(db, w).some((c) => c.id === id))
   const mcpServerIds = setup.mcpServerIds.filter((id) => usableConnectors(db, w).some((m) => m.id === id))
+  const cwd = effectiveCwd(w, setup.cwd ?? "").cwd
+  const hasFolders = workspaceFolders(w).length > 0
 
   const blocked = blockOf(db, w)
   const direct = entry === "direct_execution"
@@ -75,28 +78,30 @@ function NewSession() {
             autoFocus
             disabled={!!blocked}
             describedBy="entry-note"
+            cwd={cwd}
             planModeHint={!direct}
-            onSwitchToExecute={() => setSetup({ ...setup, entry: "direct_execution" })}
-            switchToExecuteLabel="Start working instead"
             placeholder={
               direct ? "Describe the task. The agent starts working right away…" : "Describe the task. The agent will research it and propose a plan…"
             }
             toolbar={
               <>
                 <EntrySelect value={entry} onChange={(entry) => setSetup({ ...setup, entry })} disabled={!!blocked} />
+                {(hasFolders || cwd) && (
+                  <FolderPicker workspace={w} value={cwd} onChange={(cwd) => setSetup({ ...setup, cwd })} disabled={!!blocked} showDetailsLink />
+                )}
                 {direct && (
                   <ResourcePicker
                     workspace={w}
                     credentialIds={credentialIds}
                     mcpServerIds={mcpServerIds}
-                    onChange={(credentialIds, mcpServerIds) => setSetup({ entry, credentialIds, mcpServerIds })}
+                    onChange={(credentialIds, mcpServerIds) => setSetup({ ...setup, credentialIds, mcpServerIds })}
                     disabled={!!blocked}
                   />
                 )}
                 <ModelsChip workspace={w} canChange={isWorkspaceAdmin(db, me, w) || isSysAdmin(me)} />
               </>
             }
-            onSubmit={(text, attachmentIds, skillInvocations) => {
+            onSubmit={(text, attachmentIds) => {
               if (clash) {
                 toast.error("Two of the selected credentials set the same variable. Untick one of them.")
                 return false
@@ -106,7 +111,7 @@ function NewSession() {
                 entry,
                 text,
                 attachmentIds,
-                skillInvocations,
+                cwd,
                 credentialIds: direct ? credentialIds : [],
                 mcpServerIds: direct ? mcpServerIds : [],
               })

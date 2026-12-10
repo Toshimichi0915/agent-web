@@ -1,12 +1,12 @@
-import { EyeIcon, RefreshCwIcon } from "lucide-react"
+import { AlertTriangleIcon, ChevronDownIcon, SparklesIcon } from "lucide-react"
 import * as React from "react"
 
 import { DialogForm, FieldBlock, RadioCards } from "@/components/editors"
 import { envClashes, ModeBadge, ResourceChecklist } from "@/components/sessions"
 import { Callout } from "@/components/shared"
-import { SkillPreviewSheet } from "@/components/skills"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
@@ -34,7 +34,7 @@ import {
   whole,
   type Repeat,
 } from "@/lib/rrule"
-import { discoverWorkspaceContext, shortHash } from "@/lib/skills"
+import { discoverWorkspaceContext, parseLeadingSlashes, skillLocation } from "@/lib/skills"
 import { confirm, useDb } from "@/lib/store"
 import { toast } from "@/lib/toast"
 import type { CheckConfig, CheckKind, Credential, Db, ID, RetriggerPolicy, Schedule, ScheduleMode, ScheduleSpec, Workspace } from "@/lib/types"
@@ -71,8 +71,6 @@ type Form = {
   cooldownMin: string
   retriggerPolicy: RetriggerPolicy
   maxTriggersPerDay: string
-  skillPath: string
-  skillSha256: string | null
 }
 
 const PRESETS: [Repeat["preset"], string][] = [
@@ -140,8 +138,6 @@ function initial(schedule: Schedule | null): Form {
     cooldownMin: String(schedule?.cooldownMin ?? 15),
     retriggerPolicy: schedule?.retriggerPolicy ?? "cooldown",
     maxTriggersPerDay: String(schedule?.maxTriggersPerDay ?? 20),
-    skillPath: schedule?.skillPath ?? "",
-    skillSha256: schedule?.skillSha256 ?? null,
   } satisfies Partial<Form>
   if (!schedule)
     return {
@@ -704,93 +700,6 @@ function RepeatFields({
   )
 }
 
-const SKILL_VERSIONS = [
-  ["pinned", "Trust this exact version", "Recommended. Skips the extra safety review of the skill, and the schedule turns itself off if the file changes."],
-  ["live", "Always use the latest file", "Picks up edits by itself, but each run treats the skill like any other workspace file."],
-] as const
-
-function SkillField({ f, set, workspace }: { f: Form; set: (patch: Partial<Form>) => void; workspace: Workspace }) {
-  const db = useDb()
-  const [preview, setPreview] = React.useState(false)
-  const skills = React.useMemo(
-    () => discoverWorkspaceContext(db, workspace, null, { includeDisabledWorkspace: true }).skills.filter((s) => s.source === "workspace" && !!s.canonicalPath),
-    [db, workspace],
-  )
-  const skill = f.skillPath ? (skills.find((s) => s.canonicalPath === f.skillPath) ?? null) : null
-  const changed = !!skill && !!f.skillSha256 && skill.sha256 !== f.skillSha256
-  const choose = (path: string) => set({ skillPath: path, skillSha256: skills.find((s) => s.canonicalPath === path)?.sha256 ?? null })
-  return (
-    <div className="space-y-3">
-      <FieldBlock
-        label="Workspace skill (optional)"
-        htmlFor="schedule-skill"
-        hint="Each run also follows a skill from this workspace's files. Personal skills can't be used by schedules."
-      >
-        <div className="flex flex-wrap items-center gap-2">
-          <NativeSelect id="schedule-skill" className="min-w-0 flex-1" value={f.skillPath} onChange={(e) => choose(e.target.value)}>
-            <NativeSelectOption value="">No skill</NativeSelectOption>
-            {f.skillPath && !skill && <NativeSelectOption value={f.skillPath}>{f.skillPath} (can't be read)</NativeSelectOption>}
-            {skills.map((s) => (
-              <NativeSelectOption key={s.canonicalPath} value={s.canonicalPath!}>
-                {s.userInvocable ? `/${s.handle}` : s.name} · {s.canonicalPath}
-              </NativeSelectOption>
-            ))}
-          </NativeSelect>
-          {skill && (
-            <Button type="button" variant="outline" size="sm" onClick={() => setPreview(true)}>
-              <EyeIcon /> Preview
-            </Button>
-          )}
-        </div>
-      </FieldBlock>
-      {f.skillPath && !workspace.loadWorkspaceInstructions && (
-        <Callout tone="amber" title="Workspace files are turned off">
-          Runs can't use a workspace skill while “Load instructions and skills from workspace files” is off. Choose No skill, or turn it back on in Workspace
-          settings.
-        </Callout>
-      )}
-      {f.skillPath && !skill && (
-        <Callout tone="amber" title="The skill file can't be read">
-          <span className="font-mono">{f.skillPath}</span> is missing or can't be read. Choose another skill, or No skill.
-        </Callout>
-      )}
-      {skill && (
-        <div className="space-y-1.5">
-          <Label id="schedule-skill-version-label">Skill version</Label>
-          <RadioCards
-            idPrefix="schedule-skill-version"
-            aria-labelledby="schedule-skill-version-label"
-            value={f.skillSha256 ? "pinned" : "live"}
-            onChange={(v) => set({ skillSha256: v === "pinned" ? skill.sha256 : null })}
-            options={SKILL_VERSIONS}
-            className="grid gap-2 sm:grid-cols-2"
-          />
-          {f.skillSha256 && !changed && (
-            <p className="text-xs text-muted-foreground">
-              Trusted version <span className="font-mono">{shortHash(f.skillSha256)}</span>.
-            </p>
-          )}
-          {changed && (
-            <Callout
-              tone="amber"
-              title="The skill file changed"
-              action={
-                <Button type="button" size="sm" variant="outline" onClick={() => set({ skillSha256: skill.sha256 })}>
-                  <RefreshCwIcon /> Trust {shortHash(skill.sha256)}
-                </Button>
-              }
-            >
-              This schedule trusts version <span className="font-mono">{shortHash(f.skillSha256!)}</span>, but the file is now{" "}
-              <span className="font-mono">{shortHash(skill.sha256)}</span>. Preview it before you trust the new version.
-            </Callout>
-          )}
-        </div>
-      )}
-      <SkillPreviewSheet open={preview} onOpenChange={setPreview} skill={skill} workspace={workspace} />
-    </div>
-  )
-}
-
 export function ScheduleForm({ workspace, schedule, onDone }: { workspace: Workspace; schedule: Schedule | null; onDone: () => void }) {
   const db = useDb()
   const [f, setF] = React.useState(() => initial(schedule))
@@ -812,6 +721,15 @@ export function ScheduleForm({ workspace, schedule, onDone }: { workspace: Works
   const gone = execution ? unavailableAccess(db, workspace, f.credentialIds, f.mcpServerIds) : []
   const promptBytes = bytes(f.prompt)
   const promptSize = `${promptBytes < 1024 ? "Under 1" : (promptBytes / 1024).toFixed(1)} KB of 32 KB`
+  // Scheduled runs don't run /skills, so a prompt names the skill's file instead (runs always work in /workspace).
+  const skills = React.useMemo(
+    () =>
+      discoverWorkspaceContext(db, workspace, null, { cwd: "" }).skills.filter(
+        (sk) => sk.source === "workspace" && sk.path && !(sk.disableModelInvocation && !sk.userInvocable), // leave out skills that are turned off
+      ),
+    [db, workspace],
+  )
+  const addSkillLine = (path: string) => set({ prompt: `${f.prompt.trimEnd()}${f.prompt.trim() ? "\n" : ""}Follow /workspace/${path}.` })
   const promptProblem = promptBytes > 32 * 1024 ? `${promptSize}. Shorten it.` : null
   const runtimeProblem = script || whole(f.maxRuntimeMin, 1, MAX_RUNTIME) ? null : `Type a whole number of minutes from 1 to ${MAX_RUNTIME}.`
   const clash = execution && envClashes(credentials.filter((c) => f.credentialIds.includes(c.id))).length > 0
@@ -836,8 +754,6 @@ export function ScheduleForm({ workspace, schedule, onDone }: { workspace: Works
       ...spec,
       maxRuntimeMin: whole(f.maxRuntimeMin, 1, MAX_RUNTIME) ? Number(f.maxRuntimeMin) : 30,
       enabled: f.enabled,
-      skillPath: script ? null : f.skillPath || null,
-      skillSha256: script || !f.skillPath ? null : f.skillSha256,
       ...checkFields(f),
     }
     const switching = !!schedule && script && schedule.mode !== "script"
@@ -913,24 +829,53 @@ export function ScheduleForm({ workspace, schedule, onDone }: { workspace: Works
         <RadioCards idPrefix="schedule-mode" aria-labelledby="schedule-mode-label" value={f.mode} onChange={(mode) => set({ mode })} options={modes} />
       </div>
       {!script && (
-        <FieldBlock
-          label="What each run should do"
-          htmlFor="schedule-prompt"
-          hint={`Write it so the agent can finish without asking anything.${check ? " Each run is also shown what the check found." : ""} ${promptSize}.`}
-          error={promptProblem}
-        >
-          <Textarea
-            id="schedule-prompt"
-            value={f.prompt}
-            onChange={(e) => set({ prompt: e.target.value })}
-            rows={5}
-            placeholder={
-              check ? "Find out why the check failed and fix it." : "Check for outdated dependencies and write a summary to reports/dependencies.md."
-            }
-          />
-        </FieldBlock>
+        <div className="space-y-2">
+          <FieldBlock
+            label="What each run should do"
+            htmlFor="schedule-prompt"
+            hint={`Write it so the agent can finish without asking anything.${check ? " Each run is also shown what the check found." : ""} To use a skill, name its SKILL.md file; typing /name doesn't run it here. ${promptSize}.`}
+            error={promptProblem}
+          >
+            <Textarea
+              id="schedule-prompt"
+              value={f.prompt}
+              onChange={(e) => set({ prompt: e.target.value })}
+              rows={5}
+              placeholder={
+                check ? "Find out why the check failed and fix it." : "Check for outdated dependencies and write a summary to reports/dependencies.md."
+              }
+            />
+          </FieldBlock>
+          {parseLeadingSlashes(f.prompt).tokens.length > 0 && (
+            <p className="flex items-start gap-1.5 text-xs text-amber-800 dark:text-amber-300" role="status">
+              <AlertTriangleIcon className="mt-px size-3.5 shrink-0" aria-hidden />
+              <span>
+                Scheduled runs don&apos;t run /skills, so this is sent as plain text. {skills.length ? "Use a skill below to name its file instead." : ""}
+              </span>
+            </p>
+          )}
+          {skills.length > 0 && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button type="button" variant="outline" size="sm" className="self-start">
+                  <SparklesIcon /> Use a skill <ChevronDownIcon className="opacity-60" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="max-h-72 w-80 overflow-y-auto">
+                <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">Adds a line asking each run to follow the skill</DropdownMenuLabel>
+                {skills.map((sk) => (
+                  <DropdownMenuItem key={sk.key} onSelect={() => addSkillLine(sk.path!)} className="flex-col items-start gap-0">
+                    <span className="font-mono text-[0.8125rem]">
+                      {sk.name} <span className="font-sans text-xs text-muted-foreground">{skillLocation(sk)}</span>
+                    </span>
+                    {sk.description && <span className="line-clamp-2 text-xs text-muted-foreground">{sk.description}</span>}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+        </div>
       )}
-      {!script && <SkillField f={f} set={set} workspace={workspace} />}
       {execution && (
         <div>
           <p className="mb-2 text-sm font-medium">Access for each run</p>
@@ -1023,7 +968,6 @@ const MODE_NAME = { plan: "Plan", execution: "Execution", script: "Notify only" 
 
 /** Read-only summary of a proposed schedule with an editable prompt, as the approval card shows it. */
 export function ScheduleFields({
-  workspaceId,
   value,
   onChange,
   idPrefix,
@@ -1037,7 +981,6 @@ export function ScheduleFields({
   readOnly?: boolean
 }) {
   const db = useDb()
-  const w = db.workspaces.find((x) => x.id === workspaceId)
   const s = value
   const script = s.mode === "script"
   const names = (credentialIds: ID[], mcpServerIds: ID[], none: string) =>
@@ -1086,16 +1029,6 @@ export function ScheduleFields({
             <dd>{s.maxRuntimeMin} minutes per run</dd>
             <dt className="text-muted-foreground">Access</dt>
             <dd>{names(s.credentialIds, s.mcpServerIds, "No credentials or connectors")}</dd>
-          </>
-        )}
-        {s.skillPath && (
-          <>
-            <dt className="text-muted-foreground">Skill</dt>
-            <dd className="break-words">
-              <span className="font-mono text-[0.8125rem]">{s.skillPath}</span>
-              <span className="text-muted-foreground"> · {s.skillSha256 ? `trusted version ${shortHash(s.skillSha256)}` : "always the latest file"}</span>
-              {w && !w.loadWorkspaceInstructions && <span className="block text-xs text-amber-800 dark:text-amber-300">Workspace files are turned off.</span>}
-            </dd>
           </>
         )}
       </dl>

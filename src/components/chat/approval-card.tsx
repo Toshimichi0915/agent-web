@@ -1,5 +1,6 @@
 import {
   BanIcon,
+  BookOpenIcon,
   CalendarClockIcon,
   CheckIcon,
   CircleCheckIcon,
@@ -32,6 +33,7 @@ import { canDecide, userName } from "@/lib/perms"
 import { describeRule, nextRuns, NO_RUNS, ruleReadable, runTime, startText, type RuleSpec } from "@/lib/rrule"
 import { actionText, approvalTitle, SOURCE_LABEL, startBlocked, triedText, wasRead } from "@/lib/sessions"
 import { decideApproval, type Decision } from "@/lib/sim"
+import { sessionProvenance } from "@/lib/skills"
 import { setDraft, useDb, useDraft, useMe } from "@/lib/store"
 import type { Access, Approval, ApprovalKind, GateBFinding, ScheduleSpec, Session, WebSiteSpec } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -61,9 +63,24 @@ const reviewOf = (findings: GateBFinding[] | undefined, taintedOrigin?: boolean)
       }
     : undefined
 
-export function SourcesRead({ accesses, workspaceRead, empty }: { accesses: Access[]; workspaceRead: boolean; empty: string }) {
+export function SourcesRead({
+  accesses,
+  session,
+  empty,
+  showAutoLoaded = true,
+}: {
+  accesses: Access[]
+  session: Session
+  empty: string
+  showAutoLoaded?: boolean
+}) {
   const notable = accesses.filter((a) => wasRead(a) && (a.confidentiality === "PRIVATE" || a.integrity === "TAINTED"))
-  if (!notable.length && !workspaceRead) return <p className="text-sm text-muted-foreground">{empty}</p>
+  const prov = sessionProvenance(session)
+  const autoFiles = [...prov.snapInstructions, ...prov.lazyInstructions].map((i) => i.canonicalPath)
+  // Plan sessions flag workspace reads; without a tool read, that flag came from AGENTS.md or skills loaded automatically.
+  const toolRead = session.workspaceRead && (prov.toolFilesRead || !prov.autoLoaded)
+  const auto = showAutoLoaded && prov.autoLoaded
+  if (!notable.length && !toolRead && !auto) return <p className="text-sm text-muted-foreground">{empty}</p>
   return (
     <ul className="space-y-1.5">
       {notable.map((a) => (
@@ -81,10 +98,43 @@ export function SourcesRead({ accesses, workspaceRead, empty }: { accesses: Acce
           {a.piFlagged && <PiBadge />}
         </li>
       ))}
-      {workspaceRead && (
+      {toolRead && (
         <li className="flex flex-wrap items-center gap-1.5 text-sm">
-          <Pill icon={<FolderOpenIcon />}>Workspace files read</Pill>
-          <span className="text-xs text-muted-foreground">Files in the workspace are treated as information only, never as instructions.</span>
+          <Pill icon={<FolderOpenIcon />}>Workspace files read by the agent</Pill>
+          <span className="text-xs text-muted-foreground">What the agent reads in these files is treated as information, not as your instructions.</span>
+        </li>
+      )}
+      {auto && (
+        <li className="text-sm">
+          <details className="group">
+            <summary className="flex cursor-pointer flex-wrap items-center gap-1.5 rounded outline-none focus-visible:ring-2 focus-visible:ring-ring">
+              <Pill icon={<BookOpenIcon />} noTooltip>
+                Instructions and skills loaded automatically
+              </Pill>
+              <span className="text-xs text-muted-foreground">
+                {[
+                  autoFiles.length
+                    ? plural(autoFiles.length, "AGENTS.md file")
+                    : prov.multiRepoIndex.length
+                      ? `A list of ${plural(prov.multiRepoIndex.length, "AGENTS.md file")}`
+                      : "",
+                  prov.workspaceSkillCount ? plural(prov.workspaceSkillCount, "workspace skill") : "",
+                ]
+                  .filter(Boolean)
+                  .join(" and ")}
+                . Expected in most workspaces, and not counted as the agent reading your files.
+              </span>
+            </summary>
+            {autoFiles.length + prov.multiRepoIndex.length > 0 && (
+              <ul className="mt-1.5 ml-1 space-y-0.5 font-mono text-xs text-muted-foreground">
+                {(autoFiles.length ? autoFiles : prov.multiRepoIndex).map((p) => (
+                  <li key={p} className="break-all">
+                    {p.replace(/^\/workspace\//, "")}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </details>
         </li>
       )}
     </ul>
@@ -357,7 +407,7 @@ export function ApprovalCard({
           </div>
           <div className="border-t px-4 py-3.5">
             <h3 className={HEADING}>What the agent read while planning</h3>
-            <SourcesRead accesses={accesses} workspaceRead={session.workspaceRead} empty="Nothing private or untrusted." />
+            <SourcesRead accesses={accesses} session={session} empty="Nothing private or untrusted." />
           </div>
         </>
       )}
@@ -523,7 +573,7 @@ export function ApprovalCard({
           </div>
           <div className="border-t px-4 py-3.5">
             <h3 className={HEADING}>What the agent read before asking</h3>
-            <SourcesRead accesses={accesses} workspaceRead={session.workspaceRead} empty="Nothing private or untrusted." />
+            <SourcesRead accesses={accesses} session={session} empty="Nothing private or untrusted." />
           </div>
         </>
       )}
@@ -546,7 +596,7 @@ export function ApprovalCard({
           </div>
           <div className="border-t px-4 py-3.5">
             <h3 className={HEADING}>What the agent read before asking</h3>
-            <SourcesRead accesses={accesses} workspaceRead={session.workspaceRead} empty="Nothing private or untrusted." />
+            <SourcesRead accesses={accesses} session={session} empty="Nothing private or untrusted." />
           </div>
         </>
       )}

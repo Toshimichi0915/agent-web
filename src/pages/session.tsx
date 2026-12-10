@@ -4,7 +4,6 @@ import {
   CalendarClockIcon,
   CircleCheckIcon,
   CoinsIcon,
-  EyeIcon,
   FileTextIcon,
   FolderOpenIcon,
   HistoryIcon,
@@ -14,13 +13,13 @@ import {
   PencilIcon,
   PlayIcon,
   PlusIcon,
-  RefreshCwIcon,
   ScissorsIcon,
   SparklesIcon,
   SquarePenIcon,
   TimerIcon,
   TriangleAlertIcon,
   Undo2Icon,
+  UserIcon,
   XIcon,
 } from "lucide-react"
 import * as React from "react"
@@ -29,6 +28,7 @@ import { Link, useParams } from "react-router"
 import { SourcesRead } from "@/components/chat/approval-card"
 import { Composer, ComposerNote, PendingMessageList, type ComposerHandle } from "@/components/chat/composer"
 import { Markdown } from "@/components/chat/markdown"
+import { useSlashSkills } from "@/components/chat/slash-skills"
 import { Transcript } from "@/components/chat/transcript"
 import { DialogForm, FieldBlock, FormDialog } from "@/components/editors"
 import { TopBar } from "@/components/layout/app-shell"
@@ -46,8 +46,7 @@ import {
   StatusBadge,
   useFollowUp,
 } from "@/components/sessions"
-import { Callout, EmptyState, IconBtn, PiBadge, Pill, RowButton, RowMenu, toastResult, UnavailableMenuItem } from "@/components/shared"
-import { SkillPreviewSheet, SkillTrustBadge } from "@/components/skills"
+import { Callout, EmptyState, Pill, RowButton, RowMenu, toastResult, UnavailableMenuItem } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
@@ -79,14 +78,13 @@ import {
   enterExecution,
   extendSession,
   interruptTurn,
-  reloadSessionContext,
   rollbackToPlan,
   sendMessage,
   setSessionTimeLimit,
   startQueued,
   takePendingMessage,
 } from "@/lib/sim"
-import { detectSessionDrift, discoverWorkspaceContext, MAX_SKILLS_PER_TURN, sessionProvenance, workspaceFileUrl } from "@/lib/skills"
+import { cwdLabel, effectiveCwd, sessionProvenance, workspaceFileUrl } from "@/lib/skills"
 import { confirm, useDb, useMe } from "@/lib/store"
 import { toast } from "@/lib/toast"
 import {
@@ -98,7 +96,6 @@ import {
   type PendingMessage,
   type Session,
   type SessionEvent,
-  type SkillInvocationInput,
   type Workspace,
 } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -106,55 +103,53 @@ import { WorkspaceUnavailable } from "@/pages/workspace"
 
 type Detail = { session: Session; events: SessionEvent[]; approvals: Approval[]; accesses: Access[]; pendingMessages: PendingMessage[] }
 type Failure = { ok: false; error: string }
-type Drift = { drifted: boolean; reasons: string[] }
 
 type DialogKind = "rename" | "execute" | "access" | "budget" | "time"
 
 function EnterExecutionForm({ session, workspace, onDone }: { session: Session; workspace: Workspace; onDone: () => void }) {
   const db = useDb()
-  const me = useMe()
   const [text, setText] = React.useState("")
   const [credentialIds, setCredentialIds] = React.useState<ID[]>([])
   const [mcpServerIds, setMcpServerIds] = React.useState<ID[]>([])
-  const [selectedKeys, setSelectedKeys] = React.useState<string[]>([])
-  const [previewKey, setPreviewKey] = React.useState<string | null>(null)
+  const area = React.useRef<HTMLTextAreaElement>(null)
   const credentials = usableCredentials(db, workspace)
-  const skills = React.useMemo(
-    () => discoverWorkspaceContext(db, workspace, me, { session }).skills.filter((s) => s.userInvocable && (s.scopeKind !== "nested" || !!s.sessionTouched)),
-    [db, workspace, me, session],
-  )
-  const previewSkill = previewKey ? (skills.find((s) => s.key === previewKey) ?? null) : null
-  const toggleSkill = (key: string) => {
-    if (selectedKeys.includes(key)) return setSelectedKeys(selectedKeys.filter((k) => k !== key))
-    if (selectedKeys.length >= MAX_SKILLS_PER_TURN) return void toast.error(`You can pick up to ${MAX_SKILLS_PER_TURN} skills at once.`)
-    setSelectedKeys([...selectedKeys, key])
-  }
-  const save = () => {
-    const trimmed = text.trim()
-    const picked = selectedKeys.flatMap((k) => skills.filter((s) => s.key === k))
-    const invocations: SkillInvocationInput[] = picked.map((s) =>
-      s.source === "personal"
-        ? { source: "personal", id: s.id!, args: picked.length === 1 ? trimmed : "" }
-        : { source: "workspace", path: s.path!, args: picked.length === 1 ? trimmed : "" },
-    )
-    return enterExecution(session.id, credentialIds, mcpServerIds, trimmed, invocations)
-  }
+  const slash = useSlashSkills({ workspace, cwd: session.cwd, text, setText, area, placement: "below" })
   return (
     <DialogForm
       title="Start working without a plan"
       description="The agent switches to Execution mode now: it can change files and use the internet. This is offered because the session hasn't read anything private or untrusted. The agent keeps the conversation so far, but can no longer read your team's data sources."
       submitLabel="Switch to Execution"
-      canSubmit={!envClashes(credentials.filter((c) => credentialIds.includes(c.id))).length}
-      save={save}
+      canSubmit={!envClashes(credentials.filter((c) => credentialIds.includes(c.id))).length && !slash.blockingError}
+      save={() => enterExecution(session.id, credentialIds, mcpServerIds, text)}
       onSaved={() => {
         toast.success("Switched to Execution mode")
         onDone()
       }}
       onCancel={onDone}
     >
-      <FieldBlock label="First instruction (optional)" htmlFor="exec-text" hint="Leave empty to switch modes and type your instruction afterwards.">
-        <Textarea id="exec-text" value={text} onChange={(e) => setText(e.target.value)} rows={3} placeholder="Go ahead and make the change we discussed." />
-      </FieldBlock>
+      <div className="relative">
+        <FieldBlock
+          label="First instruction (optional)"
+          htmlFor="exec-text"
+          hint="Leave empty to switch modes and type your instruction afterwards. Start with / to run a skill."
+        >
+          <Textarea
+            ref={area}
+            id="exec-text"
+            {...slash.textareaProps}
+            value={text}
+            onChange={(e) => {
+              setText(e.target.value)
+              slash.syncCaret()
+            }}
+            onKeyDown={(e) => void slash.onKeyDown(e)}
+            rows={3}
+            placeholder="Go ahead and make the change we discussed."
+          />
+        </FieldBlock>
+        {slash.list}
+        {slash.line && <div className="-mx-4 mt-1">{slash.line}</div>}
+      </div>
       <div>
         <p className="mb-0.5 text-sm font-medium">Access for this session</p>
         <p className="mb-2 text-xs text-muted-foreground">{ACCESS_NOTE}</p>
@@ -166,31 +161,7 @@ function EnterExecutionForm({ session, workspace, onDone }: { session: Session; 
           onChange={(c, m) => (setCredentialIds(c), setMcpServerIds(m))}
         />
       </div>
-      {skills.length > 0 && (
-        <FieldBlock label="Run skills (optional)" hint={`Pick up to ${MAX_SKILLS_PER_TURN} skills to run as soon as the agent switches.`}>
-          <ul className="max-h-40 space-y-0.5 overflow-y-auto rounded-lg border p-1.5">
-            {skills.map((sk) => (
-              <li key={sk.key} className="flex items-start gap-2 rounded-md px-1.5 py-1 text-sm hover:bg-muted">
-                <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
-                  <Checkbox className="mt-0.5" checked={selectedKeys.includes(sk.key)} onCheckedChange={() => toggleSkill(sk.key)} />
-                  <span className="min-w-0 flex-1">
-                    <span className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono text-xs font-medium">/{sk.handle}</span>
-                      {sk.trustStatus !== "unpinned" && <SkillTrustBadge status={sk.trustStatus} compact noTooltip />}
-                      {sk.piFlagged && <PiBadge noTooltip />}
-                    </span>
-                    {sk.description && <span className="block truncate text-xs text-muted-foreground">{sk.description}</span>}
-                  </span>
-                </label>
-                <IconBtn label={`Preview /${sk.handle}`} size="icon-sm" className="shrink-0" onClick={() => setPreviewKey(sk.key)}>
-                  <EyeIcon />
-                </IconBtn>
-              </li>
-            ))}
-          </ul>
-        </FieldBlock>
-      )}
-      <SkillPreviewSheet open={!!previewSkill} onOpenChange={(o) => !o && setPreviewKey(null)} skill={previewSkill} workspace={workspace} />
+      {slash.sheet}
     </DialogForm>
   )
 }
@@ -544,7 +515,7 @@ function DetailsBlock({ title, children }: { title: string; children: React.Reac
   )
 }
 
-function SessionDetails({ detail, workspace, drift, onAddBudget }: { detail: Detail; workspace: Workspace; drift: Drift; onAddBudget: (() => void) | null }) {
+function SessionDetails({ detail, workspace, onAddBudget }: { detail: Detail; workspace: Workspace; onAddBudget: (() => void) | null }) {
   const db = useDb()
   const s = detail.session
   const schedule = db.schedules.find((x) => x.id === s.scheduleId)
@@ -564,6 +535,13 @@ function SessionDetails({ detail, workspace, drift, onAddBudget }: { detail: Det
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
           <dt className="text-muted-foreground">Workspace</dt>
           <dd>{workspace.name}</dd>
+          <dt className="text-muted-foreground">Working folder</dt>
+          <dd className="text-[0.8125rem] break-all">
+            <span className="font-mono">{cwdLabel(s.cwd)}</span>
+            {s.cwd && effectiveCwd(workspace, s.cwd).missing && (
+              <span className="text-amber-800 dark:text-amber-300"> (deleted, so the agent works in /workspace)</span>
+            )}
+          </dd>
           <dt className="text-muted-foreground">Started by</dt>
           <dd>{s.isScheduled ? `Schedule${schedule ? ` “${schedule.name}”` : ""}` : s.initiatorUserId ? userName(db, s.initiatorUserId) : "A chat message"}</dd>
           {!s.isScheduled && s.currentActorUserId && s.currentActorUserId !== s.initiatorUserId && (
@@ -623,9 +601,9 @@ function SessionDetails({ detail, workspace, drift, onAddBudget }: { detail: Det
           </ul>
         )}
       </DetailsBlock>
-      <InstructionsBlock session={s} workspace={workspace} drift={drift} />
+      <InstructionsBlock session={s} workspace={workspace} />
       <DetailsBlock title="Private or untrusted content read">
-        <SourcesRead accesses={detail.accesses} workspaceRead={s.workspaceRead} empty="Nothing so far." />
+        <SourcesRead accesses={detail.accesses} session={s} empty="Nothing so far." showAutoLoaded={false} />
       </DetailsBlock>
       {s.schedulePrompt && (
         <DetailsBlock title="What this run was told to do">
@@ -641,22 +619,26 @@ function SessionDetails({ detail, workspace, drift, onAddBudget }: { detail: Det
   )
 }
 
-function InstructionsBlock({ session: s, workspace: w, drift }: { session: Session; workspace: Workspace; drift: Drift }) {
+function InstructionsBlock({ session: s, workspace: w }: { session: Session; workspace: Workspace }) {
   const db = useDb()
   const me = useMe()
-  const canReload = s.status === "waiting" && !s.isScheduled
-  const prov = React.useMemo(() => sessionProvenance(db, w, s), [db, w, s])
+  const prov = React.useMemo(() => sessionProvenance(s), [s])
   const snapActorId = prov.snapshot?.payload.actorUserId ?? null
   const otherActor = snapActorId && snapActorId !== me.id ? userName(db, snapActorId) : null
-  const toolFilesRead = prov.toolFilesRead || (!prov.hasAutoLoadedWorkspace && s.workspaceRead)
+  const agentsFiles = [
+    ...prov.snapInstructions.map((i) => ({ ...i, when: "start" as const })),
+    ...prov.lazyInstructions.map((i) => ({ ...i, when: "later" as const })),
+  ]
+  // Working in /workspace with different AGENTS.md files per top-level folder: the agent starts with a list of them.
+  const listed = prov.multiRepoIndex.map((p) => p.replace(/^\/workspace\//, ""))
+  const readPaths = new Set(agentsFiles.map((i) => i.canonicalPath))
+  const otherFiles = agentsFiles.filter((i) => !listed.includes(i.canonicalPath))
   return (
     <DetailsBlock title="Instructions and skills">
       <div className="space-y-2.5 text-sm">
         {!prov.snapshot ? (
           <p className="text-xs text-muted-foreground">
-            {isTerminal(s)
-              ? "No instructions or skills were recorded for this session."
-              : "Instructions and skills will load automatically on your next message."}
+            {isTerminal(s) ? "No instructions or skills were recorded for this session." : "Instructions and skills are added with your next message."}
           </p>
         ) : (
           <>
@@ -665,34 +647,55 @@ function InstructionsBlock({ session: s, workspace: w, drift }: { session: Sessi
               <dd>{prov.userCustomInstructions.trim() ? "Included" : "None"}</dd>
               <dt className="text-muted-foreground">Workspace instructions</dt>
               <dd>{prov.workspaceCustomInstructions.trim() ? "Included" : "None"}</dd>
-              <dt className="text-muted-foreground">Workspace files</dt>
+              <dt className="text-muted-foreground">AGENTS.md files</dt>
               <dd>
-                {!w.loadWorkspaceInstructions
-                  ? "Turned off"
-                  : prov.snapInstructions.length + prov.lazyInstructions.length > 0
-                    ? `${prov.snapInstructions.length + prov.lazyInstructions.length} loaded`
-                    : prov.multiRepoIndex.length > 0
-                      ? `${prov.multiRepoIndex.length} on demand`
-                      : "None found"}
+                {listed.length > 0
+                  ? `${listed.length} listed · ${agentsFiles.length} read so far`
+                  : agentsFiles.length > 0
+                    ? `${agentsFiles.length} read`
+                    : "None found"}
               </dd>
-              <dt className="text-muted-foreground">Skills available</dt>
+              <dt className="text-muted-foreground">Skills the agent can use</dt>
               <dd>
-                {prov.personalSkillCount} personal · {prov.workspaceSkillCount} workspace
+                {prov.personalSkillCount} personal · {prov.workspaceSkillCount} from the workspace
               </dd>
             </dl>
+            {listed.length > 0 && (
+              <div>
+                <p className="mb-1 text-xs text-muted-foreground">
+                  The top-level folders have different AGENTS.md files. The agent got this list and reads each one the first time it opens a file in that
+                  folder:
+                </p>
+                <ul className="space-y-1">
+                  {listed.map((p) => (
+                    <li key={p} className="flex items-center gap-1.5 text-xs">
+                      <FileTextIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
+                      <Link
+                        to={workspaceFileUrl(w.id, p)}
+                        className="min-w-0 truncate font-mono text-muted-foreground hover:text-foreground hover:underline"
+                        title={p}
+                      >
+                        {p}
+                      </Link>
+                      <span className="shrink-0 text-[0.6875rem] text-muted-foreground">{readPaths.has(p) ? "read" : "not read yet"}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {otherActor && (
               <p className="text-xs text-muted-foreground">
-                Personal instructions and skills shown are from {otherActor}&apos;s last turn; sending a message switches to yours.
+                The personal instructions and skills are {otherActor}&apos;s, from their last message. Sending a message switches to yours.
               </p>
             )}
           </>
         )}
 
-        {w.loadWorkspaceInstructions && (prov.snapInstructions.length > 0 || prov.lazyInstructions.length > 0) && (
+        {otherFiles.length > 0 && (
           <ul className="space-y-1">
-            {prov.snapInstructions.map((ins) => (
-              <li key={ins.canonicalPath} className="flex items-center gap-1.5 text-xs">
-                <FileTextIcon className="size-3 shrink-0 text-muted-foreground" />
+            {otherFiles.map((ins) => (
+              <li key={`${ins.canonicalPath}:${ins.sha256}`} className="flex items-center gap-1.5 text-xs">
+                <FileTextIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
                 <Link
                   to={workspaceFileUrl(w.id, ins.canonicalPath)}
                   className="min-w-0 truncate font-mono text-muted-foreground hover:text-foreground hover:underline"
@@ -700,50 +703,31 @@ function InstructionsBlock({ session: s, workspace: w, drift }: { session: Sessi
                 >
                   {ins.canonicalPath}
                 </Link>
-                {ins.piFlagged && <PiBadge />}
-              </li>
-            ))}
-            {prov.lazyInstructions.map((ins) => (
-              <li key={ins.canonicalPath} className="flex items-center gap-1.5 text-xs">
-                <FileTextIcon className="size-3 shrink-0 text-muted-foreground" />
-                <Link
-                  to={workspaceFileUrl(w.id, ins.canonicalPath)}
-                  className="min-w-0 truncate font-mono text-muted-foreground hover:text-foreground hover:underline"
-                  title={`${ins.canonicalPath} (loaded when reading folder)`}
-                >
-                  {ins.canonicalPath}
-                </Link>
-                <span className="shrink-0 text-[0.6875rem] text-muted-foreground">folder</span>
-                {ins.piFlagged && <PiBadge />}
+                <span className="shrink-0 text-[0.6875rem] text-muted-foreground">{ins.when === "start" ? "at start" : "when its folder was opened"}</span>
               </li>
             ))}
           </ul>
         )}
 
-        {w.loadWorkspaceInstructions && prov.lazySkills.length > 0 && (
-          <div>
-            <p className="mb-1 text-xs font-medium text-muted-foreground">Folder skills discovered</p>
-            <ul className="space-y-1">
-              {prov.lazySkills.map((sk) => (
-                <li key={sk.canonicalPath ?? sk.handle} className="flex items-center gap-1.5 text-xs">
-                  <SparklesIcon className="size-3 shrink-0 text-muted-foreground" />
-                  {sk.canonicalPath ? (
-                    <Link
-                      to={workspaceFileUrl(w.id, sk.canonicalPath)}
-                      className="min-w-0 truncate font-mono text-muted-foreground hover:text-foreground hover:underline"
-                      title={`${sk.canonicalPath} (discovered when reading folder)`}
-                    >
-                      /{sk.handle}
-                    </Link>
+        {prov.availableSkills.length > 0 && (
+          <details className="group text-xs">
+            <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+              Show the {plural(prov.availableSkills.length, "skill")} the agent can use
+            </summary>
+            <ul className="mt-1.5 space-y-1">
+              {prov.availableSkills.map((sk) => (
+                <li key={`${sk.source}:${sk.handle}`} className="flex flex-wrap items-center gap-x-1.5">
+                  {sk.source === "personal" ? (
+                    <UserIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
                   ) : (
-                    <span className="min-w-0 truncate font-mono text-muted-foreground">/{sk.handle}</span>
+                    <SparklesIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
                   )}
-                  <span className="shrink-0 text-[0.6875rem] text-muted-foreground">folder</span>
-                  {sk.piFlagged && <PiBadge />}
+                  <span className="font-mono">/{sk.handle}</span>
+                  <span className="text-muted-foreground">{sk.source === "personal" ? "Personal" : sk.path}</span>
                 </li>
               ))}
             </ul>
-          </div>
+          </details>
         )}
 
         {prov.invokedSkills.length > 0 && (
@@ -752,42 +736,20 @@ function InstructionsBlock({ session: s, workspace: w, drift }: { session: Sessi
             <ul className="space-y-1">
               {prov.invokedSkills.map((sk) => (
                 <li key={sk.id} className="flex flex-wrap items-center gap-1.5 text-xs">
-                  <SparklesIcon className="size-3 shrink-0 text-muted-foreground" />
+                  <SparklesIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="font-mono">/{sk.handle}</span>
-                  <SkillTrustBadge status={sk.trustStatus} compact />
-                  {sk.piFlagged && <PiBadge />}
+                  <span className="text-muted-foreground">{sk.source === "personal" ? "personal" : sk.path}</span>
                 </li>
               ))}
             </ul>
           </div>
         )}
 
-        {drift.drifted && canReload && (
-          <p className="rounded-lg border border-amber-600/30 bg-amber-500/8 px-2.5 py-2 text-xs text-amber-900 dark:text-amber-200">
-            {drift.reasons.join(" · ")}. Use Reload to pick up the latest version.
-          </p>
-        )}
-
         <p className="text-xs">
           <Link to={`/w/${w.id}/instructions`} className="text-muted-foreground underline underline-offset-2 hover:text-foreground">
-            Inspect workspace instructions &amp; skills →
+            See all instructions and skills in this workspace →
           </Link>
         </p>
-        {toolFilesRead && (
-          <Pill icon={<FolderOpenIcon />} title="The agent read files in this workspace. Their content is treated as information only, not as instructions.">
-            Workspace files read by the agent
-          </Pill>
-        )}
-        {prov.suspiciousItems.length > 0 && (
-          <p className="text-xs text-amber-800 dark:text-amber-300">
-            <PiBadge /> {plural(prov.suspiciousItems.length, "instruction or skill file")} flagged as suspicious.
-          </p>
-        )}
-        {canReload && (
-          <Button variant="outline" size="sm" onClick={() => toastResult(reloadSessionContext(s.id), "Instructions and skills reloaded")}>
-            <RefreshCwIcon /> Reload
-          </Button>
-        )}
       </div>
     </DetailsBlock>
   )
@@ -855,7 +817,7 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
   const pinned = React.useRef(true)
   const [away, setAway] = React.useState(false)
   const announcement = useAnnouncements(db, detail)
-  const drift = React.useMemo(() => detectSessionDrift(db, w, me, s), [db, w, me, s])
+  const folder = effectiveCwd(w, s.cwd)
 
   const unread = db.notifications.some((n) => n.sessionId === s.id && n.userId === me.id && !n.read)
   React.useEffect(() => {
@@ -924,7 +886,6 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
     setSummarizing(false)
   }
   const stop = () => act(() => interruptTurn(s.id), "Stopped")
-  const reload = () => toastResult(reloadSessionContext(s.id), "Instructions and skills reloaded")
   const returned = detail.pendingMessages.filter((m) => m.returned)
   const returnedKey = returned.map((m) => m.id).join()
   const taking = React.useRef(new Set<ID>())
@@ -1013,9 +974,6 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
               <WaitingItem ready={waiting} why={notWaiting} onSelect={() => void summarize()}>
                 <ScissorsIcon /> Summarize earlier conversation
               </WaitingItem>
-              <WaitingItem ready={waiting} why={notWaiting} onSelect={reload}>
-                <RefreshCwIcon /> Reload instructions and skills
-              </WaitingItem>
               {!addBlocked ? (
                 <DropdownMenuItem onSelect={openAdd}>
                   <CoinsIcon /> Add budget
@@ -1060,6 +1018,22 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
         <StatusBadge session={s} />
         {s.isScheduled && <ScheduledBadge />}
         <SafetyBadge session={s} />
+        {s.cwd && (
+          <Pill
+            icon={<FolderOpenIcon />}
+            focusable
+            tone={folder.missing ? "amber" : "neutral"}
+            title={
+              folder.missing
+                ? `${cwdLabel(s.cwd)} no longer exists, so the agent works in /workspace.`
+                : `The agent works in ${cwdLabel(s.cwd)} and follows its AGENTS.md and skills. It can still open any file in /workspace.`
+            }
+          >
+            <span className="sr-only">Working folder: </span>
+            <span className="font-mono">{s.cwd}</span>
+            {folder.missing && " (deleted)"}
+          </Pill>
+        )}
         {tainted && (
           <Pill
             tone="amber"
@@ -1196,13 +1170,8 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
             )}
             {banner}
             {waiting && !outOfBudget && <BlockedNotice block={blocked} title="The agent can't continue right now" id="session-blocked" />}
-            {waiting && !outOfBudget && (s.mode === "execution" || isCleanPlan(s) || drift.drifted) && (
+            {waiting && !outOfBudget && (s.mode === "execution" || isCleanPlan(s)) && (
               <div className="flex flex-wrap gap-1.5">
-                {drift.drifted && (
-                  <RowButton heir="conversation" variant="outline" size="sm" className="rounded-full" title={drift.reasons.join(" · ")} onClick={reload}>
-                    <RefreshCwIcon /> Reload instructions and skills
-                  </RowButton>
-                )}
                 {s.mode === "plan" ? (
                   isCleanPlan(s) && (
                     <RowButton
@@ -1249,7 +1218,7 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
             <Composer
               ref={composer}
               workspace={w}
-              session={s}
+              cwd={s.cwd}
               draftKey={s.id}
               autoFocus
               disabled={!waiting && !working}
@@ -1258,11 +1227,9 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
               describedBy="composer-note"
               placeholder={waiting ? "Reply to hortus…" : working ? "Add a message for the agent…" : summarizing ? "Summarizing…" : "Waiting for a decision…"}
               planModeHint={s.mode === "plan" && waiting}
-              onSwitchToExecute={isCleanPlan(s) && !blocked ? () => setDialog("execute") : undefined}
-              switchToExecuteLabel="Start working without a plan…"
-              onSubmit={(text, attachmentIds, skillInvocations) => {
+              onSubmit={(text, attachmentIds) => {
                 pinned.current = true
-                const r = sendMessage(s.id, text, attachmentIds, skillInvocations)
+                const r = sendMessage(s.id, text, attachmentIds)
                 if (!r.ok) toast.error(r.error)
                 return r.ok
               }}
@@ -1277,7 +1244,7 @@ function SessionView({ detail, workspace: w }: { detail: Detail; workspace: Work
             <SheetTitle>Session details</SheetTitle>
             <SheetDescription>Usage, access and what this session has read.</SheetDescription>
           </SheetHeader>
-          <SessionDetails detail={detail} workspace={w} drift={drift} onAddBudget={addBlocked ? null : openAdd} />
+          <SessionDetails detail={detail} workspace={w} onAddBudget={addBlocked ? null : openAdd} />
         </SheetContent>
       </Sheet>
       <FormDialog className="sm:max-w-lg" open={dialog !== null} onOpenChange={(open) => !open && setDialog(null)}>

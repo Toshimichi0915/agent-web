@@ -32,16 +32,7 @@ import {
 } from "./perms"
 import { ruleEnded, ruleReadable, shortestGapMin } from "./rrule"
 import { keyIsOptional, WEB_SERVICES, webServiceOf } from "./search"
-import {
-  isValidWorkspaceSkillPath,
-  MAX_ARGUMENT_HINT_BYTES,
-  MAX_CUSTOM_INSTRUCTIONS_BYTES,
-  MAX_SKILL_BODY_BYTES,
-  MAX_SKILL_DESCRIPTION_BYTES,
-  readWorkspaceSkillFile,
-  SKILL_NAME_RE,
-  utf8Bytes,
-} from "./skills"
+import { MAX_ARGUMENT_HINT_BYTES, MAX_CUSTOM_INSTRUCTIONS_BYTES, MAX_SKILL_BODY_BYTES, MAX_SKILL_DESCRIPTION_BYTES, SKILL_NAME_RE, utf8Bytes } from "./skills"
 import { diskUsedMb, fingerprint, liveSshSandboxes, MAX_SSH_KEYS, parsePublicKey, recentlyAuthenticated, sshConnectedUsers, sshEndpoint } from "./ssh"
 import { getDb, mutate } from "./store"
 import {
@@ -991,7 +982,6 @@ export function createWorkspace(input: {
       quotaMb: d.config.workspaces.default_quota_mb,
       egressAllowCidrs: [],
       alwaysEnableSafetyChecks: false,
-      loadWorkspaceInstructions: true,
       customInstructions: "",
       approvalPolicy: "actor_or_admin",
       sshEnabled: true,
@@ -1102,7 +1092,6 @@ export function deleteWorkspace(id: ID) {
     stopSshSandboxes(db, (v) => v.workspaceId === id)
     db.webSites = db.webSites.filter((x) => x.workspaceId !== id)
     db.webSandboxes = db.webSandboxes.filter((x) => x.workspaceId !== id)
-    db.skillTrustPins = db.skillTrustPins.filter((x) => x.workspaceId !== id)
     for (const t of db.triggerChannels) if (t.workspaceId === id) t.workspaceId = null
     db.workspaces = db.workspaces.filter((w) => w.id !== id)
   })
@@ -1606,8 +1595,6 @@ export function validateSchedule(db: Db, given: ScheduleInput): string | null {
   if (!w) return "Workspace not found."
   const input: ScheduleBody = {
     ...CHECK_DEFAULTS,
-    skillPath: null,
-    skillSha256: null,
     credentialIds: [],
     mcpServerIds: [],
     maxRuntimeMin: 30,
@@ -1706,18 +1693,6 @@ export function validateSchedule(db: Db, given: ScheduleInput): string | null {
   }
   if (db.schedules.some((s) => s.workspaceId === w.id && s.name === name && s.id !== given.id))
     return `Another schedule in this workspace is already named “${name}”. Choose a different name.`
-  if (input.skillSha256 && !input.skillPath) return "A trusted version requires a skill file."
-  if (input.skillPath) {
-    if (script) return "“Notify only” schedules don't start the agent, so they can't use a skill. Remove the skill."
-    if (!isValidWorkspaceSkillPath(input.skillPath)) return "Choose a skill file inside a workspace skills or commands folder."
-    if (input.enabled && !w.loadWorkspaceInstructions)
-      return "Turn on “Load instructions and skills from workspace files” in workspace settings, or clear the skill from this schedule."
-    const file = readWorkspaceSkillFile(w, input.skillPath)
-    if (!file.ok) return file.error
-    if (file.bytes > db.config.instructions.max_read_kb * 1024) return `Skill file exceeds the ${db.config.instructions.max_read_kb} KB limit.`
-    if (input.skillSha256 && file.sha256 !== input.skillSha256)
-      return "This schedule's trusted skill file has changed on disk. Review the updated file before saving or enabling."
-  }
   return null
 }
 
@@ -1737,8 +1712,6 @@ export function storedSchedule(body: ScheduleBody): ScheduleBody {
     ...body,
     name: body.name.trim(),
     prompt: script ? "" : body.prompt,
-    skillPath: script ? null : body.skillPath || null,
-    skillSha256: !script && body.skillPath ? body.skillSha256 || null : null,
     credentialIds: body.mode === "execution" ? body.credentialIds : [],
     mcpServerIds: body.mode === "execution" ? body.mcpServerIds : [],
     rrule: body.rrule.trim().replace(/^RRULE:/i, ""),
@@ -1823,92 +1796,12 @@ export function saveSchedule(workspaceId: ID, id: ID | null, body: ScheduleBody,
     Object.assign(s, stored, { revision: s.revision + 1 })
     if (checkChanged || enabling || stored.checkKind === "none") Object.assign(s, SCHEDULE_COUNTERS)
     if (stored.checkKind === "none") Object.assign(s, { lastCheckAt: null, lastCheckStatus: null })
-    if (!stored.skillPath || w.loadWorkspaceInstructions) {
-      if (s.lastError?.startsWith("skill_")) s.lastError = null
-    }
     revalidate(d)
   })
   return ok(saved)
 }
 
-export function recoverScheduleSkill(id: ID, mode: "repin" | "live", userId: ID, expectedSha256?: string): Result {
-  const db = getDb()
-  const sch = db.schedules.find((x) => x.id === id)
-  const w = sch && db.workspaces.find((x) => x.id === sch.workspaceId)
-  if (!sch || !w) return fail("Schedule not found.")
-  const actor = activeActor(db, userId)
-  if (!actor || !isWorkspaceAdmin(db, actor, w)) return fail("Only a Workspace Admin can update or re-enable schedules.")
-  if (!sch.skillPath) return fail("This schedule does not use a skill.")
-  if (!w.loadWorkspaceInstructions) return fail("Turn on “Load instructions and skills from workspace files” in workspace settings first.")
-  const file = readWorkspaceSkillFile(w, sch.skillPath)
-  if (!file.ok) return fail(file.error)
-  if (file.bytes > db.config.instructions.max_read_kb * 1024) return fail(`Skill file exceeds the ${db.config.instructions.max_read_kb} KB limit.`)
-  if (mode === "repin" && expectedSha256 && file.sha256 !== expectedSha256) {
-    return fail("The skill file changed again while you were reviewing it. Refresh and check the latest version.")
-  }
-  const nextSha = mode === "repin" ? file.sha256 : null
-  const err = validateSchedule(db, { ...sch, skillSha256: nextSha, enabled: true })
-  if (err) return fail(err)
-  mutate((d) => {
-    const s = d.schedules.find((x) => x.id === id)
-    if (!s) return
-    s.skillSha256 = nextSha
-    s.lastError = null
-    s.enabled = true
-    revalidate(d)
-  })
-  return done()
-}
-
-/** Demo helper: simulates a scheduled run checking its skill file before starting and pausing on mismatch/unavailability. */
-export function simulateScheduleSkillCheck(id: ID): Result<string> {
-  const db = getDb()
-  const sch = db.schedules.find((x) => x.id === id)
-  const w = sch && db.workspaces.find((x) => x.id === sch.workspaceId)
-  if (!sch || !w) return fail("Schedule not found.")
-  const actor = activeActor(db)
-  if (!actor || !isWorkspaceAdmin(db, actor, w)) return fail("Only a Workspace Admin can run skill checks on schedules.")
-  if (!sch.skillPath) return fail("This schedule does not use a workspace skill.")
-  let errCode: "skill_hash_mismatch" | "skill_unavailable" | null = null
-  if (!w.loadWorkspaceInstructions) {
-    errCode = "skill_unavailable"
-  } else {
-    const file = readWorkspaceSkillFile(w, sch.skillPath)
-    if (!file.ok || file.bytes > db.config.instructions.max_read_kb * 1024) errCode = "skill_unavailable"
-    else if (sch.skillSha256 && file.sha256 !== sch.skillSha256) errCode = "skill_hash_mismatch"
-  }
-  if (!errCode) return ok("Skill verified — this schedule is ready for its next run.")
-  const wasEnabled = sch.enabled
-  mutate((d) => {
-    const s = d.schedules.find((x) => x.id === id)
-    const dw = d.workspaces.find((x) => x.id === w.id)
-    if (!s || !dw) return
-    s.enabled = false
-    s.lastError = errCode
-    if (wasEnabled) {
-      notify(d, workspaceAdmins(d, dw), {
-        workspaceId: dw.id,
-        sessionId: null,
-        eventType: "schedule_skill_changed",
-        title: s.name,
-      })
-    }
-  })
-  if (!wasEnabled) {
-    return ok(
-      errCode === "skill_hash_mismatch"
-        ? "This schedule is already paused and its trusted skill file has changed."
-        : "This schedule is already paused and its skill file is unavailable.",
-    )
-  }
-  return ok(
-    errCode === "skill_hash_mismatch"
-      ? "Schedule paused because the trusted skill file changed. Workspace Admins were notified."
-      : "Schedule paused because its skill file is unavailable. Workspace Admins were notified.",
-  )
-}
-
-// ───────────────────────── personal library & skill trust pins ─────────────────────────
+// ───────────────────────── personal library ─────────────────────────
 
 export function saveUserCustomInstructions(userId: ID, text: string): Result {
   const db = getDb()
@@ -1978,50 +1871,6 @@ export function deleteUserSkill(id: ID, userId: ID): Result {
   return done()
 }
 
-export function pinWorkspaceSkill(wid: ID, relPath: string, expectedSha256: string, userId: ID): Result {
-  const db = getDb()
-  const w = db.workspaces.find((x) => x.id === wid)
-  if (!w) return fail("Workspace not found.")
-  const actor = activeActor(db, userId)
-  if (!actor || !isWorkspaceAdmin(db, actor, w)) return fail("Only a Workspace Admin can trust workspace skills.")
-  const clean = relPath.replace(/^\/+/, "")
-  const file = readWorkspaceSkillFile(w, clean)
-  if (!file.ok) return fail(file.error)
-  if (file.bytes > db.config.instructions.max_read_kb * 1024) return fail(`Skill file exceeds the ${db.config.instructions.max_read_kb} KB limit.`)
-  if (file.sha256 !== expectedSha256) {
-    return fail("This skill file changed while you were previewing it. Review the latest version before trusting it.")
-  }
-  mutate((d) => {
-    const existing = d.skillTrustPins.find((p) => p.workspaceId === wid && p.canonicalPath === clean)
-    if (existing) {
-      existing.contentSha256 = file.sha256
-      existing.pinnedBy = userId
-      existing.created = nowIso()
-    } else {
-      d.skillTrustPins.push({
-        workspaceId: wid,
-        canonicalPath: clean,
-        contentSha256: file.sha256,
-        pinnedBy: userId,
-        created: nowIso(),
-      })
-    }
-  })
-  return done()
-}
-
-export function unpinWorkspaceSkill(wid: ID, canonicalPath: string, userId: ID): Result {
-  const db = getDb()
-  const w = db.workspaces.find((x) => x.id === wid)
-  if (!w) return fail("Workspace not found.")
-  const actor = activeActor(db, userId)
-  if (!actor || !isWorkspaceAdmin(db, actor, w)) return fail("Only a Workspace Admin can remove trust from workspace skills.")
-  mutate((d) => {
-    d.skillTrustPins = d.skillTrustPins.filter((p) => !(p.workspaceId === wid && p.canonicalPath === canonicalPath))
-  })
-  return done()
-}
-
 const INSTRUCTIONS_CONFIG_LABEL: Record<keyof HortusConfig["instructions"], string> = {
   max_read_kb: "Largest instruction or skill file to read",
   max_file_kb: "Max size per instruction file",
@@ -2030,7 +1879,7 @@ const INSTRUCTIONS_CONFIG_LABEL: Record<keyof HortusConfig["instructions"], stri
   skill_catalog_kb: "Total skill descriptions budget",
   skill_body_kb: "Max size per skill when run",
   max_depth1_dirs: "Top-level folders scanned",
-  max_entries_per_skill_dir: "Entries scanned per skills or rules folder",
+  max_entries_per_skill_dir: "Skills scanned per skills folder",
   max_personal_skills_per_user: "Personal skills per user",
 }
 

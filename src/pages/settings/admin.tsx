@@ -1714,24 +1714,24 @@ function InstructionsConfigSection() {
     {
       id: "ins-read",
       key: "max_read_kb",
-      label: "Largest instruction or skill file to read",
-      description: "Files larger than this are skipped before reading. Must be at least the per-file and skill caps below.",
+      label: "Largest AGENTS.md or SKILL.md file to read",
+      description: "Larger files are skipped and listed under Problems. Must be at least the two size limits below.",
       suffix: "KB",
       min: 1,
     },
     {
       id: "ins-file",
       key: "max_file_kb",
-      label: "Max size per instruction file",
-      description: "Each AGENTS.md, CLAUDE.md, or rule file is shortened beyond this size.",
+      label: "Max size per AGENTS.md file",
+      description: "Longer AGENTS.md files are shortened; the agent can still read the full file.",
       suffix: "KB",
       min: 1,
     },
     {
       id: "ins-total",
       key: "max_total_kb",
-      label: "Total workspace instructions per session",
-      description: "Combined limit across all auto-loaded workspace instruction files in one session.",
+      label: "Total size of AGENTS.md files per session",
+      description: "Combined size of the AGENTS.md files a session reads, at the start and as it opens folders. Files past this are skipped.",
       suffix: "KB",
       min: 1,
     },
@@ -1762,14 +1762,14 @@ function InstructionsConfigSection() {
       id: "ins-depth1",
       key: "max_depth1_dirs",
       label: "Top-level folders scanned",
-      description: "How many top-level folders in a workspace are scanned for instructions and skills.",
+      description: "How many top-level folders are checked for AGENTS.md files and skills when a session works in /workspace.",
       min: 1,
     },
     {
       id: "ins-entries",
       key: "max_entries_per_skill_dir",
-      label: "Entries scanned per skills or rules folder",
-      description: "Maximum skills, commands, or .claude/rules/ files scanned in a single directory.",
+      label: "Skills scanned per skills folder",
+      description: "Maximum skills read from one .agents/skills/ or .claude/skills/ folder.",
       min: 1,
     },
     {
@@ -1783,10 +1783,7 @@ function InstructionsConfigSection() {
   ]
 
   return (
-    <Section
-      title="Instructions & skills"
-      description="Size and scanning limits for personal skills, workspace instruction files (AGENTS.md / CLAUDE.md), and workspace skills."
-    >
+    <Section title="Instructions & skills" description="Size and scanning limits for personal skills, AGENTS.md files, and skills in workspace files.">
       <Rows>
         {fields.map((f) => (
           <Row

@@ -21,7 +21,6 @@ export const EVENT_LABELS: Record<EventType | "test", string> = {
   web_vm_stopped: "Web apps stopped",
   schedule_check_failed: "Schedule check needs attention",
   schedule_check_error: "Schedule check keeps failing to run",
-  schedule_skill_changed: "Scheduled skill changed",
   test: "Test notification",
 }
 
@@ -114,8 +113,6 @@ const ERROR_TEXT: Record<string, string> = {
   llm_error: "the model request failed",
   vm_boot_failed: "its sandbox could not start",
   internal_error: "something went wrong inside hortus",
-  skill_hash_mismatch: "its trusted skill file changed",
-  skill_unavailable: "its skill file could not be loaded",
 }
 
 export const errorText = (error: string) => ERROR_TEXT[error] ?? error.replaceAll("_", " ")

@@ -182,10 +182,8 @@ export function WorkspacePage() {
             }
           >
             <p className="text-sm text-muted-foreground">
-              {w.customInstructions.trim() ? "This workspace has its own instructions." : "No workspace instructions yet."}{" "}
-              {w.loadWorkspaceInstructions
-                ? "AGENTS.md, CLAUDE.md and skills in the workspace files are loaded too."
-                : "Instruction and skill files in the workspace files aren't loaded."}
+              {w.customInstructions.trim() ? "This workspace has its own instructions." : "No workspace instructions yet."} AGENTS.md files and skills in
+              .agents/skills or .claude/skills are loaded from the workspace files too.
             </p>
           </Section>
           <Button asChild variant="outline">

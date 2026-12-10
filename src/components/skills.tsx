@@ -1,19 +1,15 @@
 import { cn } from "cn"
 import {
-  AlertCircleIcon,
   BookOpenIcon,
   CheckIcon,
   EyeIcon,
   FileCode2Icon,
   FileTextIcon,
   FolderIcon,
-  InfoIcon,
   PencilIcon,
   PlusIcon,
   SearchIcon,
   SettingsIcon,
-  ShieldCheckIcon,
-  ShieldOffIcon,
   SparklesIcon,
   Trash2Icon,
   TriangleAlertIcon,
@@ -21,11 +17,12 @@ import {
   UserIcon,
 } from "lucide-react"
 import * as React from "react"
-import { Link } from "react-router"
+import { Link, useSearchParams } from "react-router"
 
 import { Markdown } from "@/components/chat/markdown"
+import { FolderPicker } from "@/components/chat/pickers"
 import { DialogForm, FieldBlock, FormDialog, useEdit } from "@/components/editors"
-import { Callout, CopyButton, EmptyState, IconBtn, Mono, PageHeader, PiBadge, Pill, Row, RowMenu, Rows, Section, toastResult } from "@/components/shared"
+import { Callout, CopyButton, EmptyState, IconBtn, Mono, PageHeader, Pill, Row, RowMenu, Rows, Section, toastResult } from "@/components/shared"
 import { Button } from "@/components/ui/button"
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
@@ -36,77 +33,35 @@ import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { useBusy } from "@/hooks/use-busy"
-import { deleteUserSkill, pinWorkspaceSkill, saveUserCustomInstructions, saveUserSkill, unpinWorkspaceSkill, updateWorkspace } from "@/lib/actions"
-import { useRowAction } from "@/lib/focus"
-import { bytes, plural, relTime } from "@/lib/format"
-import { isWorkspaceAdmin, userName } from "@/lib/perms"
+import { deleteUserSkill, saveUserCustomInstructions, saveUserSkill, updateWorkspace } from "@/lib/actions"
+import { bytes, relTime } from "@/lib/format"
+import { isWorkspaceAdmin } from "@/lib/perms"
 import {
+  cwdLabel,
   discoverWorkspaceContext,
   importSkillMarkdown,
   MAX_CUSTOM_INSTRUCTIONS_BYTES,
   MAX_SKILL_BODY_BYTES,
-  sha256Hex,
-  shortHash,
+  personalSkillEntry,
   SKILL_NAME_RE,
+  skillLocation,
   utf8Bytes,
+  validateCwd,
   workspaceFileUrl,
+  workspaceFolders,
+  type ContextDiagnostic,
   type DiscoveredInstruction,
   type DiscoveredSkill,
-  type SkillTrustStatus,
 } from "@/lib/skills"
 import { confirm, useDb, useMe } from "@/lib/store"
 import { toast } from "@/lib/toast"
-import type { SkillTrustPin, UserSkill, Workspace } from "@/lib/types"
-
-export function SkillTrustBadge({ status, compact, noTooltip }: { status: SkillTrustStatus; compact?: boolean; noTooltip?: boolean }) {
-  switch (status) {
-    case "personal":
-      return (
-        <Pill tone="sky" icon={<UserIcon />} noTooltip={noTooltip} title="Your personal skill — always treated as your intent by safety checks.">
-          Personal
-        </Pill>
-      )
-    case "pinned":
-      return (
-        <Pill
-          tone="emerald"
-          icon={<ShieldCheckIcon />}
-          noTooltip={noTooltip}
-          title="This exact version was reviewed and trusted by a Workspace Admin for safety checks."
-        >
-          Trusted
-        </Pill>
-      )
-    case "pin_stale":
-      return (
-        <Pill
-          tone="neutral"
-          icon={<InfoIcon />}
-          noTooltip={noTooltip}
-          title="Modified since trusted — runs normally with standard safety checks; a Workspace Admin can re-trust this version."
-        >
-          {compact ? "Modified" : "Modified since trusted"}
-        </Pill>
-      )
-    case "unpinned":
-      return (
-        <Pill
-          tone="neutral"
-          icon={<ShieldOffIcon />}
-          noTooltip={noTooltip}
-          title="Not yet trusted — runs with standard safety checks. A Workspace Admin can trust a reviewed version."
-        >
-          Not trusted
-        </Pill>
-      )
-  }
-}
+import type { UserSkill, Workspace } from "@/lib/types"
 
 export function SkillAvailabilityPills({ disableModelInvocation, userInvocable }: { disableModelInvocation: boolean; userInvocable: boolean }) {
   if (disableModelInvocation && !userInvocable) {
     return (
-      <Pill tone="amber" title="Both automatic agent use and manual / invocation are off, so this skill cannot run.">
-        Inactive
+      <Pill tone="amber" title="You can't run it with /, and the agent won't use it on its own.">
+        Turned off
       </Pill>
     )
   }
@@ -129,9 +84,6 @@ export function SkillPreviewSheet({
   skill: DiscoveredSkill | null
   workspace: Workspace | null
 }) {
-  const db = useDb()
-  const me = useMe()
-  const admin = !!workspace && isWorkspaceAdmin(db, me, workspace)
   const [tab, setTab] = React.useState<"preview" | "raw">("preview")
 
   React.useEffect(() => {
@@ -139,17 +91,6 @@ export function SkillPreviewSheet({
   }, [open, skill?.key])
 
   const displayName = skill ? (skill.userInvocable ? `/${skill.handle}` : skill.name) : ""
-
-  const trust = () => {
-    if (!skill || !workspace || !skill.path) return
-    const r = pinWorkspaceSkill(workspace.id, skill.path, skill.sha256, me.id)
-    toastResult(r, `Trusted ${displayName} for safety checks`)
-  }
-
-  const removeTrust = () => {
-    if (!skill || !workspace || !skill.canonicalPath) return
-    toastResult(unpinWorkspaceSkill(workspace.id, skill.canonicalPath, me.id), `Removed trust for ${displayName}`)
-  }
 
   const fullMarkdown = skill ? skill.fullBodyMd || skill.bodyMd : ""
 
@@ -165,9 +106,10 @@ export function SkillPreviewSheet({
               </div>
               <SheetDescription className="text-left">{skill.description || "No description provided."}</SheetDescription>
               <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                <SkillTrustBadge status={skill.trustStatus} />
+                <Pill tone={skill.source === "personal" ? "sky" : "neutral"} icon={skill.source === "personal" ? <UserIcon /> : <SparklesIcon />} noTooltip>
+                  {skill.source === "personal" ? "Personal" : "Workspace"}
+                </Pill>
                 <SkillAvailabilityPills disableModelInvocation={skill.disableModelInvocation} userInvocable={skill.userInvocable} />
-                {skill.piFlagged && <PiBadge />}
               </div>
             </SheetHeader>
 
@@ -194,28 +136,24 @@ export function SkillPreviewSheet({
                     )}
                   </dd>
                 </div>
+                {skill.userInvocable && (
+                  <div className="flex items-baseline justify-between gap-3">
+                    <dt className="text-muted-foreground">Run it with</dt>
+                    <dd className="font-mono">
+                      /{skill.handle}
+                      {skill.argumentHint ? ` ${skill.argumentHint}` : ""}
+                    </dd>
+                  </div>
+                )}
                 <div className="flex items-baseline justify-between gap-3">
                   <dt className="text-muted-foreground">Size</dt>
                   <dd className="tabular-nums">{bytes(skill.bytes)}</dd>
                 </div>
-                {skill.source === "workspace" && skill.sha256 && (
-                  <div className="flex items-center justify-between gap-3">
-                    <dt className="text-muted-foreground">Version fingerprint</dt>
-                    <dd className="flex items-center gap-1 font-mono text-[0.6875rem]">
-                      <span title={skill.sha256}>{shortHash(skill.sha256)}</span>
-                      <CopyButton text={skill.sha256} label="Copy version fingerprint" />
-                    </dd>
-                  </div>
-                )}
               </dl>
 
-              {skill.piFlagged && (
-                <Callout tone="amber" title="Hidden formatting or comment detected">
-                  <ul className="list-disc space-y-0.5 pl-4">
-                    {skill.piReasons.map((r) => (
-                      <li key={r}>{r}</li>
-                    ))}
-                  </ul>
+              {skill.hasCollision && (
+                <Callout title="Another skill has the same name">
+                  Type <Mono>/{skill.prefixedHandle}</Mono> to run this one. Typing <Mono>/{skill.name}</Mono> on its own asks you to choose.
                 </Callout>
               )}
 
@@ -227,41 +165,6 @@ export function SkillPreviewSheet({
                     ))}
                   </ul>
                 </Callout>
-              )}
-
-              {skill.source === "workspace" && workspace && (
-                <div className="rounded-xl border bg-card p-3.5">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium">Trust this version for safety checks</p>
-                      <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                        {skill.trustStatus === "pinned"
-                          ? `Trusted by ${userName(db, skill.pinnedBy)} ${relTime(skill.pinnedAt)}. Running ${displayName} is treated as your intent by safety checks. Trust resets automatically if the file changes.`
-                          : skill.trustStatus === "pin_stale"
-                            ? "This file changed since it was last trusted. It still runs normally with standard safety checks; review the latest instructions below and re-trust if it looks good."
-                            : `Review the instructions below. Trusting this exact version lets safety checks treat ${displayName} as your intent with fewer interruptions.`}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    {admin ? (
-                      <>
-                        {skill.trustStatus !== "pinned" && (
-                          <Button type="button" size="sm" onClick={trust}>
-                            <ShieldCheckIcon /> {skill.trustStatus === "pin_stale" ? "Trust updated version" : "Trust this version"}
-                          </Button>
-                        )}
-                        {(skill.trustStatus === "pinned" || skill.trustStatus === "pin_stale") && (
-                          <Button type="button" size="sm" variant="outline" onClick={removeTrust}>
-                            Remove trust
-                          </Button>
-                        )}
-                      </>
-                    ) : (
-                      <p className="text-xs text-muted-foreground">Only a Workspace Admin can trust workspace skill versions.</p>
-                    )}
-                  </div>
-                </div>
               )}
 
               <div>
@@ -339,20 +242,13 @@ function InstructionPreviewSheet({
             <SheetHeader className="border-b px-5 py-4">
               <SheetTitle className="pr-7 font-mono text-base">{instruction.canonicalPath}</SheetTitle>
               <SheetDescription className="flex flex-wrap items-center gap-1.5 text-left">
-                <Pill>{instruction.loadPhase === "start" ? "Loaded at session start" : "Loaded when folder is opened"}</Pill>
-                <Pill>{instruction.kind === "primary" ? "Primary" : instruction.kind === "companion" ? "Local notes" : "Rule"}</Pill>
+                <Pill noTooltip>{loadPhaseLabel(instruction)}</Pill>
                 <span>{bytes(instruction.bytes)}</span>
-                {instruction.piFlagged && <PiBadge />}
               </SheetDescription>
             </SheetHeader>
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
-              {instruction.piFlagged && (
-                <Callout tone="amber" title="Hidden formatting or comment detected">
-                  {instruction.piReasons.join("; ")}.
-                </Callout>
-              )}
-              <div className="flex items-center justify-between">
-                <span className="text-xs text-muted-foreground">Version fingerprint: {shortHash(instruction.sha256)}</span>
+              {instruction.sameAs && <Callout>This file is identical to {instruction.sameAs}, so the agent reads it only once.</Callout>}
+              <div className="flex items-center justify-end">
                 <Button asChild size="sm" variant="outline" onClick={() => onOpenChange(false)}>
                   <Link to={workspaceFileUrl(workspace.id, instruction.canonicalPath)}>Open in Files</Link>
                 </Button>
@@ -389,7 +285,7 @@ function InstructionPreviewSheet({
               </Tabs>
               {instruction.truncated && (
                 <p className="text-xs text-muted-foreground">
-                  Long instruction files are shortened automatically when loaded into a session; the agent can read the full file on disk if needed.
+                  This file is longer than the size limit, so the agent gets a shortened copy and can read the full file if it needs to.
                 </p>
               )}
             </div>
@@ -691,37 +587,11 @@ export function PersonalLibrarySection() {
     : mySkills
   const maxSkills = db.config.instructions.max_personal_skills_per_user
 
-  const toDiscovered = (s: UserSkill): DiscoveredSkill => ({
-    key: `personal:${s.id}`,
-    source: "personal",
-    id: s.id,
-    name: s.name,
-    handle: s.name,
-    disambiguatedHandle: `personal:${s.name}`,
-    hasCollision: false,
-    description: s.description,
-    bodyMd: s.bodyMd,
-    fullBodyMd: s.bodyMd,
-    rawContent: s.bodyMd,
-    argumentHint: s.argumentHint,
-    disableModelInvocation: s.disableModelInvocation,
-    userInvocable: s.userInvocable,
-    scopeKind: "personal",
-    sha256: sha256Hex(s.bodyMd),
-    bytes: utf8Bytes(s.bodyMd),
-    piFlagged: false,
-    piReasons: [],
-    metadataPiFlagged: false,
-    trustStatus: "personal",
-    truncated: false,
-    notes: [],
-  })
-
   return (
     <>
       <PageHeader
         title="Instructions & skills"
-        description="Your own preferences and reusable / skills. They follow you into every workspace you use, even one that ignores the instruction files in its repositories."
+        description="Your own preferences, and reusable skills you run by typing /name. They follow you into every workspace you use."
       />
 
       <Section title="Personal instructions" description="Added to every session while you're the one driving it. Safety checks treat them as your own words.">
@@ -793,7 +663,7 @@ export function PersonalLibrarySection() {
         ) : (
           <ul className="divide-y rounded-xl border bg-card">
             {filtered.map((s) => (
-              <PersonalSkillRow key={s.id} skill={s} onPreview={() => setPreviewSkill(toDiscovered(s))} onEdit={() => edit.open(s)} />
+              <PersonalSkillRow key={s.id} skill={s} onPreview={() => setPreviewSkill(personalSkillEntry(s))} onEdit={() => edit.open(s)} />
             ))}
           </ul>
         )}
@@ -812,121 +682,22 @@ export function PersonalLibrarySection() {
   )
 }
 
-function PinRow({
-  w,
-  pin,
-  ctx,
-  admin,
-  onPreview,
-}: {
-  w: Workspace
-  pin: SkillTrustPin
-  ctx: ReturnType<typeof discoverWorkspaceContext>
-  admin: boolean
-  onPreview: (key: string) => void
-}) {
-  const db = useDb()
-  const me = useMe()
-  const rowAction = useRowAction()
-  const live = ctx.skills.find((s) => s.source === "workspace" && s.canonicalPath === pin.canonicalPath)
-  const diag = !live ? ctx.diagnostics.find((d) => d.path === pin.canonicalPath) : undefined
-  const stale = !!live && live.sha256 !== pin.contentSha256
-  const label = live ? (live.userInvocable ? `/${live.handle}` : live.name) : pin.canonicalPath
-  return (
-    <li className="flex items-start gap-3 px-4 py-3">
-      <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground [&_svg]:size-4">
-        <ShieldCheckIcon />
-      </div>
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="font-mono text-sm font-medium">{label}</span>
-          {!live ? (
-            <Pill tone="amber" title={diag?.detail}>
-              {diag ? "File unavailable" : "File missing"}
-            </Pill>
-          ) : (
-            <SkillTrustBadge status={stale ? "pin_stale" : "pinned"} />
-          )}
-        </div>
-        <p className="mt-0.5 font-mono text-xs break-all text-muted-foreground">{pin.canonicalPath}</p>
-        <p className="mt-0.5 text-xs text-muted-foreground">
-          Trusted by {userName(db, pin.pinnedBy)} {relTime(pin.created)} · {shortHash(pin.contentSha256)}
-        </p>
-      </div>
-      {live && (
-        <Button variant="outline" size="sm" onClick={() => onPreview(live.key)}>
-          {stale && admin ? "Review" : "Preview"}
-        </Button>
-      )}
-      {admin && (
-        <IconBtn
-          {...rowAction}
-          label={`Stop trusting ${pin.canonicalPath}`}
-          onClick={() => toastResult(unpinWorkspaceSkill(w.id, pin.canonicalPath, me.id), `${label} is no longer trusted`)}
-        >
-          <Trash2Icon />
-        </IconBtn>
-      )}
-    </li>
-  )
-}
-
 export function WorkspaceInstructionsSettings({ w, admin }: { w: Workspace; admin: boolean }) {
-  const db = useDb()
-  const [busy, run] = useBusy()
   const [instructions, setInstructions] = React.useState(w.customInstructions)
-  const [previewSkillKey, setPreviewSkillKey] = React.useState<string | null>(null)
 
   React.useEffect(() => {
     setInstructions(w.customInstructions)
   }, [w.id, w.customInstructions])
 
-  React.useEffect(() => {
-    setPreviewSkillKey(null)
-  }, [w.id])
-
   const dirty = instructions !== w.customInstructions
   const instrBytes = utf8Bytes(instructions)
   const instrTooBig = instrBytes > MAX_CUSTOM_INSTRUCTIONS_BYTES
-
-  const enabledSkillSchedules = db.schedules.filter((s) => s.workspaceId === w.id && s.enabled && !!s.skillPath)
-  const pins = db.skillTrustPins.filter((p) => p.workspaceId === w.id)
-  const ctx = React.useMemo(() => discoverWorkspaceContext(db, w, null, { includeDisabledWorkspace: true }), [db, w])
-  const previewSkill = previewSkillKey ? (ctx.skills.find((s) => s.key === previewSkillKey) ?? null) : null
-
-  const toggleWorkspaceFiles = (next: boolean) =>
-    run(async () => {
-      if (
-        !next &&
-        enabledSkillSchedules.length > 0 &&
-        !(await confirm({
-          title: "Stop loading instructions and skills from files?",
-          description: (
-            <>
-              <p>Sessions here stop reading AGENTS.md, CLAUDE.md, rules and skills from the workspace's files right away.</p>
-              <p>
-                {plural(enabledSkillSchedules.length, "schedule")} run{enabledSkillSchedules.length === 1 ? "s" : ""} a skill from these files:{" "}
-                {enabledSkillSchedules.map((s) => `“${s.name}”`).join(", ")}. {enabledSkillSchedules.length === 1 ? "It pauses" : "They pause"} at the next run
-                until this is turned back on.
-              </p>
-              <p>Members' personal instructions and skills, and the workspace instructions above, still apply.</p>
-            </>
-          ),
-          confirmText: "Stop loading files",
-        }))
-      )
-        return
-      toastResult(
-        updateWorkspace(w.id, { loadWorkspaceInstructions: next }),
-        next ? "Instructions and skills now load from workspace files" : "Instructions and skills no longer load from workspace files",
-      )
-    })
 
   return (
     <>
       <PageHeader
         title="Instructions & skills"
-        description="Instructions every session in this workspace follows, whether to load AGENTS.md and SKILL.md files from its files, and which skill versions are trusted."
+        description="Instructions every session in this workspace follows, in addition to the AGENTS.md files and skills in its files."
         actions={
           <Button asChild variant="outline">
             <Link to={`/w/${w.id}/instructions`}>Browse instructions & skills</Link>
@@ -941,11 +712,11 @@ export function WorkspaceInstructionsSettings({ w, admin }: { w: Workspace; admi
 
       <Section
         title="Workspace instructions"
-        description="Added to every session and scheduled run in this workspace. Safety checks treat them as a person's words, and they apply even when loading from files is off."
+        description="Added to every session and scheduled run in this workspace. Safety checks treat them as a person's words."
       >
         <div className="rounded-xl border bg-card p-4">
           <Label htmlFor="ws-custom-instructions" className="sr-only">
-            Workspace custom instructions
+            Workspace instructions
           </Label>
           <Textarea
             id="ws-custom-instructions"
@@ -982,119 +753,94 @@ export function WorkspaceInstructionsSettings({ w, admin }: { w: Workspace; admi
         </div>
       </Section>
 
-      <Section
-        title="Files in this workspace"
-        description="AGENTS.md, CLAUDE.md, CLAUDE.local.md, .claude/rules/, SKILL.md and .claude/commands/ files under /workspace."
-      >
-        <Rows>
-          <Row
-            label="Load instructions and skills from files"
-            htmlFor="ws-load-files"
-            description={
-              admin
-                ? "Turn this off while working with repositories you don't trust. Members' personal instructions and skills, and the workspace instructions above, still apply."
-                : "Only Workspace Admins can change this."
-            }
-          >
-            <Switch
-              id="ws-load-files"
-              checked={w.loadWorkspaceInstructions}
-              disabled={!admin}
-              aria-disabled={busy || undefined}
-              onCheckedChange={(v) => void toggleWorkspaceFiles(v)}
-            />
-          </Row>
-        </Rows>
-        {!w.loadWorkspaceInstructions && enabledSkillSchedules.length > 0 && (
-          <div className="mt-3">
-            <Callout
-              tone="amber"
-              title={`${plural(enabledSkillSchedules.length, "schedule")} ${enabledSkillSchedules.length === 1 ? "runs" : "run"} a skill from these files`}
-              action={
-                <Button asChild size="sm" variant="outline">
-                  <Link to={`/w/${w.id}/schedules`}>Open Schedules</Link>
-                </Button>
-              }
-            >
-              While loading from files is off, {enabledSkillSchedules.map((s) => `“${s.name}”`).join(", ")}{" "}
-              {enabledSkillSchedules.length === 1 ? "pauses" : "pause"} instead of running.
-            </Callout>
-          </div>
-        )}
+      <Section title="Files the agent reads" description="These come from the workspace's files, so anyone who can change the files can change them.">
+        <ul className="space-y-2.5 rounded-xl border bg-card p-4 text-sm">
+          <li className="flex gap-2.5">
+            <FileTextIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
+            <span>
+              <Mono>AGENTS.md</Mono> files hold project instructions. The ones on the way to the session's working folder are read when it starts; others are
+              read the first time the agent opens a file in their folder.
+            </span>
+          </li>
+          <li className="flex gap-2.5">
+            <SparklesIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
+            <span>
+              Skills are folders with a <Mono>SKILL.md</Mono> file in <Mono>.agents/skills/</Mono> or <Mono>.claude/skills/</Mono>, in /workspace and in the
+              session&apos;s working folder (or, when working in /workspace, in each top-level folder). Run one by typing <Mono>/name</Mono> at the start of a
+              message.
+            </span>
+          </li>
+          <li className="flex gap-2.5">
+            <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
+            <span>To stop the agent following a file, edit, rename or delete it in Files.</span>
+          </li>
+        </ul>
       </Section>
-
-      <Section
-        title="Trusted skill versions"
-        description="When a Workspace Admin trusts a version of a skill from the workspace's files, safety checks treat running it with / as a person's request. Changing the file ends the trust."
-      >
-        {pins.length === 0 ? (
-          <EmptyState
-            icon={<ShieldCheckIcon />}
-            title="No trusted skills yet"
-            description="Open a skill from “Browse instructions & skills” or the / menu in a chat, review it, and choose “Trust this version”."
-          />
-        ) : (
-          <ul className="divide-y rounded-xl border bg-card">
-            {pins.map((pin) => (
-              <PinRow key={pin.canonicalPath} w={w} pin={pin} ctx={ctx} admin={admin} onPreview={setPreviewSkillKey} />
-            ))}
-          </ul>
-        )}
-      </Section>
-
-      <SkillPreviewSheet open={!!previewSkill} onOpenChange={(o) => !o && setPreviewSkillKey(null)} skill={previewSkill} workspace={w} />
     </>
   )
 }
+
+function loadPhaseLabel(i: DiscoveredInstruction) {
+  if (i.sameAs) return "Identical copy, read once"
+  return i.loadPhase === "start" ? "Read when a session starts" : "Read when the agent opens this folder"
+}
+
+const DIAGNOSTIC_LABEL: Record<ContextDiagnostic["kind"], string> = { skipped: "Skipped", too_large: "Too large", shadowed: "Not used" }
 
 export function WorkspaceInspector({ w }: { w: Workspace }) {
   const db = useDb()
   const me = useMe()
   const admin = isWorkspaceAdmin(db, me, w)
   const [query, setQuery] = React.useState("")
-  const [folder, setFolder] = React.useState<string>("all")
+  const [location, setLocation] = React.useState<string>("all")
+  // The folder being previewed lives in the URL (?cwd=api), so the folder picker can link straight to it.
+  const [params, setParams] = useSearchParams()
+  const requested = validateCwd(w, params.get("cwd") ?? "")
+  const cwd = requested.ok ? requested.value : ""
+  const setCwd = (next: string) => setParams(next ? { cwd: next } : {}, { replace: true })
   const [previewSkillKey, setPreviewSkillKey] = React.useState<string | null>(null)
   const [previewInstrPath, setPreviewInstrPath] = React.useState<string | null>(null)
 
   React.useEffect(() => {
     setQuery("")
-    setFolder("all")
+    setLocation("all")
     setPreviewSkillKey(null)
     setPreviewInstrPath(null)
   }, [w.id])
 
-  const ctx = React.useMemo(() => discoverWorkspaceContext(db, w, me, { includeDisabledWorkspace: true }), [db, w, me])
-  const wsSkills = ctx.skills.filter((s) => s.source === "workspace")
-  const personalSkills = ctx.skills.filter((s) => s.source === "personal")
+  const ctx = React.useMemo(() => discoverWorkspaceContext(db, w, me, { cwd }), [db, w, me, cwd])
+  const hasFolders = React.useMemo(() => workspaceFolders(w).length > 0, [w])
 
-  const folders = React.useMemo(() => {
-    const set = new Set<string>()
-    for (const s of wsSkills) set.add(s.subdir || "__root__")
-    return [...set].sort((a, b) => (a === "__root__" ? -1 : b === "__root__" ? 1 : a.localeCompare(b)))
-  }, [wsSkills])
+  const locations = React.useMemo(() => {
+    const set = new Set(ctx.skills.map((s) => skillLocation(s)))
+    set.delete("Personal")
+    return [...set].sort()
+  }, [ctx.skills])
 
+  // A location chip from another working folder may no longer exist; then show everything.
+  const shownLocation = location === "all" || ctx.skills.some((s) => skillLocation(s) === location) ? location : "all"
   const filteredSkills = React.useMemo(() => {
     const q = query.trim().toLowerCase()
     return ctx.skills.filter((s) => {
-      if (folder === "__personal__" && s.source !== "personal") return false
-      if (folder === "__root__" && (s.source !== "workspace" || !!s.subdir)) return false
-      if (folder !== "all" && folder !== "__personal__" && folder !== "__root__" && (s.source !== "workspace" || s.subdir !== folder)) return false
+      if (shownLocation !== "all" && skillLocation(s) !== shownLocation) return false
       if (!q) return true
       return `${s.name} ${s.handle} ${s.description} ${s.path ?? ""}`.toLowerCase().includes(q)
     })
-  }, [ctx.skills, folder, query])
+  }, [ctx.skills, shownLocation, query])
 
   const startInstructions = ctx.instructions.filter((i) => i.loadPhase === "start")
-  const lazyInstructions = ctx.instructions.filter((i) => i.loadPhase === "lazy")
+  // With several different top-level AGENTS.md files, the agent starts with a list of them.
+  const listedInstructions = ctx.instructions.filter((i) => ctx.multiRepoIndex.includes(i.path))
+  const lazyInstructions = ctx.instructions.filter((i) => i.loadPhase === "lazy" && !ctx.multiRepoIndex.includes(i.path))
   const previewSkill = previewSkillKey ? (ctx.skills.find((s) => s.key === previewSkillKey) ?? null) : null
   const previewInstr = previewInstrPath ? (ctx.instructions.find((i) => i.canonicalPath === previewInstrPath) ?? null) : null
-  const warnCount = ctx.diagnostics.filter((d) => d.severity === "warn").length
+  const personalCount = ctx.skills.filter((s) => s.source === "personal").length
 
   return (
     <>
       <PageHeader
         title="Instructions & skills"
-        description="The instruction files and skills sessions in this workspace can use, next to your personal ones, with their trust status and any problems found."
+        description="What the agent follows in this workspace: your personal instructions and skills, the workspace's instructions, and the AGENTS.md files and skills in its files."
         actions={
           <>
             <Button asChild variant="outline">
@@ -1111,23 +857,21 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
         }
       />
 
-      {!w.loadWorkspaceInstructions && (
-        <div className="mb-5">
-          <Callout
-            tone="amber"
-            title="Loading instructions and skills from files is turned off"
-            action={
-              admin ? (
-                <Button asChild size="sm" variant="outline">
-                  <Link to={`/settings/workspace/${w.id}/instructions`}>Change setting</Link>
-                </Button>
-              ) : undefined
-            }
-          >
-            The files below are listed so you can review them, but sessions ignore them until a Workspace Admin turns this back on. Your personal instructions
-            and skills, and the workspace instructions, still apply.
-          </Callout>
+      {hasFolders && (
+        <div className="mb-5 flex flex-wrap items-center gap-2 rounded-xl border bg-card px-3 py-2 text-sm">
+          <span className="text-muted-foreground">Show what a session gets when it works in</span>
+          <FolderPicker workspace={w} value={cwd} onChange={setCwd} />
+          {!requested.ok && (
+            <span className="w-full text-xs text-amber-800 dark:text-amber-300" role="status">
+              {requested.error} Showing /workspace instead.
+            </span>
+          )}
         </div>
+      )}
+      {!hasFolders && !requested.ok && (
+        <p className="mb-5 text-xs text-amber-800 dark:text-amber-300" role="status">
+          {requested.error} Showing /workspace instead.
+        </p>
       )}
 
       <Tabs defaultValue="skills">
@@ -1142,12 +886,13 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
             </span>
           </TabsTrigger>
           <TabsTrigger value="diagnostics">
-            Diagnostics
+            Problems
             {ctx.diagnostics.length > 0 && (
+              // Amber only for files that couldn't be used; a skill overridden on purpose is just a note.
               <span
                 className={cn(
                   "ml-1 rounded-full px-1.5 text-[0.6875rem] tabular-nums",
-                  warnCount > 0 ? "bg-amber-500/20 text-amber-900 dark:text-amber-200" : "bg-muted-foreground/15",
+                  ctx.diagnostics.some((d) => d.kind !== "shadowed") ? "bg-amber-500/20 text-amber-900 dark:text-amber-200" : "bg-muted-foreground/15",
                 )}
               >
                 {ctx.diagnostics.length}
@@ -1157,39 +902,37 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
         </TabsList>
 
         <TabsContent value="skills">
-          <div className="mb-3 flex flex-wrap items-center gap-2">
-            <div className="relative min-w-52 flex-1">
-              <SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                aria-label="Search skills"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search by name, description, or path…"
-                className="pl-9"
-              />
-            </div>
+          <div className="relative mb-3">
+            <SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              aria-label="Search skills"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search by name, description or path…"
+              className="pl-9"
+            />
           </div>
 
-          <div className="mb-4 flex flex-wrap gap-1.5" role="group" aria-label="Filter skills by location">
+          <div className="mb-4 flex flex-wrap gap-1.5" role="group" aria-label="Show skills from">
             {[
               { id: "all", label: `All (${ctx.skills.length})` },
-              { id: "__personal__", label: `Personal (${personalSkills.length})` },
-              ...folders.map((f) => ({ id: f, label: f === "__root__" ? "Workspace root" : f })),
+              { id: "Personal", label: `Personal (${personalCount})` },
+              ...locations.map((l) => ({ id: l, label: l })),
             ].map((chip) => (
               <button
                 key={chip.id}
                 type="button"
-                aria-pressed={folder === chip.id}
-                onClick={() => setFolder(chip.id)}
+                aria-pressed={shownLocation === chip.id}
+                onClick={() => setLocation(chip.id)}
                 className={cn(
                   "inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  folder === chip.id
+                  shownLocation === chip.id
                     ? "border-foreground/40 bg-muted font-medium text-foreground"
                     : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
                 )}
               >
-                {chip.id !== "all" && chip.id !== "__personal__" && <FolderIcon className="size-3" />}
-                {chip.label}
+                {chip.id !== "all" && chip.id !== "Personal" && <FolderIcon className="size-3" />}
+                <span className={cn(chip.id.startsWith("/") && "font-mono")}>{chip.label}</span>
               </button>
             ))}
           </div>
@@ -1206,54 +949,43 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
             />
           ) : (
             <ul className="divide-y rounded-xl border bg-card">
-              {filteredSkills.map((s) => {
-                const ignored = s.source === "workspace" && !w.loadWorkspaceInstructions
-                const display = s.userInvocable ? `/${s.handle}` : s.name
-                return (
-                  <li key={s.key} className={cn("flex items-start gap-3 px-4 py-3", ignored && "opacity-75")}>
-                    <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                      {s.source === "personal" ? <UserIcon className="size-4" /> : <SparklesIcon className="size-4" />}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono text-sm font-medium">{display}</span>
-                        {s.argumentHint && <span className="font-mono text-xs text-muted-foreground">{s.argumentHint}</span>}
-                        {ignored && (
-                          <Pill tone="amber" title="Ignored by sessions because loading from workspace files is turned off.">
-                            Ignored (off)
-                          </Pill>
-                        )}
-                        <SkillTrustBadge status={s.trustStatus} />
-                        <SkillAvailabilityPills disableModelInvocation={s.disableModelInvocation} userInvocable={s.userInvocable} />
-                        {s.scopeKind === "nested" && (
-                          <Pill title="Inside a nested subfolder — shown automatically in / once a session touches this folder.">Subfolder skill</Pill>
-                        )}
-                        {s.piFlagged && <PiBadge />}
-                      </div>
-                      <p className="mt-0.5 text-sm text-muted-foreground">{s.description || "No description"}</p>
-                      <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">{s.source === "personal" ? "Personal library" : s.path}</p>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <Button variant="outline" size="sm" onClick={() => setPreviewSkillKey(s.key)}>
-                        <EyeIcon /> {s.trustStatus === "pin_stale" && admin ? "Review" : "Preview"}
-                      </Button>
-                      {s.source === "workspace" && s.path && (
-                        <IconBtn label={`Open ${s.path} in Files`} size="icon-sm" asChild>
-                          <Link to={workspaceFileUrl(w.id, s.path)}>
-                            <FileCode2Icon />
-                          </Link>
-                        </IconBtn>
+              {filteredSkills.map((s) => (
+                <li key={s.key} className="flex items-start gap-3 px-4 py-3">
+                  <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+                    {s.source === "personal" ? <UserIcon className="size-4" /> : <SparklesIcon className="size-4" />}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-sm font-medium">{s.userInvocable ? `/${s.handle}` : s.name}</span>
+                      {s.argumentHint && <span className="font-mono text-xs text-muted-foreground">{s.argumentHint}</span>}
+                      <SkillAvailabilityPills disableModelInvocation={s.disableModelInvocation} userInvocable={s.userInvocable} />
+                      {s.hasCollision && (
+                        <Pill title={`Another skill is also called ${s.name}, so this one is run with /${s.prefixedHandle}.`}>Same name as another skill</Pill>
                       )}
                     </div>
-                  </li>
-                )
-              })}
+                    <p className="mt-0.5 text-sm text-muted-foreground">{s.description || "No description"}</p>
+                    <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">{s.source === "personal" ? "Personal library" : s.path}</p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Button variant="outline" size="sm" onClick={() => setPreviewSkillKey(s.key)}>
+                      <EyeIcon /> Preview
+                    </Button>
+                    {s.source === "workspace" && s.path && (
+                      <IconBtn label={`Open ${s.path} in Files`} size="icon-sm" asChild>
+                        <Link to={workspaceFileUrl(w.id, s.path)}>
+                          <FileCode2Icon />
+                        </Link>
+                      </IconBtn>
+                    )}
+                  </div>
+                </li>
+              ))}
             </ul>
           )}
         </TabsContent>
 
         <TabsContent value="instructions" className="space-y-6">
-          <Section title="Custom instructions" description="Always loaded and treated as trusted by safety checks, independent of repository files.">
+          <Section title="Custom instructions" description="Always added, whatever the working folder. Safety checks treat them as a person's words.">
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="rounded-xl border bg-card p-4">
                 <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -1289,42 +1021,32 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
           </Section>
 
           <Section
-            title={w.loadWorkspaceInstructions ? "Loaded at session start" : "Start-of-session files (currently ignored)"}
+            title={startInstructions.length === 0 && listedInstructions.length > 0 ? "Listed when a session starts" : "Read when a session starts"}
             description={
-              ctx.multiRepoIndex.length > 0
-                ? "This workspace has multiple repositories with their own instruction files, so each repository's instructions load on demand when the agent opens it."
-                : "Root or single-repository instruction files included automatically at the start of each session."
+              ctx.cwd
+                ? `AGENTS.md files from /workspace down to ${cwdLabel(ctx.cwd)}, outermost first.`
+                : ctx.multiRepoIndex.length > 0
+                  ? "The top-level folders have different AGENTS.md files. Instead of reading them all, the agent starts with this list and reads each one the first time it opens a file in that folder."
+                  : "The AGENTS.md file in /workspace. When there's none and every top-level folder has the same AGENTS.md (for example git worktrees of one repository), that one is read instead."
             }
           >
-            {startInstructions.length === 0 ? (
-              <p className="rounded-xl border border-dashed px-4 py-5 text-center text-sm text-muted-foreground">
-                {ctx.multiRepoIndex.length > 0
-                  ? `${plural(ctx.multiRepoIndex.length, "repository instruction file")} found — loaded automatically when each folder is opened.`
-                  : "No root instruction files found."}
-              </p>
+            {startInstructions.length === 0 && listedInstructions.length > 0 ? (
+              <InstructionList items={listedInstructions} workspace={w} onPreview={(i) => setPreviewInstrPath(i.canonicalPath)} />
+            ) : startInstructions.length === 0 ? (
+              <p className="rounded-xl border border-dashed px-4 py-5 text-center text-sm text-muted-foreground">No AGENTS.md file here.</p>
             ) : (
-              <InstructionList
-                items={startInstructions}
-                workspace={w}
-                ignored={!w.loadWorkspaceInstructions}
-                onPreview={(i) => setPreviewInstrPath(i.canonicalPath)}
-              />
+              <InstructionList items={startInstructions} workspace={w} onPreview={(i) => setPreviewInstrPath(i.canonicalPath)} />
             )}
           </Section>
 
           <Section
-            title={w.loadWorkspaceInstructions ? "Loaded on demand by folder" : "Folder-scoped files (currently ignored)"}
-            description="Subdirectory and multi-repo instruction files loaded automatically when the agent reads or edits files inside that folder."
+            title="Read when the agent opens a folder"
+            description="The first time the agent reads or edits a file inside one of these folders, that folder's AGENTS.md is added to the conversation."
           >
             {lazyInstructions.length === 0 ? (
-              <p className="rounded-xl border border-dashed px-4 py-5 text-center text-sm text-muted-foreground">No folder-scoped instruction files found.</p>
+              <p className="rounded-xl border border-dashed px-4 py-5 text-center text-sm text-muted-foreground">No other AGENTS.md files.</p>
             ) : (
-              <InstructionList
-                items={lazyInstructions}
-                workspace={w}
-                ignored={!w.loadWorkspaceInstructions}
-                onPreview={(i) => setPreviewInstrPath(i.canonicalPath)}
-              />
+              <InstructionList items={lazyInstructions} workspace={w} onPreview={(i) => setPreviewInstrPath(i.canonicalPath)} />
             )}
           </Section>
         </TabsContent>
@@ -1333,8 +1055,8 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
           {ctx.diagnostics.length === 0 ? (
             <EmptyState
               icon={<CheckIcon />}
-              title="No issues found"
-              description="Every instruction file and skill in this workspace parsed cleanly with no overridden files or warnings."
+              title="No problems found"
+              description="Every AGENTS.md and skill here could be read, and no skill hides another."
             />
           ) : (
             <ul className="divide-y rounded-xl border bg-card">
@@ -1343,28 +1065,19 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
                   <div
                     className={cn(
                       "mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg",
-                      d.severity === "warn" ? "bg-amber-500/15 text-amber-800 dark:text-amber-300" : "bg-muted text-muted-foreground",
+                      d.kind === "shadowed" ? "bg-muted text-muted-foreground" : "bg-amber-500/15 text-amber-800 dark:text-amber-300",
                     )}
                   >
-                    {d.severity === "warn" ? <TriangleAlertIcon className="size-4" /> : <AlertCircleIcon className="size-4" />}
+                    <TriangleAlertIcon className="size-4" />
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-sm font-medium">{d.title}</span>
-                      <Pill tone={d.severity === "warn" ? "amber" : "neutral"}>
-                        {d.kind === "shadowed"
-                          ? "Overridden"
-                          : d.kind === "invalid"
-                            ? "Skipped"
-                            : d.kind === "inactive"
-                              ? "Inactive"
-                              : d.kind === "suspicious"
-                                ? "Suspicious content"
-                                : d.kind === "oversized"
-                                  ? "Too large"
-                                  : "Note"}
+                      <Pill tone={d.kind === "shadowed" ? "neutral" : "amber"} noTooltip>
+                        {DIAGNOSTIC_LABEL[d.kind]}
                       </Pill>
                     </div>
+                    <p className="mt-0.5 font-mono text-xs break-all text-muted-foreground">{d.path}</p>
                     <p className="mt-0.5 text-sm text-muted-foreground">{d.detail}</p>
                   </div>
                   <Button asChild variant="outline" size="sm" className="shrink-0">
@@ -1386,32 +1099,30 @@ export function WorkspaceInspector({ w }: { w: Workspace }) {
 function InstructionList({
   items,
   workspace,
-  ignored,
   onPreview,
 }: {
   items: DiscoveredInstruction[]
   workspace: Workspace
-  ignored?: boolean
   onPreview: (i: DiscoveredInstruction) => void
 }) {
   return (
     <ul className="divide-y rounded-xl border bg-card">
       {items.map((ins) => (
-        <li key={ins.canonicalPath} className={cn("flex items-start gap-3 px-4 py-3", ignored && "opacity-75")}>
+        <li key={ins.canonicalPath} className="flex items-start gap-3 px-4 py-3">
           <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
             <FileTextIcon className="size-4" />
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-mono text-sm font-medium">{ins.canonicalPath}</span>
-              {ignored && <Pill tone="amber">Ignored (off)</Pill>}
-              <Pill>{ins.kind === "primary" ? "Primary" : ins.kind === "companion" ? "Local notes" : "Rule"}</Pill>
-              {ins.truncated && <Pill tone="amber">Shortened in prompt</Pill>}
-              {ins.piFlagged && <PiBadge />}
+              <span className="font-mono text-sm font-medium break-all">{ins.canonicalPath}</span>
+              {ins.sameAs && <Pill title={`Identical to ${ins.sameAs}, so the agent reads it only once.`}>Same as {ins.sameAs}</Pill>}
+              {ins.truncated && (
+                <Pill tone="amber" title="Longer than the size limit, so the agent gets a shortened copy.">
+                  Shortened
+                </Pill>
+              )}
             </div>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              {bytes(ins.bytes)} · {shortHash(ins.sha256)}
-            </p>
+            <p className="mt-0.5 text-xs text-muted-foreground">{bytes(ins.bytes)}</p>
           </div>
           <div className="flex shrink-0 items-center gap-1">
             <Button variant="outline" size="sm" onClick={() => onPreview(ins)}>

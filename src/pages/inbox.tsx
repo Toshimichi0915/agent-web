@@ -30,7 +30,6 @@ const PROBLEMS: EventType[] = [
   "workspace_config_invalid",
   "resource_revoked",
   "credential_revoked",
-  "schedule_skill_changed",
   "web_site_crashed",
   "web_vm_stopped",
   "schedule_check_failed",
