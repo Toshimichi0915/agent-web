@@ -116,6 +116,58 @@ export type WebSandbox = {
   since: string
 }
 
+/** Where a container service keeps a volume. volumeId null = create a new volume called newName when saved. */
+export type ServiceMount = { volumeId: ID | null; newName: string; mountPath: string; readOnly: boolean }
+export type EnvVar = { key: string; value: string }
+
+/** A long-running container, such as a database, that a workspace runs (workspace_services). */
+export type ServiceSpec = {
+  name: string // also its address: <name>.service.hortus
+  image: string
+  entrypoint: string // shell-style arguments; empty = the image's own
+  command: string // shell-style arguments; empty = the image's own
+  ports: number[] // TCP; empty for workers that don't accept connections
+  env: EnvVar[] // not secret
+  credentialIds: ID[] // env credentials only
+  registryCredentialId: ID | null // only used to download the image
+  healthcheck: string // empty = only check that the ports accept connections
+  memoryMb: number | null // null = no limit of its own
+  stopGraceS: number
+  mounts: ServiceMount[]
+}
+export type ServiceProcess = "starting" | "updating" | "running" | "crash_loop"
+export type ContainerService = ServiceSpec & {
+  id: ID
+  workspaceId: ID
+  createdBy: ID | null
+  enabled: boolean
+  resolvedDigest: string | null // sha256:… of the image in use; null until it was downloaded
+  lastError: "credential_revoked" | "image_pull_failed" | "disk_reset" | null
+  created: string
+  updated: string
+  // mock runtime state
+  process: ServiceProcess
+  exitCode: number | null
+  logs: WebLogLine[]
+}
+
+/** Persistent storage for container services. Outlives the services that use it. */
+export type ServiceVolume = {
+  id: ID
+  workspaceId: ID
+  name: string
+  lastServiceName: string | null // the service that used it last
+  createdBy: ID | null
+  created: string
+  updated: string
+  sizeMb: number // mock: only shown while the service sandbox runs
+}
+
+/** The one service sandbox per workspace that runs all of its turned-on container services. */
+export type ServiceSandbox = WebSandbox & {
+  unusedImagesMb: number // old images that "Remove unused images" frees
+}
+
 export type EnrollCode = {
   id: ID // short hash prefix shown in the UI; plaintext is only shown once
   role: Role
@@ -205,6 +257,7 @@ export type Workspace = {
   sshEnabled: boolean // set by Workspace Admins
   sshAllowInternalEgress: boolean // set by System Admins only
   webAllowInternalEgress: boolean // set by System Admins only
+  serviceAllowInternalEgress: boolean // set by System Admins only
   maxDailyUsd: number
   dailyUsd: number
   defaultSessionUsd: number | null
@@ -219,7 +272,7 @@ export type Workspace = {
   enabledCredentialIds: ID[]
   enabledMcpServerIds: ID[]
   // mock runtime state
-  usageMb: { workspace: number; cache: number; uploads: number }
+  usageMb: { workspace: number; cache: number; uploads: number; services: number }
   sshHomesMb: Record<ID, number> // per-member SSH home folder size
   files: FsNode
   repos: GitRepo[]
@@ -430,7 +483,8 @@ export type CheckSandbox = {
 
 export type SessionStatus = "queued" | "running" | "awaiting_approval" | "classifier_halted" | "waiting" | "done" | "failed" | "aborted"
 
-export type AccessKind = "dof" | "web" | "web_logs" | "trigger_channel" | "rollback" | "upload" | "browser" | "mcp" | "schedule_check" | "schedule_logs"
+export type AccessKind =
+  "dof" | "web" | "web_logs" | "service_logs" | "trigger_channel" | "rollback" | "upload" | "browser" | "mcp" | "schedule_check" | "schedule_logs"
 
 export type Access = {
   sourceKind: AccessKind
@@ -654,7 +708,14 @@ export type Session = {
 }
 
 export type ApprovalKind =
-  "plan_to_execution" | "add_credential" | "add_mcp_server" | "rollback_to_plan" | "schedule_register" | "web_site_register" | "classifier_override"
+  | "plan_to_execution"
+  | "add_credential"
+  | "add_mcp_server"
+  | "rollback_to_plan"
+  | "schedule_register"
+  | "web_site_register"
+  | "service_register"
+  | "classifier_override"
 
 export type GateBFinding = { severity: "info" | "warn"; text: string; span?: string }
 
@@ -674,6 +735,8 @@ export type ApprovalPayload = {
   originMode?: Mode
   // web_site_register
   site?: WebSiteSpec
+  // service_register
+  service?: ServiceSpec
   // classifier_override
   callId?: string
   tool?: string
@@ -703,6 +766,7 @@ export const EVENT_TYPES = [
   "rollback_approval_needed",
   "schedule_approval_needed",
   "web_site_approval_needed",
+  "service_approval_needed",
   "classifier_halted",
   "workspace_config_invalid",
   "resource_revoked",
@@ -713,6 +777,9 @@ export const EVENT_TYPES = [
   "quota_exceeded",
   "web_site_crashed",
   "web_vm_stopped",
+  "service_crashed",
+  "service_vm_stopped",
+  "service_update_failed",
   "schedule_check_failed",
   "schedule_check_error",
 ] as const
@@ -763,6 +830,8 @@ export type ModelPreset = {
   updated: string
 }
 
+export type RegistryMirror = { prefix: string; location: string; insecure: boolean }
+
 export type HortusConfig = {
   console: { listen: string; base_url: string; tls: { cert: string; key: string } | null; trust_proxy: boolean }
   ssh: { listen: string | null; public_host: string | null; proxy_protocol: boolean; keepalive_interval_s: number; keepalive_count_max: number }
@@ -776,6 +845,20 @@ export type HortusConfig = {
     public_rate_limit_rpm: number
     public_max_conns_per_ip: number
     public_max_stream_min: number
+  }
+  services: {
+    enabled: boolean
+    max_services_per_workspace: number
+    max_volumes_per_workspace: number
+    pull_timeout_s: number
+    allowed_registries: string[] | null // null = any public registry
+  }
+  containers: {
+    execution_podman_enabled: boolean
+    registry_cache_enabled: boolean
+    registry_cache_max_mb: number
+    max_blob_mb: number
+    registry_mirrors: RegistryMirror[]
   }
   model_presets: ModelPreset[]
   default_model_preset: ID
@@ -792,6 +875,11 @@ export type HortusConfig = {
     web_cpus: number
     web_mem_mb: number
     web_scratch_mb: number
+    max_service: number
+    service_cpus: number
+    service_mem_mb: number
+    service_scratch_mb: number
+    service_disk_mb: number
     inspect_idle_timeout_s: number
     idle_timeout_min: number
     shell_idle_timeout_min: number
@@ -851,6 +939,10 @@ export type Db = {
   sshHostKeyFingerprint: string
   webSites: WebSite[]
   webSandboxes: WebSandbox[]
+  services: ContainerService[]
+  serviceVolumes: ServiceVolume[]
+  serviceSandboxes: ServiceSandbox[]
+  imageCacheMb: number // what the server-wide cache of public images uses
   loginVms: LoginVm[]
   enrollCodes: EnrollCode[]
   consoleSessions: ConsoleSession[]

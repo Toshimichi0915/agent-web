@@ -33,6 +33,8 @@ import {
 } from "./perms"
 import { ruleEnded, ruleReadable, shortestGapMin } from "./rrule"
 import { keyIsOptional, WEB_SERVICES, webServiceOf } from "./search"
+import { revalidateServices, stopServiceSandboxDraft } from "./service-actions"
+import { registryCredentialProblem } from "./services"
 import { MAX_ARGUMENT_HINT_BYTES, MAX_CUSTOM_INSTRUCTIONS_BYTES, MAX_SKILL_BODY_BYTES, MAX_SKILL_DESCRIPTION_BYTES, SKILL_NAME_RE, utf8Bytes } from "./skills"
 import { diskUsedMb, fingerprint, liveSshSandboxes, MAX_SSH_KEYS, parsePublicKey, recentlyAuthenticated, sshConnectedUsers, sshEndpoint } from "./ssh"
 import { getDb, mutate } from "./store"
@@ -86,9 +88,9 @@ import {
 import { roleInPreset } from "./wording"
 
 export type Result<T = undefined> = { ok: true; value: T } | { ok: false; error: string; code?: string }
-const ok = <T>(value: T): Result<T> => ({ ok: true, value })
-const done = (): Result => ({ ok: true, value: undefined })
-const fail = <T = undefined>(error: string): Result<T> => ({ ok: false, error })
+export const ok = <T>(value: T): Result<T> => ({ ok: true, value })
+export const done = (): Result => ({ ok: true, value: undefined })
+export const fail = <T = undefined>(error: string): Result<T> => ({ ok: false, error })
 
 type D = Draft<Db>
 
@@ -118,7 +120,7 @@ export function pushEvent(db: D, s: Draft<Session>, kind: EventKind, payload: Ev
   addUsage(db, s.workspaceId, usd, tokensIn + tokensOut)
 }
 
-export function notify(db: D, userIds: ID[], n: { workspaceId: ID | null; sessionId: ID | null; eventType: EventType; title: string }) {
+export function notify(db: D, userIds: ID[], n: { workspaceId: ID | null; sessionId: ID | null; eventType: EventType; title: string; consoleUrl?: string }) {
   for (const userId of new Set(userIds)) {
     const u = db.users.find((x) => x.id === userId)
     if (!u || u.disabled) continue
@@ -126,7 +128,7 @@ export function notify(db: D, userIds: ID[], n: { workspaceId: ID | null; sessio
   }
 }
 
-function closeUnanswered(db: D, s: Draft<Session>, output: "interrupted" | "voided" | "skipped: turn paused for approval/classifier") {
+export function closeUnanswered(db: D, s: Draft<Session>, output: "interrupted" | "voided" | "skipped: turn paused for approval/classifier") {
   const answered = new Set(s.events.filter((e) => e.kind === "tool_result").map((e) => e.payload.callId))
   for (const e of [...s.events]) {
     if (e.kind === "tool_call" && !answered.has(e.payload.callId)) {
@@ -135,7 +137,14 @@ function closeUnanswered(db: D, s: Draft<Session>, output: "interrupted" | "void
   }
 }
 
+/** A session's request was decided or cancelled: nobody has to look at its notification any more. */
+export function settleNotifications(db: D, sessionId: ID) {
+  for (const n of db.notifications)
+    if (n.sessionId === sessionId && (n.eventType.endsWith("_approval_needed") || n.eventType === "classifier_halted")) n.read = true
+}
+
 export function voidPendingApprovals(db: D, sessionId: ID) {
+  if (db.approvals.some((a) => a.sessionId === sessionId && a.status === "pending")) settleNotifications(db, sessionId)
   for (const a of db.approvals) {
     if (a.sessionId === sessionId && a.status === "pending") {
       a.status = "voided"
@@ -261,6 +270,7 @@ export function revalidate(db: D) {
         reasons.push(`Schedule “${sch.name}” uses a credential or connector that is no longer turned on. Edit the schedule or turn it back on.`)
     }
     revalidateWebApps(db, w)
+    revalidateServices(db, w)
     const wasInvalid = w.configInvalid
     w.configInvalid = reasons.length > 0
     w.configInvalidReason = reasons.length ? reasons.join("\n") : null
@@ -1003,6 +1013,7 @@ export function createWorkspace(input: {
       sshEnabled: true,
       sshAllowInternalEgress: false,
       webAllowInternalEgress: false,
+      serviceAllowInternalEgress: false,
       maxDailyUsd: daily,
       dailyUsd: daily,
       defaultSessionUsd: null,
@@ -1013,7 +1024,7 @@ export function createWorkspace(input: {
       enabledDofIds: [`d_logs_${id}`],
       enabledCredentialIds: [],
       enabledMcpServerIds: [],
-      usageMb: { workspace: 0, cache: 0, uploads: 0 },
+      usageMb: { workspace: 0, cache: 0, uploads: 0, services: 0 },
       sshHomesMb: {},
       files: { name: "workspace", type: "dir", children: [], modified: nowIso() },
       repos: [],
@@ -1037,7 +1048,14 @@ export function createWorkspace(input: {
   return ok(id)
 }
 
-const SYS_ADMIN_WORKSPACE_KEYS = new Set<keyof Workspace>(["maxDailyUsd", "quotaMb", "sshAllowInternalEgress", "webAllowInternalEgress", "egressAllowCidrs"])
+const SYS_ADMIN_WORKSPACE_KEYS = new Set<keyof Workspace>([
+  "maxDailyUsd",
+  "quotaMb",
+  "sshAllowInternalEgress",
+  "webAllowInternalEgress",
+  "serviceAllowInternalEgress",
+  "egressAllowCidrs",
+])
 
 function activeActor(db: Db, expectedUserId?: ID): User | null {
   if (!db.authUserId) return null
@@ -1087,12 +1105,20 @@ export function updateWorkspace(id: ID, patch: Partial<Workspace>): Result {
     const i = d.workspaces.findIndex((x) => x.id === id)
     d.workspaces[i] = next as Draft<Workspace>
     if (!next.sshEnabled) stopSshSandboxes(d, (v) => v.workspaceId === id)
-    if (patch.quotaMb !== undefined && diskUsedMb(next) >= next.quotaMb && d.webSandboxes.some((v) => v.workspaceId === id && v.status !== "stopped")) {
-      stopWebSandboxDraft(d, id, "quota_exceeded")
-      notify(d, workspaceAdmins(d, next), { workspaceId: id, sessionId: null, eventType: "quota_exceeded", title: next.name })
-    }
+    if (patch.quotaMb !== undefined) enforceQuotaDraft(d, id)
   })
   return done()
+}
+
+/** Over its disk quota, a workspace's web apps and services are stopped until someone frees up space. */
+export function enforceQuotaDraft(d: D, wid: ID) {
+  const w = d.workspaces.find((x) => x.id === wid)
+  if (!w || diskUsedMb(w as Workspace) < w.quotaMb) return
+  const live = [...d.webSandboxes, ...d.serviceSandboxes].some((v) => v.workspaceId === wid && v.status !== "stopped")
+  if (!live) return
+  stopWebSandboxDraft(d, wid, "quota_exceeded")
+  stopServiceSandboxDraft(d, wid, "quota_exceeded")
+  notify(d, workspaceAdmins(d, w), { workspaceId: wid, sessionId: null, eventType: "quota_exceeded", title: w.name })
 }
 
 export function deleteWorkspace(id: ID) {
@@ -1108,6 +1134,10 @@ export function deleteWorkspace(id: ID) {
     stopSshSandboxes(db, (v) => v.workspaceId === id)
     db.webSites = db.webSites.filter((x) => x.workspaceId !== id)
     db.webSandboxes = db.webSandboxes.filter((x) => x.workspaceId !== id)
+    stopServiceSandboxDraft(db, id, null)
+    db.services = db.services.filter((x) => x.workspaceId !== id)
+    db.serviceVolumes = db.serviceVolumes.filter((x) => x.workspaceId !== id)
+    db.serviceSandboxes = db.serviceSandboxes.filter((x) => x.workspaceId !== id)
     for (const t of db.triggerChannels) if (t.workspaceId === id) t.workspaceId = null
     db.workspaces = db.workspaces.filter((w) => w.id !== id)
   })
@@ -1128,7 +1158,11 @@ export function resourceUsage(db: Db, wid: ID, kind: "credential" | "mcp_server"
     (x) => x.workspaceId === wid && (kind === "credential" ? [...x.credentialIds, ...x.checkCredentialIds] : x.mcpServerIds).includes(rid),
   )
   const webSites = kind === "credential" ? db.webSites.filter((x) => x.workspaceId === wid && x.enabled && x.credentialIds.includes(rid)) : []
-  return { sessions, schedules, webSites }
+  const services =
+    kind === "credential"
+      ? db.services.filter((x) => x.workspaceId === wid && x.enabled && (x.credentialIds.includes(rid) || x.registryCredentialId === rid))
+      : []
+  return { sessions, schedules, webSites, services }
 }
 
 export function setResourceEnabled(wid: ID, kind: "dof" | "credential" | "mcp_server", rid: ID, enabled: boolean): Result {
@@ -1497,7 +1531,19 @@ export function saveCredential(
         .filter((a) => a.status === "pending" && a.payload.site?.credentialIds.includes(input.id!))
         .map((a) => ({ label: "a pending web app request", ids: a.payload.site!.credentialIds })),
       ...db.webSites.filter((x) => x.enabled && x.credentialIds.includes(input.id!)).map((x) => ({ label: `web app “${x.name}”`, ids: x.credentialIds })),
+      ...db.approvals
+        .filter((a) => a.status === "pending" && a.payload.service?.credentialIds.includes(input.id!))
+        .map((a) => ({ label: "a pending service request", ids: a.payload.service!.credentialIds })),
+      ...db.services.filter((x) => x.enabled && x.credentialIds.includes(input.id!)).map((x) => ({ label: `service “${x.name}”`, ids: x.credentialIds })),
     ]
+    const keys = new Set(candidate.env.map((e) => e.key))
+    for (const x of db.services) {
+      if (!x.enabled) continue
+      const own = x.credentialIds.includes(input.id) && x.env.find((e) => keys.has(e.key))
+      if (own) return fail(`Service “${x.name}” already sets ${own.key} itself. Remove it there first.`)
+      const registry = x.registryCredentialId === input.id && registryCredentialProblem(candidate as Credential)
+      if (registry) return fail(`Service “${x.name}” signs in to its image registry with this credential. ${registry}`)
+    }
     for (const g of groups) {
       const set = g.ids.map((id) => (id === input.id ? candidate : db.credentials.find((c) => c.id === id))).filter(Boolean) as Credential[]
       const col = envCollisions(set)
@@ -2202,7 +2248,7 @@ function webAdmission(db: Db, w: Workspace): string | null {
   if (db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb) return "The hortus server is low on disk space. Ask a System Admin to free some up."
   if (diskUsedMb(w) >= w.quotaMb) return "This workspace is over its disk quota. Free up space first."
   if (liveWebSandboxes(db).length >= db.config.vm.max_web)
-    return `All ${db.config.vm.max_web} web sandboxes on this server are in use by other workspaces. Ask a System Admin to raise the limit, or try again later.`
+    return `This server runs at most ${plural(db.config.vm.max_web, "web sandbox", "web sandboxes")} at once, and other workspaces are using ${db.config.vm.max_web === 1 ? "it" : "them all"}. Ask a System Admin to raise the limit, or try again later.`
   return null
 }
 

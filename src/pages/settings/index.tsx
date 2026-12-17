@@ -1,7 +1,7 @@
 import { cn } from "cn"
 import { FolderKanbanIcon, TriangleAlertIcon } from "lucide-react"
 import * as React from "react"
-import { Link, Navigate, useNavigate, useParams } from "react-router"
+import { Link, Navigate, useLocation, useNavigate, useParams } from "react-router"
 
 import { TopBar } from "@/components/layout/app-shell"
 import { EmptyState, PageHeader } from "@/components/shared"
@@ -38,9 +38,13 @@ export function SettingsPage({ group }: { group: "account" | "workspace" | "admi
   const current = groups.find((g) => g.key === activeGroup)?.items.find((i) => i.id === section)
   const mainRef = React.useRef<HTMLDivElement>(null)
 
+  // Links such as /settings/admin/system#services open at that section.
+  const { hash } = useLocation()
   React.useEffect(() => {
-    mainRef.current?.scrollTo({ top: 0 })
-  }, [group, section, wid])
+    const target = hash && document.getElementById(hash.slice(1))
+    if (target) target.scrollIntoView({ block: "start" })
+    else mainRef.current?.scrollTo({ top: 0 })
+  }, [group, section, wid, hash])
 
   if (group === "admin" && !sys) return <Navigate to="/settings/profile" replace />
   if (group === "admin" && section === "limits") return <Navigate to="/settings/admin/spending" replace />

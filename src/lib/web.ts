@@ -1,5 +1,4 @@
-import { envClashes } from "@/components/sessions"
-import { usableCredentials, userById, workspaceAdmins } from "./perms"
+import { envCollisions, usableCredentials, userById, workspaceAdmins } from "./perms"
 import type { Credential, Db, ID, WebSandbox, WebSite, WebSiteSpec, Workspace } from "./types"
 
 export const SUBDOMAIN_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/
@@ -146,7 +145,7 @@ export function specProblems(db: Db, w: Workspace, spec: WebSiteSpec, siteId?: I
       (subdomain && db.webSites.some((s) => s.id !== siteId && s.subdomain === subdomain) ? "Another app already uses this address." : undefined),
     credentials: spec.credentialIds.some((id) => !usable.some((c) => c.id === id))
       ? "A credential is no longer available in this workspace. Untick it."
-      : envClashes(usable.filter((c) => spec.credentialIds.includes(c.id))).length
+      : envCollisions(usable.filter((c) => spec.credentialIds.includes(c.id))).length
         ? "Two credentials set the same variable. Untick one of them."
         : undefined,
   }

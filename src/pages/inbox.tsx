@@ -21,6 +21,7 @@ const NEEDS_YOU: EventType[] = [
   "rollback_approval_needed",
   "schedule_approval_needed",
   "web_site_approval_needed",
+  "service_approval_needed",
   "classifier_halted",
 ]
 const PROBLEMS: EventType[] = [
@@ -32,6 +33,9 @@ const PROBLEMS: EventType[] = [
   "credential_revoked",
   "web_site_crashed",
   "web_vm_stopped",
+  "service_crashed",
+  "service_vm_stopped",
+  "service_update_failed",
   "schedule_check_failed",
   "schedule_check_error",
 ]
@@ -45,6 +49,7 @@ function consoleUrl(n: Notification): string {
   if (n.sessionId) return `/w/${w}/s/${n.sessionId}`
   if (n.eventType.startsWith("schedule_")) return `/w/${w}/schedules`
   if (n.eventType.startsWith("web_")) return `/w/${w}/apps`
+  if (n.eventType.startsWith("service_")) return `/w/${w}/services`
   if (n.eventType === "quota_exceeded") return `/settings/workspace/${w}/storage`
   return `/settings/workspace/${w}/resources`
 }

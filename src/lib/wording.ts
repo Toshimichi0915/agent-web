@@ -9,6 +9,7 @@ export const EVENT_LABELS: Record<EventType | "test", string> = {
   rollback_approval_needed: "Rollback approval needed",
   schedule_approval_needed: "Schedule approval needed",
   web_site_approval_needed: "Web app approval needed",
+  service_approval_needed: "Service approval needed",
   classifier_halted: "Safety check paused the session",
   workspace_config_invalid: "Workspace needs attention",
   resource_revoked: "Access removed",
@@ -19,6 +20,9 @@ export const EVENT_LABELS: Record<EventType | "test", string> = {
   quota_exceeded: "Disk quota exceeded",
   web_site_crashed: "Web app keeps crashing",
   web_vm_stopped: "Web apps stopped",
+  service_crashed: "Service keeps crashing",
+  service_vm_stopped: "Services stopped",
+  service_update_failed: "Service image update failed",
   schedule_check_failed: "Schedule check needs attention",
   schedule_check_error: "Schedule check keeps failing to run",
   test: "Test notification",
@@ -58,6 +62,10 @@ const TOOLS: Record<string, [done: string, now: string, base: string, arg?: stri
   web_list: ["Listed web apps", "Listing web apps", "list web apps"],
   web_logs: ["Read the logs of web app", "Reading the logs of web app", "read the logs of web app", "site"],
   web_restart: ["Restarted web app", "Restarting web app", "restart web app", "site"],
+  request_service: ["Asked to add a service", "Asking to add a service", "ask to add a service", "name"],
+  service_list: ["Listed services", "Listing services", "list services"],
+  service_logs: ["Read the logs of service", "Reading the logs of service", "read the logs of service", "service"],
+  service_restart: ["Restarted service", "Restarting service", "restart service", "service"],
 }
 
 function verb(form: Form, [done, now, base]: [string, string, string, string?]): string {
@@ -122,6 +130,10 @@ export const ownerProblemText = (problem: "user_disabled" | "no_active_admin", w
     ? `The workspace owner's account was disabled, so its ${what} can't run.`
     : `This group has no active Workspace Admin, so its ${what} can't run until a System Admin assigns one.`
 
+/** The same once the account is enabled again or the group has an admin: nothing restarts by itself. */
+export const ownerRestoredText = (problem: "user_disabled" | "no_active_admin", what: string) =>
+  `It stopped because ${problem === "user_disabled" ? "the workspace owner's account was disabled" : "the group had no active Workspace Admin"}. Once a Workspace Admin starts it, the ${what} come back.`
+
 const WEB_ERROR_TEXT: Record<string, string> = {
   credential_revoked: "A credential it uses was turned off or deleted, so hortus turned the app off. Check its credentials, then turn it back on.",
   quota_exceeded: "The workspace ran out of disk space. Free up space, then start the web sandbox again.",
@@ -138,6 +150,29 @@ const WEB_ERROR_TEXT: Record<string, string> = {
 }
 
 export const webErrorText = (error: string) => WEB_ERROR_TEXT[error] ?? `It stopped because ${errorText(error)}.`
+
+const SERVICE_ERROR_TEXT: Record<string, string> = {
+  credential_revoked:
+    "A credential it uses was turned off or deleted, so hortus turned the service off. Its volumes are kept. Check its credentials, then turn it back on.",
+  image_pull_failed:
+    "The last image download failed. Check the image name and the registry sign-in in its settings, then try again. Its logs show the details.",
+  disk_reset: "The services disk was reset, so this service was turned off and its volumes were deleted. Add volumes again, then turn it on.",
+  quota_exceeded: "The workspace ran out of disk space. Free up space, then start the service sandbox again.",
+  host_disk_low: "The hortus server is low on disk space. Ask a System Admin to free some up, then start the service sandbox again.",
+  vm_crash_loop: "The service sandbox crashed several times in a row and was stopped. Check the service logs, then start it again.",
+  mux_protocol_violation:
+    "The service sandbox sent unexpected data and was stopped as a precaution. Start it again; if it happens again, check what the services run.",
+  service_disk_fsck_failed:
+    "The disk that holds the volumes is damaged and couldn't be repaired automatically. Ask a System Admin whether a backup exists before resetting it.",
+  user_disabled: ownerProblemText("user_disabled", "services"),
+  no_active_admin: ownerProblemText("no_active_admin", "services"),
+  stopped_manually: "A Workspace Admin stopped it.",
+  stopped_by_system_admin: "A System Admin stopped it. A Workspace Admin can start it again.",
+  services_off: "Container services are turned off on this hortus server.",
+  boot_failed: "The service sandbox could not start. Try again; if it keeps failing, ask a System Admin to check the hortusd log.",
+}
+
+export const serviceErrorText = (error: string) => SERVICE_ERROR_TEXT[error] ?? `It stopped because ${errorText(error)}.`
 
 export const roleInPreset = (role: LlmRole, presetName: string) => `${LLM_ROLE_LABELS[role]} in “${presetName}”`
 

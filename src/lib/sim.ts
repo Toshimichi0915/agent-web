@@ -12,6 +12,7 @@ import {
   pushEvent,
   recordCheckRunDraft,
   resumeWebSandboxes,
+  settleNotifications,
   validateSchedule,
   validateSiteSpec,
   voidPendingApprovals,
@@ -34,6 +35,22 @@ import {
   userName,
   workspaceAdmins,
 } from "./perms"
+import { createServiceFromApproval, markServiceRestartedDraft, resumeServiceSandboxes, validateService } from "./service-actions"
+import {
+  applyPreset,
+  enabledServices,
+  missingSecrets,
+  SERVICE_PRESETS,
+  SERVICE_STATE_LABEL,
+  serviceAddresses,
+  serviceAdmission,
+  serviceHost,
+  serviceSandboxOf,
+  servicesOf,
+  servicesOn,
+  serviceState,
+  volumeName,
+} from "./services"
 import { budgetAddableToday, isWorking, sessionTimeLimit } from "./sessions"
 import {
   buildContextSnapshotPayload,
@@ -78,6 +95,7 @@ import {
   type Schedule,
   type ScheduleCheckRun,
   type ScheduleSpec,
+  type ServiceSpec,
   type Session,
   type SubagentEvent,
   type SubagentRun,
@@ -86,7 +104,7 @@ import {
   type WebSiteSpec,
   type Workspace,
 } from "./types"
-import { SITE_STATE_LABEL, sitesOf, siteState, siteUrl, webHostingOn, webSandboxOf } from "./web"
+import { SITE_STATE_LABEL, siteCredentials, sitesOf, siteState, siteUrl, webHostingOn, webSandboxOf } from "./web"
 import { checkStatusText } from "./wording"
 
 type D = Draft<Db>
@@ -112,7 +130,7 @@ const fail = <T = undefined>(error: string): Result<T> => ({ ok: false, error })
 
 const tokens = new Map<ID, { cancelled: boolean }>()
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
-const GATED = /^(Bash|browser_(navigate|click|type|eval)|mcp__|web_search|web_fetch|web_restart)/
+const GATED = /^(Bash|browser_(navigate|click|type|eval)|mcp__|web_search|web_fetch|web_restart|service_restart)/
 const READS = /^(Read|Grep|Glob|LS|Bash)$/
 
 function withSession(sid: ID, fn: (db: D, s: Draft<Session>, w: Draft<Workspace>) => void) {
@@ -323,7 +341,9 @@ async function play(sid: ID, steps: Step[]) {
     }
 
     const callId = uid("call")
-    const gated = cur.mode === "execution" && GATED.test(step.t === "approval" ? "" : step.name) && gateCActive(getDb(), cur)
+    const name = step.t === "approval" ? "" : step.name
+    const gated =
+      cur.mode === "execution" && GATED.test(name) && (gateCActive(getDb(), cur) || (name === "service_restart" && servicesCanLeak(getDb(), cur.workspaceId)))
 
     if (step.t === "tool") {
       withSession(sid, (db, s) => {
@@ -405,7 +425,8 @@ async function play(sid: ID, steps: Step[]) {
       endRun(s)
       s.status = "awaiting_approval"
       if (step.kind === "plan_to_execution") s.vmWarm = false
-      const targets = step.kind === "schedule_register" || step.kind === "web_site_register" ? workspaceAdmins(db, w) : eligibleApprovers(db, s, w)
+      const adminOnly = step.kind === "schedule_register" || step.kind === "web_site_register" || step.kind === "service_register"
+      const targets = adminOnly ? workspaceAdmins(db, w) : eligibleApprovers(db, s, w)
       notify(db, targets, { workspaceId: w.id, sessionId: s.id, eventType: step.event, title: s.title })
     })
     return
@@ -1179,6 +1200,156 @@ function webSteps(db: Db, s: Session, w: Workspace, text: string, originMode: "p
   ]
 }
 
+// "Set up a Postgres for the tests", but not "run the database backup script": the service has to be what's asked for, not a word before it.
+const SERVICE_KIND = [
+  "(?:(?:the|our)\\s+)?(?:(?:new|persistent|local|shared|dev|development|test|staging)\\s+)*(?:postgres(?:ql)?|redis|valkey|mysql|mariadb|mongo(?:db)?|minio)",
+  "(?:a|an|another)\\s+(?:(?:new|persistent|local|shared|dev|development|test|staging|small)\\s+)*(?:postgres(?:ql)?|redis|valkey|mysql|mariadb|mongo(?:db)?|minio|database|db|container service|cache (?:server|service))",
+].join("|")
+const AFTER_SERVICE =
+  "(?=\\s*(?:$|[.,;:!?)\\n])|\\s+(?:to (?:store|hold|keep|use|this workspace|the workspace|our workspace)|for|we|i|that|which|so|with|in|on|and|or|the|as|please|here|where)\\b)"
+const ADD_SERVICE_RE = new RegExp(
+  `\\b(?:set ?up|spin up|run|start|add|create|provision|host|need)\\s+(?:(?:us|me)\\s+)?(?:${SERVICE_KIND})(?:\\s+v?\\d[\\d.]*)?(?:\\s+(?:database|server|instance|service|container))?${AFTER_SERVICE}`,
+  "i",
+)
+const TEMPORARY_RE = /\b(docker|compose|testcontainers|temporary|temporarily|throwaway)\b/i
+
+/** Whether restarting services gets a safety check even in sessions without any: they hold secrets or reach internal networks. */
+function servicesCanLeak(db: Db, wid: ID): boolean {
+  const on = enabledServices(db, wid)
+  return (
+    on.some((x) => x.credentialIds.length > 0 || x.registryCredentialId) ||
+    (on.length > 0 && !!db.workspaces.find((w) => w.id === wid)?.serviceAllowInternalEgress)
+  )
+}
+
+/** Services share one sandbox, so the logs of each count as private if any of them uses a private credential. */
+const servicesHoldPrivate = (db: Db, wid: ID) =>
+  enabledServices(db, wid).some((x) =>
+    db.credentials.some((c) => (x.credentialIds.includes(c.id) || x.registryCredentialId === c.id) && c.confidentiality === "PRIVATE"),
+  )
+
+function serviceListOutput(db: Db, w: Workspace): string {
+  const list = servicesOf(db, w.id)
+  if (!list.length) return "No services in this workspace."
+  return list
+    .map((x) => {
+      const volumes = x.mounts.map((m) => `${volumeName(db, m)} -> ${m.mountPath}${m.readOnly ? " (read-only)" : ""}`).join(", ")
+      return `${x.name}  ${serviceAddresses(x).join(" ") || "no ports"}  ${x.image}  ${volumes || "no volumes"}  ${SERVICE_STATE_LABEL[serviceState(db, x)].toLowerCase()}`
+    })
+    .join("\n")
+}
+
+/** Steps for a request to run a database or another container, or to look into one. Null when it's about something else. */
+function serviceSteps(db: Db, s: Session, w: Workspace, text: string, originMode: "plan" | "execution"): Step[] | null {
+  if (s.isScheduled || !servicesOn(db)) return null
+  const existing = RESTART_RE.test(text)
+    ? enabledServices(db, w.id).find((x) => new RegExp(`\\b${x.name.replace(/-/g, "[- ]")}\\b`, "i").test(text) || presetMatches(x.image, text))
+    : undefined
+  const list: Step = { t: "tool", name: "service_list", args: {}, output: serviceListOutput(db, w) }
+  if (existing) {
+    const steps: Step[] = [
+      list,
+      {
+        t: "tool",
+        name: "service_logs",
+        args: { service: existing.name, lines: 100 },
+        output:
+          existing.logs
+            .slice(-6)
+            .map((l) => l.text)
+            .join("\n") || "(no output yet)",
+        access: {
+          sourceKind: "service_logs",
+          sourceRef: existing.name,
+          confidentiality: servicesHoldPrivate(db, w.id) ? "PRIVATE" : "PUBLIC",
+          integrity: "TAINTED",
+          piFlagged: false,
+        },
+      },
+    ]
+    if (originMode === "plan")
+      return [
+        ...steps,
+        {
+          t: "say",
+          text: `\`${existing.name}\` is ${SERVICE_STATE_LABEL[serviceState(db, existing)].toLowerCase()}. The logs above show what it printed last. Plan mode can't restart services — switch to Execution, or restart it yourself under **Services & volumes**.`,
+        },
+      ]
+    const up = serviceSandboxOf(db, w.id)?.status === "running" && existing.process !== "updating"
+    const lacks = missingSecrets(db, existing)
+    return [
+      ...steps,
+      {
+        t: "tool",
+        name: "service_restart",
+        args: { service: existing.name },
+        ...(up
+          ? {
+              output: lacks.length
+                ? `{ "service": "${existing.name}", "status": "keeps crashing", "exit_code": 1 }`
+                : `{ "service": "${existing.name}", "status": "running" }`,
+              ms: 1800,
+              effect: (d: D) => {
+                if (d.serviceSandboxes.find((b) => b.workspaceId === w.id)?.status === "running") markServiceRestartedDraft(d, existing.id)
+              },
+            }
+          : { output: "This service can't be restarted right now: its sandbox is stopped or a new image is being downloaded.", extra: { isError: true } }),
+      },
+      {
+        t: "say",
+        text: !up
+          ? `I couldn't restart \`${existing.name}\` right now. A Workspace Admin can check the service sandbox under **Services & volumes**.`
+          : lacks.length
+            ? `I restarted \`${existing.name}\`, but it keeps crashing: it needs ${lacks.map((x) => `\`${x}\``).join(" and ")}. A Workspace Admin can add a credential that sets it under **Services & volumes**.`
+            : `I restarted \`${existing.name}\`. It's accepting connections again${existing.ports.length ? ` at \`${serviceAddresses(existing)[0]}\`` : ""}. Its data is unchanged.`,
+      },
+    ]
+  }
+  if (!ADD_SERVICE_RE.test(text) || TEMPORARY_RE.test(text)) return null
+  const preset =
+    SERVICE_PRESETS.find((p) => presetMatches(p.spec.image, text)) ?? (/\bcache (server|service)\b/i.test(text) ? SERVICE_PRESETS[1] : SERVICE_PRESETS[0])
+  const spec = applyPreset(db, w, preset)
+  const needs = missingSecrets(db, spec)
+  const secret = needs.length ? siteCredentials(db, w).find((c) => needs.every((key) => c.env.some((e) => e.key === key))) : undefined
+  if (secret) spec.credentialIds = [secret.id]
+  const missing = missingSecrets(db, { ...spec, credentialIds: secret ? [secret.id] : [] })
+  return [
+    list,
+    {
+      t: "say",
+      text: `I'm asking to add ${preset.label} as a service called **${spec.name}**, with a new volume so its data is kept. Once a Workspace Admin approves it, sessions and web apps in this workspace can reach it at \`${serviceAddresses(spec)[0] ?? serviceHost(spec.name)}\`.`,
+    },
+    {
+      t: "approval",
+      kind: "service_register",
+      tool: "request_service",
+      args: { name: spec.name, image: spec.image, ports: spec.ports, volumes: spec.mounts.map((m) => ({ name: m.newName, mount_path: m.mountPath })) },
+      event: "service_approval_needed",
+      payload: {
+        service: spec,
+        originMode,
+        reason: `Run ${preset.label} for “${topic(text)}” and keep its data between sessions.`,
+        gateB: [
+          { severity: "info", text: "The request matches what the user asked for." },
+          ...(missing.length ? [{ severity: "warn" as const, text: `${preset.label} won't start until ${missing.join(" and ")} is set.` }] : []),
+        ],
+      },
+    },
+  ]
+}
+
+const presetMatches = (image: string, text: string) => {
+  const preset = SERVICE_PRESETS.find((p) => p.match.test(image))
+  const words: Record<string, RegExp> = {
+    postgres: /\bpostgres(ql)?\b/i,
+    redis: /\b(redis|valkey)\b/i,
+    mysql: /\b(mysql|mariadb)\b/i,
+    mongodb: /\bmongo(db)?\b/i,
+    minio: /\bminio\b/i,
+  }
+  return !!preset && words[preset.id].test(text)
+}
+
 function planMarkdown(text: string, creds: Credential[], mcp: McpServer[], facts: string[]): string {
   return `## Summary
 ${topic(text)}.
@@ -1307,8 +1478,8 @@ function planScript(db: Db, s: Session, w: Workspace, text: string, invocations:
   const personalStep = autoPersonalSkillStep(db, s, actor, text)
   if (personalStep) steps.push(personalStep)
 
-  const web = webSteps(db, s, w, text, "plan")
-  if (web) return web
+  const hosted = serviceSteps(db, s, w, text, "plan") ?? webSteps(db, s, w, text, "plan")
+  if (hosted) return hosted
   const sub = subagentTurn(db, s, w, text)
   if (sub) return [...(personalStep ? [personalStep] : []), ...sub]
 
@@ -1434,8 +1605,8 @@ function execScript(db: Db, s: Session, w: Workspace, text: string, invocations:
         },
       ]
     }
-    const web = webSteps(db, s, w, text, "execution")
-    if (web) return web
+    const hosted = serviceSteps(db, s, w, text, "execution") ?? webSteps(db, s, w, text, "execution")
+    if (hosted) return hosted
     if (ROLLBACK_RE.test(text) && s.entryMode === "plan") {
       const reason = "The current approach no longer fits the request; I need to re-read the data sources before continuing."
       return [
@@ -2128,7 +2299,15 @@ export type Decision = "approve" | "reject" | "abort" | "allow_once" | "deny_con
 export function decideApproval(
   aid: ID,
   decision: Decision,
-  extra: { reason?: string; planMd?: string; credentialIds?: ID[]; mcpServerIds?: ID[]; schedule?: ScheduleSpec; site?: WebSiteSpec } = {},
+  extra: {
+    reason?: string
+    planMd?: string
+    credentialIds?: ID[]
+    mcpServerIds?: ID[]
+    schedule?: ScheduleSpec
+    site?: WebSiteSpec
+    service?: ServiceSpec
+  } = {},
 ): Result {
   const db = getDb()
   const a = db.approvals.find((x) => x.id === aid)
@@ -2144,6 +2323,7 @@ export function decideApproval(
     row.decidedBy = me.id
     row.decidedAt = nowIso()
     row.reason = extra.reason ?? null
+    settleNotifications(d, sid)
   }
 
   if (decision === "abort") {
@@ -2394,6 +2574,58 @@ export function decideApproval(
       }
       return ok()
     }
+    case "service_register": {
+      if (decision === "approve") {
+        if (!isWorkspaceAdmin(db, me, w)) return fail("Only a Workspace Admin can approve services.")
+        const why = serviceAdmission(db, w)
+        if (why) return fail(why)
+        const v = validateService(db, w, extra.service ?? a.payload.service!, null)
+        if (!v.ok) return v
+        const spec = v.value
+        const lacks = missingSecrets(db, spec)
+        withSession(sid, (d, x) => {
+          mark(d, "approved")
+          const id = createServiceFromApproval(d, w.id, spec, me.id)
+          pushEvent(d, x, "tool_result", {
+            callId,
+            name: "request_service",
+            output: JSON.stringify({ service_id: id, name: spec.name, host: serviceHost(spec.name), ports: spec.ports, status: "starting" }),
+          })
+        })
+        start(sid, [
+          {
+            t: "tool",
+            name: "service_list",
+            args: {},
+            output: `${spec.name}  ${serviceAddresses(spec).join(" ") || "no ports"}  ${spec.image}  ${lacks.length ? "keeps crashing (exit code 1)" : "running"}`,
+            ms: 2900,
+          },
+          {
+            t: "say",
+            text: lacks.length
+              ? `**${spec.name}** was added, but it can't start yet: it needs ${lacks.map((x) => `\`${x}\``).join(" and ")}. A Workspace Admin can save it as an API key credential, turn that on for this workspace and tick it when editing ${spec.name} under **Services & volumes**.`
+              : `**${spec.name}** is running${spec.ports.length ? ` at \`${serviceAddresses(spec)[0]}\`` : ""}. ${spec.mounts.length ? "Its data is kept in a volume, even when the image is updated or the service is deleted." : "It has no volume, so its data is lost whenever it restarts."} You can see its logs or restart it under **Services & volumes**.`,
+          },
+        ])
+      } else {
+        withSession(sid, (d, x) => {
+          mark(d, "rejected")
+          pushEvent(d, x, "tool_result", {
+            callId,
+            name: "request_service",
+            output: `Service request rejected by ${me.username}${extra.reason ? `: ${extra.reason}` : ""}`,
+            isError: true,
+          })
+        })
+        start(sid, [
+          {
+            t: "say",
+            text: `Okay — I won't add it.${db.config.containers.execution_podman_enabled ? " In Execution I can still start a temporary container for this session with Docker, if that's enough." : ""}`,
+          },
+        ])
+      }
+      return ok()
+    }
     case "classifier_override": {
       const tool = a.payload.tool ?? "Bash"
       if (decision === "allow_once") {
@@ -2427,6 +2659,7 @@ export function bootEngine() {
   if (booted) return
   booted = true
   resumeWebSandboxes()
+  resumeServiceSandboxes()
   // Subagents don't survive a restart; finished-but-unreported results stay until the next message or "Send to agent".
   for (const s of getDb().sessions) {
     if (!s.subagentRuns.some((r) => r.status === "running") && !s.reportAt) continue

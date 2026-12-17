@@ -1,28 +1,15 @@
-import {
-  CirclePlayIcon,
-  CircleStopIcon,
-  ExternalLinkIcon,
-  GlobeIcon,
-  LockIcon,
-  PencilIcon,
-  PlusIcon,
-  PowerIcon,
-  RotateCwIcon,
-  ScrollTextIcon,
-  ServerIcon,
-  Trash2Icon,
-} from "lucide-react"
+import { ExternalLinkIcon, GlobeIcon, LockIcon, PencilIcon, PlusIcon, PowerIcon, RotateCwIcon, ScrollTextIcon, ServerIcon, Trash2Icon } from "lucide-react"
 import * as React from "react"
 import { Link } from "react-router"
 
 import { DialogForm, FieldBlock, FormDialog, RadioCards, useEdit } from "@/components/editors"
+import { Affixed, LogPanel, SandboxButtons, useStateChanges } from "@/components/sandbox"
 import { ResourceChecklist } from "@/components/sessions"
-import { Callout, CopyButton, DemoTag, EmptyState, Pill, RowButton, RowMenu, toastResult, type Tone } from "@/components/shared"
+import { Callout, CopyButton, DemoTag, EmptyState, Pill, RowMenu, toastResult, type Tone } from "@/components/shared"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
-import { InputGroup, InputGroupAddon } from "@/components/ui/input-group"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
@@ -38,13 +25,11 @@ import {
   startWebSandbox,
   stopWebSandbox,
 } from "@/lib/actions"
-import { focusOrHeir } from "@/lib/focus"
-import { clockTime, fullTime, plural, relTime } from "@/lib/format"
+import { plural, relTime } from "@/lib/format"
 import { isMember, isSysAdmin, isWorkspaceAdmin, ownerLabel, unavailableAccess } from "@/lib/perms"
 import { confirm, getDb, useDb, useMe } from "@/lib/store"
 import { dismissToast, toast } from "@/lib/toast"
-import type { ID, WebSandbox, WebSite, WebSiteSpec, Workspace } from "@/lib/types"
-import { cn } from "@/lib/utils"
+import type { Db, ID, WebSandbox, WebSite, WebSiteSpec, Workspace } from "@/lib/types"
 import {
   canRestartSite,
   emptySpec,
@@ -61,10 +46,11 @@ import {
   specOf,
   specProblems,
   webAppsOn,
+  webOwnerProblem,
   webSandboxOf,
   type SiteState,
 } from "@/lib/web"
-import { webErrorText } from "@/lib/wording"
+import { ownerRestoredText, webErrorText } from "@/lib/wording"
 
 const STATE_TONE: Record<SiteState, Tone> = {
   off: "neutral",
@@ -91,24 +77,6 @@ function VisibilityPill({ visibility }: { visibility: WebSite["visibility"] }) {
     </Pill>
   ) : (
     <Pill icon={<LockIcon aria-hidden />}>Members only</Pill>
-  )
-}
-
-function Affixed({ before, after, ...input }: React.ComponentProps<"input"> & { before?: string; after?: string }) {
-  return (
-    <InputGroup>
-      {before && <InputGroupAddon className="font-mono text-xs font-normal">{before}</InputGroupAddon>}
-      <input
-        data-slot="input-group-control"
-        className="h-full min-w-0 flex-1 bg-transparent px-2.5 font-mono text-[0.8125rem] outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
-        {...input}
-      />
-      {after && (
-        <InputGroupAddon align="inline-end" className="max-w-[60%] min-w-0 font-mono text-xs font-normal">
-          <span className="truncate">{after}</span>
-        </InputGroupAddon>
-      )}
-    </InputGroup>
   )
 }
 
@@ -355,23 +323,10 @@ function SiteForm({ w, site, onDone }: { w: Workspace; site: WebSite | null; onD
   )
 }
 
-const logTime = (iso: string) =>
-  new Date(iso).toDateString() === new Date().toDateString()
-    ? clockTime(iso)
-    : `${new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" })} ${clockTime(iso)}`
-
 function LogsView({ site }: { site: WebSite }) {
   const db = useDb()
   const [busy, run] = useBusy()
-  const [errorsOnly, setErrorsOnly] = React.useState(false)
-  const box = React.useRef<HTMLDivElement>(null)
-  const stick = React.useRef(true)
-  const lines = site.logs.slice(-MAX_LOG_LINES)
-  const shown = errorsOnly ? lines.filter((l) => l.stream === "err") : lines
   const state = siteState(db, site)
-  React.useLayoutEffect(() => {
-    if (box.current && stick.current) box.current.scrollTop = box.current.scrollHeight
-  }, [shown.length, errorsOnly])
   return (
     <>
       <DialogHeader>
@@ -383,51 +338,22 @@ function LogsView({ site }: { site: WebSite }) {
           until hortus restarts, even after a crash.
         </DialogDescription>
       </DialogHeader>
-      <label className="flex w-fit items-center gap-2 text-[0.8125rem]">
-        <Switch checked={errorsOnly} onCheckedChange={setErrorsOnly} /> Error output only
-      </label>
-      <div
-        ref={box}
-        tabIndex={0}
-        role="log"
-        aria-live="off"
-        aria-label={`Logs of ${site.name}`}
-        onScroll={(e) => {
-          const el = e.currentTarget
-          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
-        }}
-        className="max-h-[55dvh] min-h-48 overflow-auto rounded-lg border bg-zinc-950 px-3 py-2 font-mono text-xs leading-relaxed text-zinc-100 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      <LogPanel
+        name={site.name}
+        logs={site.logs}
+        demo={
+          <>
+            <DemoTag />
+            <Button variant="outline" size="sm" disabled={state !== "running"} onClick={() => simulateSiteCrash(site.id)}>
+              Simulate a crash
+            </Button>
+          </>
+        }
       >
-        {shown.length === 0 ? (
-          <p className="text-zinc-400">{errorsOnly ? "No error output." : "Nothing yet."}</p>
-        ) : (
-          shown.map((l, i) => (
-            <div key={i} className="flex gap-3 whitespace-pre-wrap">
-              <span className="shrink-0 text-zinc-500 select-none" title={fullTime(l.at)}>
-                {logTime(l.at)}
-              </span>
-              <span className={cn("min-w-0 break-all", l.stream === "err" && "text-rose-300")}>
-                {l.stream === "err" && <span className="sr-only">Error output: </span>}
-                {l.text}
-              </span>
-            </div>
-          ))
-        )}
-      </div>
-      <DialogFooter className="flex-row flex-wrap gap-2 sm:justify-between">
-        <span className="flex items-center gap-2">
-          <DemoTag />
-          <Button variant="outline" size="sm" disabled={state !== "running"} onClick={() => simulateSiteCrash(site.id)}>
-            Simulate a crash
-          </Button>
-        </span>
-        <span className="flex flex-wrap items-center justify-end gap-2">
-          <CopyButton text={shown.map((l) => `${l.at}  ${l.text}`).join("\n")} label={errorsOnly ? "Copy error output" : "Copy logs"} />
-          <Button variant="outline" size="sm" aria-busy={busy} disabled={!canRestartSite(state)} onClick={() => void run(() => restartApp(site))}>
-            <RotateCwIcon /> Restart app
-          </Button>
-        </span>
-      </DialogFooter>
+        <Button variant="outline" size="sm" aria-busy={busy} disabled={!canRestartSite(state)} onClick={() => void run(() => restartApp(site))}>
+          <RotateCwIcon /> Restart app
+        </Button>
+      </LogPanel>
     </>
   )
 }
@@ -562,20 +488,6 @@ function SiteRow({ site, w, onEdit, onLogs }: { site: WebSite; w: Workspace; onE
   )
 }
 
-function useStateChanges(states: [ID, string][]): string {
-  const key = JSON.stringify(states)
-  const previous = React.useRef<Map<ID, string> | null>(null)
-  const [changes, setChanges] = React.useState("")
-  React.useEffect(() => {
-    const now = JSON.parse(key) as [ID, string][]
-    const before = previous.current
-    previous.current = new Map(now)
-    const changed = before ? now.filter(([id, text]) => before.has(id) && before.get(id) !== text).map(([, text]) => text) : []
-    if (changed.length) setChanges(changed.join(" "))
-  }, [key])
-  return changes
-}
-
 export function WebSitesList({ w }: { w: Workspace }) {
   const db = useDb()
   const me = useMe()
@@ -642,9 +554,11 @@ export function WebSitesList({ w }: { w: Workspace }) {
   )
 }
 
-function sandboxSummary(box: WebSandbox | undefined, on: number | null): { tone: Tone; label: string; detail: string } {
+function sandboxSummary(db: Db, w: Workspace, box: WebSandbox | undefined, on: number | null): { tone: Tone; label: string; detail: string } {
   if (!box || box.status === "stopped") {
-    if (box?.error) return { tone: "amber", label: "Stopped", detail: webErrorText(box.error) }
+    const restored = (box?.error === "user_disabled" || box?.error === "no_active_admin") && !webOwnerProblem(db, w) ? box.error : null
+    if (restored && on !== 0) return { tone: "amber", label: "Stopped", detail: ownerRestoredText(restored, "apps") }
+    if (box?.error && !restored) return { tone: "amber", label: "Stopped", detail: webErrorText(box.error) }
     return {
       tone: "neutral",
       label: "Not running",
@@ -655,91 +569,39 @@ function sandboxSummary(box: WebSandbox | undefined, on: number | null): { tone:
   return { tone: "emerald", label: "Running", detail: `Since ${relTime(box.since)}${on === null ? "" : ` · ${plural(on, "app")} turned on`}` }
 }
 
-function SandboxButtons({ w, box, named }: { w: Workspace; box: WebSandbox | undefined; named?: boolean }) {
+function WebSandboxButtons({ w, box, named }: { w: Workspace; box: WebSandbox | undefined; named?: boolean }) {
   const db = useDb()
   const me = useMe()
-  const [busy, run] = useBusy()
-  const member = isMember(db, me, w)
   const admin = isWorkspaceAdmin(db, me, w)
-  const live = !!box && box.status !== "stopped"
-  const whose = member && !named ? "the web sandbox" : `the web sandbox of ${w.name}`
-  const wrap = React.useRef<HTMLSpanElement>(null)
-  const groupId = React.useId()
-  const toButton = () => {
-    const el = wrap.current
-    const target = el?.querySelector<HTMLElement>("button:not(:disabled)") ?? el?.closest("li, section")?.querySelector<HTMLElement>("a, h2")
-    if (target) focusOrHeir(target)
-  }
-  React.useEffect(() => {
-    if (document.activeElement === wrap.current) toButton()
-  }, [box?.status])
-
-  const start = () => run(async () => void toastResult(startWebSandbox(w.id), "Starting…"))
-  const restart = () =>
-    run(async () => {
-      const ok = await confirm({
-        title: `Restart ${whose}?`,
-        description:
-          "Every app in it restarts from scratch and is unavailable for a few seconds. To restart a single app, use Restart app in its menu instead.",
-        confirmText: "Restart",
-      })
-      if (ok) toastResult(restartWebSandbox(w.id), "Restarting…")
-    })
-  const stop = () =>
-    run(async () => {
-      const ok = await confirm({
-        title: `Stop ${whose}?`,
-        description: `Every app in it goes offline and open connections close. The apps stay turned on and come back when someone starts the sandbox again.${admin ? "" : " Its Workspace Admins are told that a System Admin stopped it."}`,
-        confirmText: "Stop",
-        destructive: true,
-      })
-      if (!ok) return
-      stopWebSandbox(w.id, me.id)
-      toast.success("Web sandbox stopped")
-    })
-
-  const label = (verb: string) => (member && !named ? undefined : `${verb} ${whose}`)
+  const mine = isMember(db, me, w) && !named
+  const whose = mine ? "the web sandbox" : `the web sandbox of ${w.name}`
   return (
-    <span
-      ref={wrap}
-      id={groupId}
-      tabIndex={-1}
-      className="flex shrink-0 flex-wrap items-center gap-1.5 outline-none"
-      onFocus={(e) => e.target === e.currentTarget && setTimeout(toButton)}
-    >
-      {!live ? (
-        <RowButton
-          key="start"
-          variant="outline"
-          size="sm"
-          heir={groupId}
-          aria-busy={busy}
-          disabled={webAppsOn(db, w) === 0}
-          aria-label={label("Start")}
-          onClick={() => void start()}
-        >
-          <CirclePlayIcon /> Start
-        </RowButton>
-      ) : (
-        <>
-          <RowButton
-            key="restart"
-            variant="outline"
-            size="sm"
-            heir={groupId}
-            aria-busy={busy}
-            disabled={box.status === "starting"}
-            aria-label={label("Restart")}
-            onClick={() => void restart()}
-          >
-            <RotateCwIcon /> Restart
-          </RowButton>
-          <RowButton key="stop" variant="outline" size="sm" heir={groupId} aria-busy={busy} aria-label={label("Stop")} onClick={() => void stop()}>
-            <CircleStopIcon /> Stop
-          </RowButton>
-        </>
-      )}
-    </span>
+    <SandboxButtons
+      status={box?.status ?? "stopped"}
+      name={mine ? undefined : whose}
+      canStart={webAppsOn(db, w) > 0}
+      onStart={async () => void toastResult(startWebSandbox(w.id), "Starting…")}
+      onRestart={async () => {
+        const ok = await confirm({
+          title: `Restart ${whose}?`,
+          description:
+            "Every app in it restarts from scratch and is unavailable for a few seconds. To restart a single app, use Restart app in its menu instead.",
+          confirmText: "Restart",
+        })
+        if (ok) toastResult(restartWebSandbox(w.id), "Restarting…")
+      }}
+      onStop={async () => {
+        const ok = await confirm({
+          title: `Stop ${whose}?`,
+          description: `Every app in it goes offline and open connections close. The apps stay turned on and come back when someone starts the sandbox again.${admin ? "" : " Its Workspace Admins are told that a System Admin stopped it."}`,
+          confirmText: "Stop",
+          destructive: true,
+        })
+        if (!ok) return
+        stopWebSandbox(w.id, me.id)
+        toast.success("Web sandbox stopped")
+      }}
+    />
   )
 }
 
@@ -747,7 +609,7 @@ export function WebSandboxPanel({ w }: { w: Workspace }) {
   const db = useDb()
   const me = useMe()
   const box = webSandboxOf(db, w.id)
-  const summary = sandboxSummary(box, webAppsOn(db, w))
+  const summary = sandboxSummary(db, w, box, webAppsOn(db, w))
   const can = isWorkspaceAdmin(db, me, w) || isSysAdmin(me)
   const { web_cpus: cpus, web_mem_mb: memMb } = db.config.vm
   return (
@@ -766,7 +628,7 @@ export function WebSandboxPanel({ w }: { w: Workspace }) {
             Web sandbox: {summary.label}.
           </p>
         </div>
-        {can && hostingOn(db) && <SandboxButtons w={w} box={box} />}
+        {can && hostingOn(db) && <WebSandboxButtons w={w} box={box} />}
       </div>
       <p className="mt-2 border-t pt-2 text-xs text-muted-foreground">
         All apps in this workspace share one sandbox with {plural(cpus, "CPU core")} and {memMb >= 1024 ? `${+(memMb / 1024).toFixed(1)} GB` : `${memMb} MB`} of
@@ -792,7 +654,7 @@ export function WebSandboxesList() {
     <ul className="divide-y rounded-xl border bg-card">
       {boxes.map((box) => {
         const w = db.workspaces.find((x) => x.id === box.workspaceId)!
-        const summary = sandboxSummary(box, null)
+        const summary = sandboxSummary(db, w, box, null)
         const apps = sitesOf(db, w.id).filter((s) => s.enabled)
         const publicApps = apps.filter((app) => app.visibility === "public").length
         return (
@@ -810,7 +672,7 @@ export function WebSandboxesList() {
                 {ownerLabel(db, w)} · {apps.map((app) => app.name).join(", ") || "no apps turned on"} · {summary.detail}
               </p>
             </div>
-            {hostingOn(db) && <SandboxButtons w={w} box={box} named />}
+            {hostingOn(db) && <WebSandboxButtons w={w} box={box} named />}
           </li>
         )
       })}

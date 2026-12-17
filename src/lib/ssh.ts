@@ -192,5 +192,5 @@ export function recentlyAuthenticated(db: Db, userId: ID): boolean {
 
 export const sshHomesTotal = (w: Workspace) => Object.values(w.sshHomesMb).reduce((a, b) => a + b, 0)
 
-/** Total disk used by a workspace, including members' SSH home folders. */
-export const diskUsedMb = (w: Workspace) => w.usageMb.workspace + w.usageMb.cache + w.usageMb.uploads + sshHomesTotal(w)
+/** Total disk used by a workspace, including members' SSH home folders and container services. */
+export const diskUsedMb = (w: Workspace) => w.usageMb.workspace + w.usageMb.cache + w.usageMb.uploads + w.usageMb.services + sshHomesTotal(w)

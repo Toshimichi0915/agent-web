@@ -21,7 +21,7 @@ import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdow
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { useBusy } from "@/hooks/use-busy"
-import { deleteCredential, deleteMcpServer, saveCredential, saveMcpServer, type Result } from "@/lib/actions"
+import { deleteCredential, deleteMcpServer, resourceUsage, saveCredential, saveMcpServer, type Result } from "@/lib/actions"
 import { plural, relTime } from "@/lib/format"
 import { canWriteScoped, creatableScopes, isSysAdmin, scopeLabel } from "@/lib/perms"
 import { confirm, useDb, useMe } from "@/lib/store"
@@ -272,7 +272,7 @@ type Kind<T extends Resource> = {
   meta: (item: T) => React.ReactNode
   about: string
   deleteNote: string
-  deleteImpact: string
+  deleteImpact: (db: Db, id: ID) => string
   remove: (id: ID) => Result
   Form: React.ComponentType<FormProps<T>>
   signIn?: (item: T) => Credential | null
@@ -291,7 +291,20 @@ const CREDENTIAL: Kind<Credential> = {
       : c.storage.map((s) => `${s.domain} (${plural(s.cookies, "cookie")})`).join(", "),
   about: "Credentials let the agent sign in to other services. A session can use one only after a person approves it.",
   deleteNote: "The encrypted secret is destroyed and cannot be recovered.",
-  deleteImpact: "Running sessions that use it will be aborted, and schedules that use it will stop until fixed.",
+  deleteImpact: (db, id) => {
+    const used = db.workspaces.map((w) => ({ w, ...resourceUsage(db, w.id, "credential", id) }))
+    const off = used.flatMap(({ w, webSites, services }) => [
+      ...webSites.map((x) => `web app ${x.name} (${w.name})`),
+      ...services.map((x) => `service ${x.name} (${w.name})`),
+    ])
+    return [
+      "Running sessions that use it will be aborted, and schedules that use it will stop until fixed.",
+      off.length && `These use it and will be turned off: ${off.join(", ")}.`,
+      off.length && "Other web apps and services in the same workspace may restart. Volumes are kept.",
+    ]
+      .filter(Boolean)
+      .join(" ")
+  },
   remove: (id) => (deleteCredential(id), { ok: true, value: undefined }),
   Form: CredentialForm,
   signIn: (c) => (c.kind === "storage_state" ? c : null),
@@ -311,7 +324,7 @@ const CONNECTOR: Kind<McpServer> = {
   ),
   about: "Connectors give the agent extra tools, such as an issue tracker or internal docs, through a remote MCP server.",
   deleteNote: "The stored headers are destroyed and cannot be recovered.",
-  deleteImpact: "Sessions that use it will be aborted.",
+  deleteImpact: () => "Sessions that use it will be aborted.",
   remove: (id) => (deleteMcpServer(id), { ok: true, value: undefined }),
   Form: ConnectorForm,
 }
@@ -356,7 +369,7 @@ function Manager<T extends Resource>({
             <p>{kind.deleteNote}</p>
             {ws.length > 0 && (
               <p>
-                It is enabled on {ws.join(", ")}. {kind.deleteImpact}
+                It is enabled on {ws.join(", ")}. {kind.deleteImpact(db, item.id)}
               </p>
             )}
           </>

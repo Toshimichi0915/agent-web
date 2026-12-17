@@ -6,6 +6,7 @@ import {
   CircleCheckIcon,
   CircleXIcon,
   ClipboardCheckIcon,
+  ContainerIcon,
   FolderOpenIcon,
   GlobeIcon,
   InfoIcon,
@@ -19,6 +20,7 @@ import {
 import * as React from "react"
 
 import { Markdown } from "@/components/chat/markdown"
+import { ServiceFields } from "@/components/services"
 import { BlockedNotice, confirmAbort, envClashes, ModeBadge, ResourceChecklist, SignInOverlaps } from "@/components/sessions"
 import { Callout, ConfBadge, IntegrityBadge, KindBadge, PiBadge, Pill, RowButton, toastResult } from "@/components/shared"
 import { Button } from "@/components/ui/button"
@@ -31,11 +33,12 @@ import { CHECK_KIND_LABEL, checkSummary, triggerText, whenFound } from "@/lib/ch
 import { ACCESS_NOUN, CREDENTIAL_NOUN, namesYouSee, plural, relTime } from "@/lib/format"
 import { canDecide, userName } from "@/lib/perms"
 import { describeRule, nextRuns, NO_RUNS, ruleReadable, runTime, startText, type RuleSpec } from "@/lib/rrule"
+import { serviceAdmission, serviceProblems, serviceSpecOf } from "@/lib/services"
 import { actionText, approvalTitle, SOURCE_LABEL, startBlocked, triedText, wasRead } from "@/lib/sessions"
 import { decideApproval, type Decision } from "@/lib/sim"
 import { sessionProvenance } from "@/lib/skills"
 import { setDraft, useDb, useDraft, useMe } from "@/lib/store"
-import type { Access, Approval, ApprovalKind, GateBFinding, ScheduleSpec, Session, WebSiteSpec } from "@/lib/types"
+import type { Access, Approval, ApprovalKind, GateBFinding, ScheduleSpec, ServiceSpec, Session, WebSiteSpec } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { hasProblems, hostingOn, specOf, specProblems } from "@/lib/web"
 
@@ -46,6 +49,7 @@ const ICON: Record<ApprovalKind, typeof KeyRoundIcon> = {
   rollback_to_plan: Undo2Icon,
   schedule_register: CalendarClockIcon,
   web_site_register: GlobeIcon,
+  service_register: ContainerIcon,
   classifier_override: ShieldAlertIcon,
 }
 const PLAN_LIMIT = 32 * 1024
@@ -218,6 +222,7 @@ export function ApprovalCard({
   const [mcpServerIds, setMcpServerIds] = React.useState(a.payload.mcpServerIds ?? [])
   const [prompt, setPrompt] = React.useState(a.payload.schedule?.prompt ?? "")
   const [site, setSite] = React.useState<WebSiteSpec | null>(() => (a.payload.site ? specOf(a.payload.site) : null))
+  const [service, setService] = React.useState<ServiceSpec | null>(() => (a.payload.service ? serviceSpecOf(a.payload.service) : null))
   const [rejecting, setRejecting] = React.useState(false)
   const [reason, setReason] = React.useState("")
   const [busy, run] = useBusy()
@@ -296,6 +301,8 @@ export function ApprovalCard({
   const checkLine = (spec: ScheduleSpec) =>
     spec.checkKind === "none" ? CHECK_KIND_LABEL.none : `${CHECK_KIND_LABEL[spec.checkKind]}: ${checkSummary(db, spec)}`
   const siteProblem = a.kind === "web_site_register" && (!site || !hostingOn(db) || hasProblems(specProblems(db, w, site)))
+  const serviceBlocked = a.kind === "service_register" ? serviceAdmission(db, w) : null
+  const serviceProblem = a.kind === "service_register" && (!service || !!serviceBlocked || Object.keys(serviceProblems(db, w, service)).length > 0)
   const note = perm.why ? (canReject ? perm.why : `You can view this request but not decide it. ${perm.why}`) : null
   const blocked = plan ? startBlocked(db, w) : null
 
@@ -313,8 +320,17 @@ export function ApprovalCard({
         ...(plan ? { planMd, credentialIds, mcpServerIds } : {}),
         ...(schedule ? { schedule: { ...schedule, prompt: script ? "" : prompt } } : {}),
         ...(site ? { site } : {}),
+        ...(service ? { service } : {}),
       },
-      override ? "Allowed once" : plan ? "Plan approved. The agent is starting." : site ? "Approved. The app is starting." : "Approved",
+      override
+        ? "Allowed once"
+        : plan
+          ? "Plan approved. The agent is starting."
+          : site
+            ? "Approved. The app is starting."
+            : service
+              ? "Approved. The service is starting."
+              : "Approved",
     )
   }
 
@@ -601,6 +617,32 @@ export function ApprovalCard({
         </>
       )}
 
+      {a.kind === "service_register" && service && (
+        <>
+          <Review review={reviewOf(a.payload.gateB)} subject="request" />
+          <div className="space-y-5 border-t px-4 py-3.5">
+            <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              Asked from a session in <ModeBadge mode={a.payload.originMode ?? session.mode} plain /> mode.
+            </p>
+            <AgentReason text={a.payload.reason} />
+            {serviceBlocked && (
+              <Callout tone="amber" title="This request can't be approved right now">
+                {serviceBlocked}
+              </Callout>
+            )}
+            <p className="text-xs text-muted-foreground">
+              Check which image it runs and what it stores. {canApprove && "You can change any setting before approving. "}Approving downloads the image and
+              starts the service right away; it keeps running after this session ends.
+            </p>
+            <ServiceFields w={w} value={service} onChange={setService} idPrefix={`${id}-service`} disabled={!canApprove} review />
+          </div>
+          <div className="border-t px-4 py-3.5">
+            <h3 className={HEADING}>What the agent read before asking</h3>
+            <SourcesRead accesses={accesses} session={session} empty="Nothing private or untrusted." />
+          </div>
+        </>
+      )}
+
       {override && (
         <div className="space-y-3 border-t px-4 py-3.5">
           <p className="text-sm">
@@ -668,7 +710,7 @@ export function ApprovalCard({
             <Button
               variant={override ? "outline" : "default"}
               onClick={() => void approve()}
-              disabled={busy || !canApprove || planProblem || promptProblem || siteProblem || changed === null || !!blocked}
+              disabled={busy || !canApprove || planProblem || promptProblem || siteProblem || serviceProblem || changed === null || !!blocked}
               aria-describedby={blocked ? `${id}-blocked` : changed === null ? `${id}-gone` : undefined}
             >
               <CheckIcon />{" "}

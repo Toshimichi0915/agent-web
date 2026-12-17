@@ -1,5 +1,6 @@
 import { CHECK_DEFAULTS } from "./checks"
 import { ago, DAY, HOUR, MIN } from "./format"
+import { servicesUsageMb } from "./services"
 import { sha256Hex, utf8Bytes } from "./skills"
 import type {
   Access,
@@ -27,7 +28,7 @@ import type {
   Workspace,
 } from "./types"
 
-export const DB_VERSION = 23
+export const DB_VERSION = 24
 
 const f = (name: string, content: string, modifiedAgo = 2 * DAY): FsNode => ({
   name,
@@ -487,6 +488,7 @@ function ws(p: Partial<Workspace> & Pick<Workspace, "id" | "name" | "ownerKind" 
     sshEnabled: true,
     sshAllowInternalEgress: false,
     webAllowInternalEgress: false,
+    serviceAllowInternalEgress: false,
     maxDailyUsd: 20,
     dailyUsd: 20,
     defaultSessionUsd: null,
@@ -497,7 +499,7 @@ function ws(p: Partial<Workspace> & Pick<Workspace, "id" | "name" | "ownerKind" 
     enabledDofIds: [],
     enabledCredentialIds: [],
     enabledMcpServerIds: [],
-    usageMb: { workspace: 420, cache: 880, uploads: 12 },
+    usageMb: { workspace: 420, cache: 880, uploads: 12, services: 0 },
     sshHomesMb: {},
     files: d("workspace", [f("README.md", "# scratch\n\nPersonal experiments.\n")]),
     repos: [],
@@ -1571,6 +1573,71 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
     })
   }
 
+  // 6c — request_service pending (Plan origin)
+  {
+    const b = builder("s_svc", 26 * MIN, "plan")
+    b.snapshot({
+      ...W_API_SNAPSHOT,
+      actorUserId: "u_bob",
+      userCustomInstructions: BOB_CUSTOM_INSTRUCTIONS,
+      availableSkills: [...personalSkillsFor("u_bob"), ...W_API_SNAPSHOT.availableSkills!.filter((s) => s.source === "workspace")],
+    })
+    b.user("We need a Redis the sync worker can use as a queue while we develop it. It should survive restarts.", "u_bob")
+    b.tool(
+      "service_list",
+      {},
+      "db  db.service.hortus:5432  postgres:17  db-data -> /var/lib/postgresql/data  running\nsearch  search.service.hortus:7700  ghcr.io/acme/search:2.4  search-index -> /index  running",
+    )
+    b.say("There is no Redis here yet. I'm asking to add one with its own volume, so the queue is kept when it restarts.")
+    const callId = b.call("request_service", {
+      name: "queue",
+      image: "redis:8",
+      ports: [6379],
+      command: ["redis-server", "--appendonly", "yes"],
+      volumes: [{ name: "queue-data", mount_path: "/data" }],
+    })
+    sessions.push(
+      sess(
+        {
+          id: "s_svc",
+          workspaceId: "w_api",
+          title: "Queue for the sync worker",
+          status: "awaiting_approval",
+          initiatorUserId: "u_bob",
+          currentActorUserId: "u_bob",
+        },
+        b,
+      ),
+    )
+    ap({
+      id: "a_svc",
+      kind: "service_register",
+      sessionId: "s_svc",
+      requestedBy: "u_bob",
+      created: ago(22 * MIN),
+      payload: {
+        callId,
+        originMode: "plan",
+        reason: "The sync worker needs a queue that keeps its jobs between sessions and restarts.",
+        service: {
+          name: "queue",
+          image: "redis:8",
+          entrypoint: "",
+          command: "redis-server --appendonly yes",
+          ports: [6379],
+          env: [],
+          credentialIds: [],
+          registryCredentialId: null,
+          healthcheck: "redis-cli ping",
+          memoryMb: 256,
+          stopGraceS: 10,
+          mounts: [{ volumeId: null, newName: "queue-data", mountPath: "/data", readOnly: false }],
+        },
+        gateB: [{ severity: "info", text: "The request matches what the user asked for. The image is a well-known public one and gets no credentials." }],
+      },
+    })
+  }
+
   // 7 — queued
   {
     const b = builder("s_queue", 3 * MIN, "execution")
@@ -2082,6 +2149,8 @@ export const DEFAULT_CONFIG: HortusConfig = {
     public_max_conns_per_ip: 48,
     public_max_stream_min: 60,
   },
+  services: { enabled: true, max_services_per_workspace: 8, max_volumes_per_workspace: 16, pull_timeout_s: 300, allowed_registries: null },
+  containers: { execution_podman_enabled: true, registry_cache_enabled: true, registry_cache_max_mb: 4096, max_blob_mb: 2048, registry_mirrors: [] },
   model_presets: [
     {
       id: "mp_balanced",
@@ -2148,7 +2217,7 @@ export const DEFAULT_CONFIG: HortusConfig = {
   vm: {
     cpus: 2,
     mem_mb: 4096,
-    scratch_mb: 8192,
+    scratch_mb: 16384,
     max_concurrent: 8,
     max_login: 2,
     max_inspect: 2,
@@ -2157,6 +2226,11 @@ export const DEFAULT_CONFIG: HortusConfig = {
     web_cpus: 2,
     web_mem_mb: 2048,
     web_scratch_mb: 4096,
+    max_service: 4,
+    service_cpus: 2,
+    service_mem_mb: 2048,
+    service_scratch_mb: 8192,
+    service_disk_mb: 16384,
     inspect_idle_timeout_s: 60,
     idle_timeout_min: 15,
     shell_idle_timeout_min: 10,
@@ -2227,9 +2301,9 @@ export function seedDb(): Db {
       dailyUsd: 25,
       defaultSessionUsd: 5,
       enabledDofIds: ["d_slack_eng", "d_gh_issues", "d_handbook", "d_incidents", "d_logs_w_api"],
-      enabledCredentialIds: ["c_gh_push", "c_aws_stg", "c_grafana", "c_npm"],
+      enabledCredentialIds: ["c_gh_push", "c_aws_stg", "c_grafana", "c_npm", "c_pg", "c_ghcr"],
       enabledMcpServerIds: ["m_linear", "m_sentry"],
-      usageMb: { workspace: 2140, cache: 6480, uploads: 86 },
+      usageMb: { workspace: 2140, cache: 5120, uploads: 86, services: 0 },
       sshHomesMb: { u_alice: 612, u_bob: 148 },
       files: apiFiles,
       repos: apiRepos,
@@ -2258,7 +2332,7 @@ export function seedDb(): Db {
       enabledDofIds: ["d_handbook", "d_incidents", "d_logs_w_growth"],
       enabledCredentialIds: ["c_vercel"],
       enabledMcpServerIds: ["m_figma", "m_sentry"],
-      usageMb: { workspace: 980, cache: 1500, uploads: 240 },
+      usageMb: { workspace: 980, cache: 1500, uploads: 240, services: 0 },
       // site-wt-pricing is a git worktree of site (same AGENTS.md and skills, another branch).
       files: d("workspace", [
         d(
@@ -2298,7 +2372,7 @@ export function seedDb(): Db {
         "Credential “vercel-growth” (owned by the growth group) is turned on here, but this workspace can't use it any more. Turn it off under Data & access.",
       enabledDofIds: ["d_logs_w_infra"],
       enabledCredentialIds: ["c_aws_stg", "c_vercel"],
-      usageMb: { workspace: 8700, cache: 420, uploads: 0 },
+      usageMb: { workspace: 8700, cache: 420, uploads: 0, services: 0 },
       files: d("workspace", [
         d("runbooks", [
           d(".agents", [d("skills", [d("rotate-keys", [f("SKILL.md", INFRA_SKILL_MD, 10 * DAY)])])]),
@@ -2310,7 +2384,7 @@ export function seedDb(): Db {
     ws({ id: "w_bob", name: "sandbox", ownerKind: "user", ownerId: "u_bob", modelPresetId: "mp_economy", enabledDofIds: ["d_logs_w_bob"] }),
   ]
 
-  return {
+  const db: Db = {
     version: DB_VERSION,
     authUserId: "u_alice",
     users: [
@@ -2507,6 +2581,128 @@ export function seedDb(): Db {
       { workspaceId: "w_api", status: "running", error: null, since: ago(2 * DAY) },
       { workspaceId: "w_growth", status: "stopped", error: null, since: ago(2 * DAY) },
     ],
+    services: [
+      {
+        id: "svc_db",
+        workspaceId: "w_api",
+        createdBy: "u_alice",
+        name: "db",
+        image: "postgres:17",
+        entrypoint: "",
+        command: "",
+        ports: [5432],
+        env: [{ key: "POSTGRES_DB", value: "acme" }],
+        credentialIds: ["c_pg"],
+        registryCredentialId: null,
+        healthcheck: "pg_isready -U postgres",
+        memoryMb: 1024,
+        stopGraceS: 30,
+        mounts: [{ volumeId: "vol_db", newName: "", mountPath: "/var/lib/postgresql/data", readOnly: false }],
+        enabled: true,
+        resolvedDigest: "sha256:5b1f0c8e2a7d4936b0c1e5f7a89d23446f0e9b7c1d582a3e6f4b90817c2d5e3a",
+        lastError: null,
+        created: ago(26 * DAY),
+        updated: ago(9 * DAY),
+        process: "running",
+        exitCode: null,
+        logs: [
+          { at: ago(2 * DAY), stream: "out", text: "Starting postgres:17 (5b1f0c8e2a7d)" },
+          { at: ago(2 * DAY), stream: "err", text: "LOG:  database system is ready to accept connections" },
+          { at: ago(2 * DAY), stream: "out", text: "Ready. Accepting connections on db.service.hortus:5432" },
+          { at: ago(50 * MIN), stream: "err", text: "LOG:  checkpoint complete: wrote 214 buffers (1.3%)" },
+        ],
+      },
+      {
+        id: "svc_search",
+        workspaceId: "w_api",
+        createdBy: "u_bob",
+        name: "search",
+        image: "ghcr.io/acme/search:2.4",
+        entrypoint: "",
+        command: "serve --index /index",
+        ports: [7700],
+        env: [],
+        credentialIds: [],
+        registryCredentialId: "c_ghcr",
+        healthcheck: "",
+        memoryMb: 512,
+        stopGraceS: 10,
+        mounts: [{ volumeId: "vol_search", newName: "", mountPath: "/index", readOnly: false }],
+        enabled: true,
+        resolvedDigest: "sha256:c20a94de71b35f8806e1d2c9437ab5fe0c6d18f2937b4ea05d1c86f7b3a29e40",
+        lastError: "image_pull_failed",
+        created: ago(18 * DAY),
+        updated: ago(5 * HOUR),
+        process: "running",
+        exitCode: null,
+        logs: [
+          { at: ago(2 * DAY), stream: "out", text: "Starting ghcr.io/acme/search:2.4 (c20a94de71b3)" },
+          { at: ago(2 * DAY), stream: "out", text: "Ready. Accepting connections on search.service.hortus:7700" },
+          { at: ago(5 * HOUR), stream: "out", text: "Downloading ghcr.io/acme/search:2.4… The current version keeps running." },
+          { at: ago(5 * HOUR), stream: "err", text: "Could not download ghcr.io/acme/search:2.4: the registry did not answer in time" },
+          { at: ago(5 * HOUR), stream: "err", text: "The previous version keeps running." },
+        ],
+      },
+      {
+        id: "svc_mail",
+        workspaceId: "w_api",
+        createdBy: "u_alice",
+        name: "mail-catcher",
+        image: "axllent/mailpit:v1.21",
+        entrypoint: "",
+        command: "",
+        ports: [1025, 8025],
+        env: [{ key: "MP_MAX_MESSAGES", value: "500" }],
+        credentialIds: [],
+        registryCredentialId: null,
+        healthcheck: "",
+        memoryMb: null,
+        stopGraceS: 10,
+        mounts: [],
+        enabled: false,
+        resolvedDigest: "sha256:0e7d52b1c9f64a380b15d7e2f6a3c8914d20be67f5a1938c7e4b06d2f9a5c713",
+        lastError: null,
+        created: ago(15 * DAY),
+        updated: ago(6 * DAY),
+        process: "starting",
+        exitCode: null,
+        logs: [{ at: ago(6 * DAY), stream: "out", text: "Stopped (service turned off)" }],
+      },
+    ],
+    serviceVolumes: [
+      {
+        id: "vol_db",
+        workspaceId: "w_api",
+        name: "db-data",
+        lastServiceName: "db",
+        createdBy: "u_alice",
+        created: ago(26 * DAY),
+        updated: ago(26 * DAY),
+        sizeMb: 412,
+      },
+      {
+        id: "vol_search",
+        workspaceId: "w_api",
+        name: "search-index",
+        lastServiceName: "search",
+        createdBy: "u_bob",
+        created: ago(18 * DAY),
+        updated: ago(18 * DAY),
+        sizeMb: 180,
+      },
+      {
+        id: "vol_mongo",
+        workspaceId: "w_api",
+        name: "mongo-data",
+        lastServiceName: "mongo",
+        createdBy: "u_bob",
+        created: ago(60 * DAY),
+        updated: ago(31 * DAY),
+        sizeMb: 96,
+      },
+    ],
+    serviceSandboxes: [{ workspaceId: "w_api", status: "running", error: null, since: ago(2 * DAY), unusedImagesMb: 210 }],
+    imageCacheMb: 1480,
     loginVms: [],
     enrollCodes: [
       { id: "9f2c41ab", role: "member", createdBy: "u_alice", expiresAt: ago(-2 * DAY), created: ago(DAY) },
@@ -2812,6 +3008,40 @@ export function seedDb(): Db {
         acl: [{ kind: "group", id: "g_platform" }],
         created: ago(50 * DAY),
         updated: ago(50 * DAY),
+      },
+      {
+        id: "c_pg",
+        scope: "group:g_platform",
+        name: "dev-database",
+        createdBy: "u_alice",
+        kind: "env",
+        description: "Admin password of the shared development database",
+        confidentiality: "PRIVATE",
+        targetDomains: [],
+        env: [{ key: "POSTGRES_PASSWORD", value: "dev-only-0000000000", secret: true }],
+        storage: [],
+        acl: [],
+        created: ago(26 * DAY),
+        updated: ago(26 * DAY),
+      },
+      {
+        id: "c_ghcr",
+        scope: "group:g_platform",
+        name: "ghcr-pull",
+        createdBy: "u_alice",
+        kind: "env",
+        description: "Downloads private images from ghcr.io/acme",
+        confidentiality: "PRIVATE",
+        targetDomains: [],
+        env: [
+          { key: "REGISTRY_USERNAME", value: "acme-bot", secret: false },
+          { key: "REGISTRY_PASSWORD", value: "ghp_000000000000000000000000", secret: true },
+          { key: "REGISTRY_SERVER", value: "ghcr.io", secret: false },
+        ],
+        storage: [],
+        acl: [],
+        created: ago(26 * DAY),
+        updated: ago(26 * DAY),
       },
       {
         id: "c_vercel",
@@ -3225,6 +3455,26 @@ export function seedDb(): Db {
         created: ago(36 * MIN),
       },
       {
+        id: "n_svc1",
+        workspaceId: "w_api",
+        userId: "u_alice",
+        sessionId: "s_svc",
+        eventType: "service_approval_needed",
+        title: "Queue for the sync worker",
+        read: false,
+        created: ago(22 * MIN),
+      },
+      {
+        id: "n_svc2",
+        workspaceId: "w_api",
+        userId: "u_alice",
+        sessionId: null,
+        eventType: "service_update_failed",
+        title: "Service “search” in platform-api",
+        read: false,
+        created: ago(5 * HOUR),
+      },
+      {
         id: "n_web2",
         workspaceId: "w_api",
         userId: "u_alice",
@@ -3341,6 +3591,7 @@ export function seedDb(): Db {
           "rollback_approval_needed",
           "schedule_approval_needed",
           "web_site_approval_needed",
+          "service_approval_needed",
           "classifier_halted",
           "workspace_config_invalid",
           "resource_revoked",
@@ -3351,6 +3602,9 @@ export function seedDb(): Db {
           "quota_exceeded",
           "web_site_crashed",
           "web_vm_stopped",
+          "service_crashed",
+          "service_vm_stopped",
+          "service_update_failed",
           "schedule_check_failed",
           "schedule_check_error",
         ],
@@ -3384,4 +3638,6 @@ export function seedDb(): Db {
     paused: false,
     hostFreeDiskMb: 182_400,
   }
+  for (const w of db.workspaces) w.usageMb.services = servicesUsageMb(db, w.id)
+  return db
 }

@@ -2,6 +2,7 @@ import { cn } from "cn"
 import {
   CirclePauseIcon,
   CirclePlayIcon,
+  ContainerIcon,
   CpuIcon,
   GlobeIcon,
   KeyRoundIcon,
@@ -33,6 +34,7 @@ import {
 } from "@/components/editors"
 import { CredentialsManager, McpManager } from "@/components/resources"
 import { CheckSandboxesList } from "@/components/schedule-checks"
+import { ServiceSandboxesList } from "@/components/services"
 import { BlockedNotice } from "@/components/sessions"
 import {
   BlockedDialog,
@@ -41,6 +43,7 @@ import {
   CopyButton,
   CopyField,
   EmptyState,
+  IconBtn,
   NOT_BLOCKED,
   PageHeader,
   Pill,
@@ -91,20 +94,28 @@ import {
 import { fullTime, isPast, listAnd, mb, plural, relTime, resetTime, usd } from "@/lib/format"
 import { activeAdmins, dailyUsage, isOnlyAdmin, ownerLabel, uncoveredFor, userName } from "@/lib/perms"
 import { defaultPreset, presetNeedsSetup, workspacePreset } from "@/lib/presets"
+import { purgeImageCache, setServicesFeature } from "@/lib/service-actions"
+import { isHostedHere, liveServiceSandboxes, servicesOn } from "@/lib/services"
 import { startBlocked } from "@/lib/sessions"
 import { liveSshSandboxes, sshEndpoint } from "@/lib/ssh"
 import { confirm, getMe, useDb, useMe } from "@/lib/store"
 import { toast } from "@/lib/toast"
-import type { CidrRule, Db, Group, HortusConfig, ID, Platform, Role, User, Workspace } from "@/lib/types"
+import type { CidrRule, Db, Group, HortusConfig, ID, Platform, RegistryMirror, Role, User, Workspace } from "@/lib/types"
 import { liveWebSandboxes, SUBDOMAIN_RE, webHostingOn } from "@/lib/web"
 import { confirmDeleteWorkspace } from "./account"
 import { AiModels } from "./providers"
 import { ChatTriggers, DataSources, Integrations } from "./sources"
 
 function onlyAdminNote(db: Db, userId: ID, groups: Group[] = db.groups): string {
-  const names = groups.filter((g) => isOnlyAdmin(db, g.id, userId)).map((g) => g.name)
-  if (!names.length) return ""
-  return `${userName(db, userId)} is the only admin of ${listAnd(names)}. Until someone else is made an admin, scheduled runs there are blocked and nobody can manage ${names.length === 1 ? "its" : "their"} workspaces.`
+  const only = groups.filter((g) => isOnlyAdmin(db, g.id, userId))
+  if (!only.length) return ""
+  const one = only.length === 1
+  const owning = db.workspaces.some((w) => w.ownerKind === "group" && only.some((g) => g.id === w.ownerId))
+  return `${userName(db, userId)} is the only admin of ${listAnd(only.map((g) => g.name))}. ${
+    owning
+      ? `Web apps and services in ${one ? "its" : "their"} workspaces stop, scheduled runs there are blocked and nobody can manage those workspaces until someone else is made an admin. That admin then has to start the web apps and services again.`
+      : `Until someone else is made an admin, nobody can manage ${one ? "that group" : "those groups"}.`
+  }`
 }
 
 function ExternalIdsForm({ user, onDone }: { user: User; onDone: () => void }) {
@@ -175,7 +186,7 @@ function Users() {
             <ul className="list-disc space-y-0.5 pl-5">
               <li>Sessions they are driving are aborted or handed back as “waiting”.</li>
               <li>Their SSH connections are closed and their SSH keys stop working.</li>
-              {personal > 0 && <li>Sessions in their {plural(personal, "personal workspace")} are aborted.</li>}
+              {personal > 0 && <li>Sessions in their {plural(personal, "personal workspace")} are aborted, and web apps and services there stop.</li>}
               <li>Their pending approvals are voided. Their data is kept.</li>
               {onlyAdmin && <li>{onlyAdmin}</li>}
             </ul>
@@ -846,7 +857,7 @@ function AdminWorkspaces() {
     <>
       <PageHeader
         title="Workspaces"
-        description="Every workspace on this instance. You can create and delete them and set their AI model preset, quota, daily ceiling, network, SSH and web app rules; workspace-level settings belong to each workspace's admins."
+        description="Every workspace on this instance. You can create and delete them and set their AI model preset, quota, daily ceiling, network, SSH, web app and service rules; workspace-level settings belong to each workspace's admins."
         actions={
           <Button onClick={() => setOpen(true)}>
             <PlusIcon /> New workspace
@@ -881,6 +892,7 @@ function AdminWorkspaces() {
                       {!w.sshEnabled ? <Pill>SSH off</Pill> : w.sshAllowInternalEgress && <Pill>SSH reaches internal network</Pill>}
                       {db.webSites.some((s) => s.workspaceId === w.id && s.enabled && s.visibility === "public") && <Pill tone="amber">Public web app</Pill>}
                       {w.webAllowInternalEgress && <Pill>Web apps reach internal network</Pill>}
+                      {w.serviceAllowInternalEgress && <Pill>Services reach internal network</Pill>}
                     </div>
                     <p className="truncate text-xs text-muted-foreground">
                       {w.ownerKind === "group" ? `Group · ${ownerLabel(db, w)}` : `Personal · ${ownerLabel(db, w)}`} · Models: {workspacePreset(db, w).name}
@@ -909,6 +921,11 @@ function AdminWorkspaces() {
                       <DropdownMenuItem asChild>
                         <Link to={`/settings/workspace/${w.id}/web`}>
                           <GlobeIcon /> Web apps
+                        </Link>
+                      </DropdownMenuItem>
+                      <DropdownMenuItem asChild>
+                        <Link to={`/settings/workspace/${w.id}/services`}>
+                          <ContainerIcon /> Services & volumes
                         </Link>
                       </DropdownMenuItem>
                       <DropdownMenuItem asChild>
@@ -952,6 +969,24 @@ function AdminWorkspaces() {
         }
       >
         <WebSandboxesList />
+      </Section>
+      <Section
+        title="Service sandboxes"
+        description={
+          servicesOn(db) ? (
+            "One per workspace that runs container services such as databases. They keep running until their services are turned off or someone stops them."
+          ) : (
+            <>
+              Container services are turned off. To turn them on, go to{" "}
+              <Link className="underline underline-offset-2" to="/settings/admin/system#services">
+                System → Container services
+              </Link>
+              .
+            </>
+          )
+        }
+      >
+        <ServiceSandboxesList />
       </Section>
       <Section
         title="Check sandboxes"
@@ -1215,6 +1250,7 @@ function Overview() {
   const lowDisk = db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb
   const sshOpen = liveSshSandboxes(db, (v) => v.connections > 0).length
   const webLive = liveWebSandboxes(db).length
+  const servicesLive = liveServiceSandboxes(db).length
   const rows = db.usageDaily
     .filter((u) => u.bucket === "global")
     .sort((a, b) => a.day.localeCompare(b.day))
@@ -1230,6 +1266,7 @@ function Overview() {
     { k: "Pending approvals", v: String(waitingApproval), sub: "across all workspaces" },
     { k: "SSH sandboxes", v: `${sshOpen} of ${db.config.vm.max_shell}`, sub: sshEndpoint(db) ? "with open connections" : "SSH server is off" },
     { k: "Web sandboxes", v: `${webLive} of ${db.config.vm.max_web}`, sub: webHostingOn(db) ? "hosting web apps" : "web hosting is off" },
+    { k: "Service sandboxes", v: `${servicesLive} of ${db.config.vm.max_service}`, sub: servicesOn(db) ? "running containers" : "container services are off" },
     { k: "Active users", v: String(db.users.filter((u) => !u.disabled).length), sub: plural(db.workspaces.length, "workspace") },
     {
       k: "Server free disk",
@@ -1529,6 +1566,8 @@ function System() {
       </Section>
       <SshServer />
       <WebHosting />
+      <ContainerServices />
+      <TemporaryContainers />
       <Section title="Sandboxes" description="Every session runs in its own isolated sandbox. Set how big each one is and how many may run at once.">
         <Rows>
           <NumRow id="v-cpus" label="CPU cores per sandbox" value={c.vm.cpus} min={1} max={64} restart onSet={(x, n) => (x.vm.cpus = n)} />
@@ -1536,6 +1575,7 @@ function System() {
           <NumRow
             id="v-scratch"
             label="Temporary disk per sandbox"
+            description={c.containers.execution_podman_enabled ? "Also holds images and data of temporary containers." : undefined}
             suffix="MB"
             value={c.vm.scratch_mb}
             min={256}
@@ -1622,6 +1662,55 @@ function System() {
             min={256}
             restart
             onSet={(x, n) => (x.vm.web_scratch_mb = n)}
+          />
+          <NumRow
+            id="v-service"
+            label="Service sandboxes at once"
+            description="One per workspace that runs container services. When all are in use, other workspaces can't start services; running ones are never stopped to make room."
+            value={c.vm.max_service}
+            min={1}
+            max={256}
+            restart
+            onSet={(x, n) => (x.vm.max_service = n)}
+          />
+          <NumRow
+            id="v-service-cpus"
+            label="CPU cores per service sandbox"
+            value={c.vm.service_cpus}
+            min={1}
+            max={64}
+            restart
+            onSet={(x, n) => (x.vm.service_cpus = n)}
+          />
+          <NumRow
+            id="v-service-mem"
+            label="Memory per service sandbox"
+            description="Shared by all services of a workspace. About 256 MB of it is kept for the sandbox itself."
+            suffix="MB"
+            value={c.vm.service_mem_mb}
+            min={512}
+            restart
+            onSet={(x, n) => (x.vm.service_mem_mb = n)}
+          />
+          <NumRow
+            id="v-service-scratch"
+            label="Temporary disk per service sandbox"
+            description="For what services store outside volumes. Cleared when the sandbox restarts."
+            suffix="MB"
+            value={c.vm.service_scratch_mb}
+            min={2048}
+            restart
+            onSet={(x, n) => (x.vm.service_scratch_mb = n)}
+          />
+          <NumRow
+            id="v-service-disk"
+            label="Services disk per workspace"
+            description="For volumes and downloaded images. A workspace with a larger disk quota gets a disk as large as its quota. Space is only taken up as it's needed, and counts toward the quota."
+            suffix="MB"
+            value={c.vm.service_disk_mb}
+            min={2048}
+            restart
+            onSet={(x, n) => (x.vm.service_disk_mb = n)}
           />
           <NumRow
             id="v-idle"
@@ -1923,9 +2012,6 @@ function WebHosting() {
   const wcfg = db.config.web
   const saved = () => toast.success("Saved")
   const [draft, setDraft] = React.useState(wcfg.base_domain ?? "")
-  React.useEffect(() => {
-    if (window.location.hash === "#web-hosting") document.getElementById("web-hosting")?.scrollIntoView({ block: "start" })
-  }, [])
   const consoleHost = (() => {
     try {
       return new URL(db.config.console.base_url).hostname
@@ -2152,6 +2238,289 @@ function WebHosting() {
 }
 
 const isLoopback = (listen: string) => /^(127\.|localhost|\[::1\]|::1)/.test(listen)
+
+const registryProblem = (v: string) =>
+  /^(?:localhost|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)(?::\d{1,5})?$/.test(v)
+    ? null
+    : "Enter just the host in lowercase, such as ghcr.io or registry.example.com:5000."
+
+function RestartLabel({ children }: { children: React.ReactNode }) {
+  return (
+    <span className="flex flex-wrap items-center gap-2">
+      {children} <Restart />
+    </span>
+  )
+}
+
+function ContainerServices() {
+  const db = useDb()
+  const cfg = db.config.services
+  const setOn = async (on: boolean) => {
+    if (!on) {
+      const live = liveServiceSandboxes(db).length
+      const ok = await confirm({
+        title: "Turn off container services?",
+        description: `Every service on this server stops${live ? `, including ${live === 1 ? "the one running service sandbox" : `all ${live} running service sandboxes`}` : ""}, and web apps that use one can't connect. Pending requests to add services are cancelled. Services, settings and volumes are kept.`,
+        confirmText: "Turn off",
+        destructive: true,
+      })
+      if (!ok) return
+    }
+    setServicesFeature(on)
+    toast.success("Saved")
+  }
+  const any = cfg.allowed_registries === null
+  return (
+    <Section
+      id="services"
+      className="scroll-mt-4"
+      title="Container services"
+      description="Lets workspaces keep databases, caches and other containers running, with volumes for their data. Each workspace's services run in one sandbox of their own."
+    >
+      <Rows>
+        <Row
+          label={<RestartLabel>Allow container services</RestartLabel>}
+          htmlFor="svc-on"
+          description="When off, services don't run. Workspace Admins can still turn them off, delete them and delete their volumes."
+        >
+          <Switch id="svc-on" checked={cfg.enabled} onCheckedChange={(v) => void setOn(v)} />
+        </Row>
+        {cfg.enabled && (
+          <>
+            <NumRow
+              id="svc-max"
+              label="Services per workspace"
+              value={cfg.max_services_per_workspace}
+              min={1}
+              max={16}
+              restart
+              onSet={(x, n) => (x.services.max_services_per_workspace = n)}
+            />
+            <NumRow
+              id="svc-max-volumes"
+              label="Volumes per workspace"
+              description="Including volumes no service uses."
+              value={cfg.max_volumes_per_workspace}
+              min={1}
+              max={64}
+              restart
+              onSet={(x, n) => (x.services.max_volumes_per_workspace = n)}
+            />
+            <NumRow
+              id="svc-pull"
+              label="Time limit for image downloads"
+              description="A download that takes longer fails, and the version already running is kept."
+              suffix="s"
+              value={cfg.pull_timeout_s}
+              min={30}
+              max={1800}
+              restart
+              onSet={(x, n) => (x.services.pull_timeout_s = n)}
+            />
+            <Row
+              label={<RestartLabel>Allow images from any registry</RestartLabel>}
+              htmlFor="svc-any-registry"
+              description="Turn off to only allow the registries you list. Services that already run keep their image."
+            >
+              <Switch
+                id="svc-any-registry"
+                checked={any}
+                onCheckedChange={(v) => {
+                  updateConfig((x) => void (x.services.allowed_registries = v ? null : ["docker.io"]))
+                  toast.success("Saved")
+                }}
+              />
+            </Row>
+            {cfg.allowed_registries && (
+              <div className="space-y-2 px-4 py-3">
+                <p className="text-sm font-medium">Allowed registries</p>
+                <StringListEditor
+                  value={cfg.allowed_registries}
+                  label="Registry to allow"
+                  placeholder="ghcr.io"
+                  validate={registryProblem}
+                  onChange={(v) => {
+                    if (!v.length) return void toast.error("Keep at least one registry. To stop limiting them, turn on “Allow images from any registry”.")
+                    updateConfig((x) => void (x.services.allowed_registries = v))
+                    toast.success("Saved")
+                  }}
+                />
+                <p className="text-xs text-muted-foreground">Docker Hub is docker.io. At least one registry has to stay on the list.</p>
+              </div>
+            )}
+          </>
+        )}
+      </Rows>
+    </Section>
+  )
+}
+
+function MirrorEditor() {
+  const db = useDb()
+  const { registry_mirrors: mirrors } = db.config.containers
+  const [draft, setDraft] = React.useState<RegistryMirror>({ prefix: "", location: "", insecure: false })
+  const [error, setError] = React.useState<string | null>(null)
+  const errorId = React.useId()
+  const save = (next: RegistryMirror[]) => {
+    updateConfig((x) => void (x.containers.registry_mirrors = next))
+    toast.success("Saved")
+  }
+  const add = () => {
+    const prefix = draft.prefix.trim().toLowerCase()
+    const location = draft.location.trim().toLowerCase()
+    const problem =
+      registryProblem(prefix.split("/")[0]) ??
+      registryProblem(location.split("/")[0]) ??
+      (isHostedHere(db, location.split("/")[0]) ? "A mirror can't be a service or web app that runs on this hortus server." : null) ??
+      (mirrors.some((m) => m.prefix === prefix) ? `${prefix} already has a mirror.` : null)
+    setError(problem)
+    if (problem) return
+    save([...mirrors, { prefix, location, insecure: draft.insecure }])
+    setDraft({ prefix: "", location: "", insecure: false })
+  }
+  const field = (key: "prefix" | "location", label: string, placeholder: string) => (
+    <Input
+      aria-label={label}
+      aria-invalid={!!error}
+      aria-describedby={error ? errorId : undefined}
+      value={draft[key]}
+      placeholder={placeholder}
+      onChange={(e) => {
+        setDraft((d) => ({ ...d, [key]: e.target.value }))
+        setError(null)
+      }}
+      onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), add())}
+      className="w-full font-mono text-[0.8125rem] sm:w-56"
+      spellCheck={false}
+      autoComplete="off"
+    />
+  )
+  return (
+    <div className="space-y-2 px-4 py-3">
+      <p className="flex flex-wrap items-center gap-2 text-sm font-medium">
+        Registry mirrors <Restart />
+      </p>
+      <p className="text-xs text-muted-foreground">Download images from your own copy of a registry instead of the original.</p>
+      {mirrors.length > 0 && (
+        <ul className="divide-y rounded-lg border">
+          {mirrors.map((m) => (
+            <li key={m.prefix} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 text-sm">
+              <span className="font-mono text-[0.8125rem] break-all">{m.prefix}</span>
+              <span className="font-mono text-xs break-all text-muted-foreground">→ {m.location}</span>
+              {m.insecure && <Pill tone="amber">Not encrypted</Pill>}
+              <IconBtn
+                label={`Remove the mirror for ${m.prefix}`}
+                size="icon-sm"
+                className="ml-auto"
+                onClick={() => save(mirrors.filter((x) => x.prefix !== m.prefix))}
+              >
+                <Trash2Icon />
+              </IconBtn>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        {field("prefix", "Registry to replace", "docker.io")}
+        {field("location", "Mirror to use instead", "mirror.example.com")}
+        <Button type="button" variant="outline" onClick={add} disabled={!draft.prefix.trim() || !draft.location.trim()}>
+          Add
+        </Button>
+      </div>
+      <label className="flex w-fit items-center gap-2 text-[0.8125rem]">
+        <Checkbox checked={draft.insecure} onCheckedChange={(v) => setDraft((d) => ({ ...d, insecure: v === true }))} />
+        The mirror doesn't use HTTPS
+      </label>
+      {error && (
+        <p id={errorId} role="alert" className="text-xs text-destructive">
+          {error}
+        </p>
+      )}
+    </div>
+  )
+}
+
+function TemporaryContainers() {
+  const db = useDb()
+  const cfg = db.config.containers
+  const [busy, run] = useBusy()
+  const purge = () =>
+    run(async () => {
+      const ok = await confirm({
+        title: "Empty the image cache?",
+        description:
+          "Public images are downloaded from the internet again the next time they're needed, which takes longer. Running containers and volumes aren't touched.",
+        confirmText: "Empty cache",
+      })
+      if (ok) toast.success(`Freed ${mb(purgeImageCache())}`)
+    })
+  const toggle = (apply: (c: HortusConfig["containers"], on: boolean) => void) => (on: boolean) => {
+    updateConfig((x) => apply(x.containers, on))
+    toast.success("Saved")
+  }
+  return (
+    <Section
+      title="Docker in sandboxes & image cache"
+      description="Temporary containers in sessions, and how this server downloads container images for sessions, SSH and services."
+    >
+      <Rows>
+        <Row
+          label={<RestartLabel>Allow Docker in sessions and over SSH</RestartLabel>}
+          htmlFor="ct-docker"
+          description="Lets the agent (in Execution) and people connected over SSH use docker and docker compose, for example to run tests. These containers and their data are deleted when the sandbox stops."
+        >
+          <Switch id="ct-docker" checked={cfg.execution_podman_enabled} onCheckedChange={toggle((c, on) => void (c.execution_podman_enabled = on))} />
+        </Row>
+        <Row
+          label={<RestartLabel>Cache public images on this server</RestartLabel>}
+          htmlFor="ct-cache"
+          description="Images are downloaded once and shared by all sandboxes. Private images are never cached."
+        >
+          <Switch id="ct-cache" checked={cfg.registry_cache_enabled} onCheckedChange={toggle((c, on) => void (c.registry_cache_enabled = on))} />
+        </Row>
+        {cfg.registry_cache_enabled && (
+          <>
+            <NumRow
+              id="ct-cache-max"
+              label="Cache size"
+              description="Images that weren't used for the longest time are removed first."
+              suffix="MB"
+              value={cfg.registry_cache_max_mb}
+              min={256}
+              restart
+              onSet={(x, n) => {
+                x.containers.registry_cache_max_mb = n
+                x.containers.max_blob_mb = Math.min(x.containers.max_blob_mb, n)
+              }}
+            />
+            <NumRow
+              id="ct-blob-max"
+              label="Largest cached image part"
+              description="Images are downloaded in parts (layers). Bigger parts are downloaded directly instead of through the cache."
+              suffix="MB"
+              value={cfg.max_blob_mb}
+              min={64}
+              max={cfg.registry_cache_max_mb}
+              restart
+              onSet={(x, n) => (x.containers.max_blob_mb = n)}
+            />
+          </>
+        )}
+        {(cfg.registry_cache_enabled || db.imageCacheMb > 0) && (
+          <Row
+            label="Cache in use"
+            description={`${mb(db.imageCacheMb)} of ${mb(cfg.registry_cache_max_mb)}. Doesn't count toward any workspace's disk quota.`}
+          >
+            <Button variant="outline" disabled={busy || db.imageCacheMb === 0} onClick={() => void purge()}>
+              Empty cache
+            </Button>
+          </Row>
+        )}
+        <MirrorEditor />
+      </Rows>
+    </Section>
+  )
+}
 
 function SshServer() {
   const db = useDb()

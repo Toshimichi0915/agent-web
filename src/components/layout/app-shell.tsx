@@ -4,6 +4,7 @@ import {
   CheckIcon,
   ChevronsUpDownIcon,
   CirclePauseIcon,
+  ContainerIcon,
   FolderIcon,
   GlobeIcon,
   InboxIcon,
@@ -73,6 +74,7 @@ import { createWorkspace, logout, switchUser } from "@/lib/actions"
 import { useFocusNet } from "@/lib/focus"
 import { dayBucket, fullTime, initials, shortTime } from "@/lib/format"
 import { atWorkspaceLimit, isSysAdmin, isWorkspaceAdmin, myWorkspaces, ownerLabel, personalWorkspaces } from "@/lib/perms"
+import { showServices } from "@/lib/services"
 import { liveStatusLabel, workingInBackground } from "@/lib/sessions"
 import { clearDrafts, confirm, resetDb, useDb, useMe } from "@/lib/store"
 import { useTheme } from "@/lib/theme"
@@ -489,6 +491,16 @@ function AppSidebar({ current }: { current: Workspace | undefined }) {
                   </SidebarMenuButton>
                 </SidebarMenuItem>
               )}
+              {current && showServices(db, current) && (
+                <SidebarMenuItem>
+                  <SidebarMenuButton asChild tooltip="Services & volumes" isActive={location.pathname === `${overview}/services`}>
+                    <Link to={`${overview}/services`}>
+                      <ContainerIcon />
+                      <span>Services & volumes</span>
+                    </Link>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              )}
               {current && (
                 <SidebarMenuItem>
                   <SidebarMenuButton asChild tooltip="Schedules" isActive={location.pathname === `${overview}/schedules`}>
@@ -615,6 +627,11 @@ function CommandPalette({ current }: { current: Workspace | undefined }) {
             {current && showWebApps(db, current) && (
               <CommandItem value={`web apps hosting sites ${current.name}`} onSelect={() => go(`/w/${current.id}/apps`)}>
                 <GlobeIcon /> Web apps <span className="text-muted-foreground">· {current.name}</span>
+              </CommandItem>
+            )}
+            {current && showServices(db, current) && (
+              <CommandItem value={`services volumes database container docker postgres redis ${current.name}`} onSelect={() => go(`/w/${current.id}/services`)}>
+                <ContainerIcon /> Services & volumes <span className="text-muted-foreground">· {current.name}</span>
               </CommandItem>
             )}
           </CommandGroup>

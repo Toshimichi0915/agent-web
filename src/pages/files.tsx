@@ -90,6 +90,7 @@ const BUCKETS = [
   { key: "cache", label: "Caches", hint: "Downloaded packages and build output", color: "bg-violet-600 dark:bg-violet-500" },
   { key: "uploads", label: "Uploads", hint: "Files people attached", color: "bg-emerald-600 dark:bg-emerald-500" },
   { key: "shell", label: "SSH home folders", hint: "Members' private home folders (~)", color: "bg-amber-600 dark:bg-amber-500" },
+  { key: "services", label: "Services", hint: "Volumes and images of container services", color: "bg-rose-600 dark:bg-rose-500" },
 ] as const
 
 export function DiskMeter({ workspace: w }: { workspace: Workspace }) {
@@ -174,12 +175,20 @@ export function DiskMeter({ workspace: w }: { workspace: Workspace }) {
         {level !== "ok" && (
           <p className="mt-3 text-[0.8125rem] text-amber-800 dark:text-amber-300">
             {level === "over"
-              ? "This workspace is over its quota. New turns and SSH connections are refused until you free up space."
+              ? "This workspace is over its quota. New turns and SSH connections are refused, and web apps and services stay stopped, until you free up space."
               : "This workspace is at 85% or more of its quota. Sessions fail when it fills up."}{" "}
             Delete files or uploads, clear caches, or reset{" "}
             <Link to={`/settings/workspace/${w.id}/ssh`} className="underline underline-offset-2">
               SSH home folders
             </Link>
+            {w.usageMb.services > 0 && (
+              <>
+                , or remove unused{" "}
+                <Link to={`/w/${w.id}/services`} className="underline underline-offset-2">
+                  service images and volumes
+                </Link>
+              </>
+            )}
             .
           </p>
         )}
