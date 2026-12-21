@@ -883,7 +883,7 @@ const NOT_CONNECTABLE: Partial<Record<ServiceState, string>> = {
 function ConnectInfo({ service, w }: { service: ContainerService; w: Workspace }) {
   const db = useDb()
   const server = w.sshEnabled ? sshServer(db) : null
-  const ssh = server && sshSnippets(server, w).ssh
+  const ssh = server && sshSnippets(db, w)?.primary.ssh
   const unreachable = NOT_CONNECTABLE[serviceState(db, service)]
   return (
     <>

@@ -5,6 +5,7 @@ import { current, isDraft, type Draft } from "immer"
 import {
   abortSessionDraft,
   addUsage,
+  checkRelaySiteGate,
   createSiteFromApproval,
   insertScheduleDraft,
   markSiteRestartedDraft,
@@ -35,6 +36,7 @@ import {
   userName,
   workspaceAdmins,
 } from "./perms"
+import { relayL7EdgeActive, relayRestartRequired, siteCanonicalUrl, siteEdgeMode } from "./relay"
 import { createServiceFromApproval, markServiceRestartedDraft, resumeServiceSandboxes, validateService } from "./service-actions"
 import {
   applyPreset,
@@ -1078,6 +1080,7 @@ function siteSpecFor(db: Db, w: Workspace, text: string): WebSiteSpec {
     port,
     cwd: w.repos.find((r) => r.path.includes("web"))?.path ?? w.repos[0]?.path ?? ".",
     visibility: /\bpublic(ly)?\b|anyone|customers/i.test(text) ? "public" : "private",
+    cacheMode: "static_assets",
     credentialIds: [],
   }
 }
@@ -1085,8 +1088,15 @@ function siteSpecFor(db: Db, w: Workspace, text: string): WebSiteSpec {
 function webListOutput(db: Db, w: Workspace): string {
   const list = sitesOf(db, w.id)
   if (!list.length) return "No web apps in this workspace."
+  const restartNote = relayRestartRequired(db) ? "  [Relay: Restart required]" : ""
   return list
-    .map((x) => `${x.name}  ${siteUrl(db, x) ?? "(web hosting off)"}  port ${x.port}  ${x.visibility}  ${SITE_STATE_LABEL[siteState(db, x)].toLowerCase()}`)
+    .map((x) => {
+      const { primaryUrl } = siteCanonicalUrl(db, x)
+      const edge = siteEdgeMode(db, x)
+      const cache = edge === "l7_edge" ? `  cache=${x.cacheMode}` : ""
+      const custom = x.customDomain ? `  custom=${x.customDomain}(${x.customDomainStatus ?? "off"})` : ""
+      return `${x.name}  ${primaryUrl ?? "(web hosting off)"}  port ${x.port}  ${x.visibility}  ${edge}${cache}${custom}  ${SITE_STATE_LABEL[siteState(db, x)].toLowerCase()}${restartNote}`
+    })
     .join("\n")
 }
 
@@ -1145,7 +1155,12 @@ function webSteps(db: Db, s: Session, w: Workspace, text: string, originMode: "p
             t: "tool",
             name: "web_restart",
             args: { site: existing.name },
-            output: `{ "site": "${existing.name}", "status": "running", "url": "${siteUrl(db, existing)}" }`,
+            output: JSON.stringify({
+              site: existing.name,
+              status: "running",
+              url: siteCanonicalUrl(db, existing).primaryUrl ?? siteUrl(db, existing),
+              cache_purged: existing.visibility === "public" && relayL7EdgeActive(db),
+            }),
             ms: 1800,
             effect: (d: D) => {
               if (d.webSandboxes.find((v) => v.workspaceId === w.id)?.status === "running") markSiteRestartedDraft(d, existing.id)
@@ -1161,7 +1176,7 @@ function webSteps(db: Db, s: Session, w: Workspace, text: string, originMode: "p
       {
         t: "say",
         text: vmUp
-          ? `I fixed the start script and restarted \`${existing.name}\`. It's running again at ${siteUrl(db, existing)}.`
+          ? `I fixed the start script and restarted \`${existing.name}\`. It's running again at ${siteCanonicalUrl(db, existing).primaryUrl ?? siteUrl(db, existing)}.`
           : `I fixed the start script, but couldn't restart \`${existing.name}\` because the web sandbox is stopped. A Workspace Admin can start it under **Web apps**.`,
       },
     ]
@@ -2307,6 +2322,8 @@ export function decideApproval(
     schedule?: ScheduleSpec
     site?: WebSiteSpec
     service?: ServiceSpec
+    approveSiteMode?: "normal" | "draft" | "swap"
+    swapSiteId?: ID
   } = {},
 ): Result {
   const db = getDb()
@@ -2540,26 +2557,51 @@ export function decideApproval(
         if (!webHostingOn(db)) return fail("Web hosting is turned off on this hortus server.")
         const v = validateSiteSpec(db, w.id, extra.site ?? a.payload.site!, null)
         if (!v.ok) return v
-        const why = webAdmission(db, w)
-        if (why) return fail(why)
+        const asDraft = extra.approveSiteMode === "draft"
+        const swapSiteId = extra.approveSiteMode === "swap" ? extra.swapSiteId : undefined
+        const swapSite = swapSiteId ? db.webSites.find((x) => x.id === swapSiteId) : undefined
+        if (!asDraft) {
+          const relayErr = checkRelaySiteGate(db, {
+            wid: w.id,
+            siteId: null,
+            subdomain: v.value.subdomain,
+            visibility: v.value.visibility,
+            enabling: true,
+            swapSiteId,
+            actorUserId: me.id,
+          })
+          if (relayErr) return fail(relayErr)
+          const why = webAdmission(db, w, swapSite?.workspaceId)
+          if (why) return fail(why)
+        }
         let url = ""
         withSession(sid, (d, x) => {
           mark(d, "approved")
-          const id = createSiteFromApproval(d, w.id, v.value, me.id)
+          const id = createSiteFromApproval(d, w.id, v.value, me.id, { asDraft, swapSiteId })
           url = siteUrl(d as Db, v.value) ?? ""
           pushEvent(d, x, "tool_result", {
             callId,
             name: "request_web_site",
-            output: JSON.stringify({ site_id: id, name: v.value.name, url, status: "starting" }),
+            output: JSON.stringify({ site_id: id, name: v.value.name, url, status: asDraft ? "disabled_quota_limit" : "starting" }),
           })
         })
-        start(sid, [
-          { t: "tool", name: "web_list", args: {}, output: webListOutput(getDb(), w), ms: 2600 },
-          {
-            t: "say",
-            text: `**${v.value.name}** is up at ${url}. ${v.value.visibility === "public" ? "Anyone with the link can open it." : "Members of this workspace can open it after signing in to hortus."} You can see its logs or restart it under **Web apps**.`,
-          },
-        ])
+        start(
+          sid,
+          asDraft
+            ? [
+                {
+                  t: "say",
+                  text: `**${v.value.name}** was saved as turned off because the Relay published-app limit is currently full. A Workspace Admin can turn it on or swap an active app under **Web apps**.`,
+                },
+              ]
+            : [
+                { t: "tool", name: "web_list", args: {}, output: webListOutput(getDb(), w), ms: 2600 },
+                {
+                  t: "say",
+                  text: `**${v.value.name}** is up at ${url}. ${v.value.visibility === "public" ? "Anyone with the link can open it." : "Members of this workspace can open it after signing in to hortus."} You can see its logs or restart it under **Web apps**.`,
+                },
+              ],
+        )
       } else {
         withSession(sid, (d, x) => {
           mark(d, "rejected")

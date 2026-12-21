@@ -31,16 +31,44 @@ import {
   workspaceAdmins,
   workspaceMembers,
 } from "./perms"
+import {
+  activeLocalRelayCerts,
+  customDomainVerifyTxt,
+  effectiveCustomDomainCap,
+  effectiveSiteCap,
+  eligibleActiveCustomDomains,
+  eligibleActiveSites,
+  isActiveCustomDomainStatus,
+  isDomainBlocked,
+  isSubdomainBlocked,
+  relayConnected,
+  relayCustomDomainsCapable,
+  relayEnabled,
+  relayL7EdgeActive,
+  relayRestartRequired,
+  relayServerSupportsL7,
+  relayUsesWildcardCert,
+  validateCustomDomain,
+} from "./relay"
 import { ruleEnded, ruleReadable, shortestGapMin } from "./rrule"
 import { keyIsOptional, WEB_SERVICES, webServiceOf } from "./search"
 import { revalidateServices, stopServiceSandboxDraft } from "./service-actions"
 import { registryCredentialProblem } from "./services"
-import { MAX_ARGUMENT_HINT_BYTES, MAX_CUSTOM_INSTRUCTIONS_BYTES, MAX_SKILL_BODY_BYTES, MAX_SKILL_DESCRIPTION_BYTES, SKILL_NAME_RE, utf8Bytes } from "./skills"
+import {
+  MAX_ARGUMENT_HINT_BYTES,
+  MAX_CUSTOM_INSTRUCTIONS_BYTES,
+  MAX_SKILL_BODY_BYTES,
+  MAX_SKILL_DESCRIPTION_BYTES,
+  sha256Hex,
+  SKILL_NAME_RE,
+  utf8Bytes,
+} from "./skills"
 import { diskUsedMb, fingerprint, liveSshSandboxes, MAX_SSH_KEYS, parsePublicKey, recentlyAuthenticated, sshConnectedUsers, sshEndpoint } from "./ssh"
 import { getDb, mutate } from "./store"
 import { sweepSubagentsDraft } from "./subagents"
 import {
   EVENT_TYPES,
+  type CacheMode,
   type Credential,
   type Db,
   type Dof,
@@ -59,6 +87,7 @@ import {
   type NotificationChannel,
   type Platform,
   type ProviderModelOption,
+  type RelayTlsCert,
   type Role,
   type ScheduleBody,
   type ScheduleCheckRun,
@@ -418,6 +447,8 @@ export function revokeOtherConsoleSessions(userId: ID) {
 
 // ───────────────────────── users, invites, groups ─────────────────────────
 
+const RELAY_WS_EVENTS = new Set<EventType>(["relay_quota_exceeded", "relay_site_blocked", "relay_cert_error"])
+
 export function setUserRole(userId: ID, role: Role): Result {
   const db = getDb()
   if (
@@ -428,7 +459,17 @@ export function setUserRole(userId: ID, role: Role): Result {
     return fail("At least one active System Admin is required.")
   mutate((d) => {
     const u = d.users.find((x) => x.id === userId)
-    if (u) u.role = role
+    if (!u) return
+    u.role = role
+    if (role === "member") {
+      // Remove System Admin-only notifications (global or non-member workspaces) so no ghost unread badges remain.
+      d.notifications = d.notifications.filter((n) => {
+        if (n.userId !== userId) return true
+        if (!n.workspaceId) return false
+        const w = d.workspaces.find((x) => x.id === n.workspaceId)
+        return !!w && workspaceMembers(d as Db, w as Workspace).includes(userId)
+      })
+    }
   })
   return done()
 }
@@ -439,10 +480,21 @@ export function setUserDisabled(userId: ID, disabled: boolean): Result {
   if (!target) return fail("User not found.")
   if (disabled && target.role === "system_admin" && db.users.filter((u) => u.role === "system_admin" && !u.disabled).length <= 1)
     return fail("At least one active System Admin is required.")
+  if (!disabled && relayRestartRequired(db)) return fail("Relay configuration changed; restart hortus to apply.")
   mutate((d) => {
     const u = d.users.find((x) => x.id === userId)!
+    const wasDisabled = u.disabled
+    const previouslyEligibleWids = new Set(d.workspaces.filter((w) => webOwnerProblem(d as Db, w as Workspace) === null).map((w) => w.id))
     u.disabled = disabled
-    if (!disabled) return
+    if (!disabled) {
+      if (wasDisabled) {
+        const newlyEligibleWids = d.workspaces
+          .filter((w) => !previouslyEligibleWids.has(w.id) && webOwnerProblem(d as Db, w as Workspace) === null)
+          .map((w) => w.id)
+        if (newlyEligibleWids.length) clampNewlyEligibleRelayWorkspacesDraft(d, newlyEligibleWids)
+      }
+      return
+    }
     d.consoleSessions = d.consoleSessions.filter((c) => c.userId !== userId)
     stopSshSandboxes(d, (v) => v.userId === userId)
     for (const s of d.sessions) {
@@ -576,7 +628,12 @@ export function removeGroupMember(gid: ID, userId: ID) {
     if (!g) return
     g.members = g.members.filter((m) => m.userId !== userId)
     const wids = db.workspaces.filter((w) => w.ownerKind === "group" && w.ownerId === gid).map((w) => w.id)
-    db.notifications = db.notifications.filter((n) => !(n.userId === userId && n.workspaceId && wids.includes(n.workspaceId)))
+    const targetUser = db.users.find((u) => u.id === userId)
+    db.notifications = db.notifications.filter((n) => {
+      if (!(n.userId === userId && n.workspaceId && wids.includes(n.workspaceId))) return true
+      // Keep System Admin Relay alerts if user is still a System Admin.
+      return targetUser?.role === "system_admin" && RELAY_WS_EVENTS.has(n.eventType)
+    })
     stopSshSandboxes(db, (v) => v.userId === userId && wids.includes(v.workspaceId))
     for (const w of db.workspaces) if (wids.includes(w.id)) delete w.sshHomesMb[userId]
     for (const s of db.sessions) {
@@ -602,8 +659,15 @@ export function setGroupAdmin(gid: ID, userId: ID, isAdmin: boolean) {
   mutate((db) => {
     const m = db.groups.find((x) => x.id === gid)?.members.find((x) => x.userId === userId)
     if (!m) return
+    const previouslyEligibleWids = new Set(db.workspaces.filter((w) => webOwnerProblem(db as Db, w as Workspace) === null).map((w) => w.id))
     m.isAdmin = isAdmin
     enforceGroupAdmins(db)
+    if (isAdmin) {
+      const newlyEligibleWids = db.workspaces
+        .filter((w) => !previouslyEligibleWids.has(w.id) && webOwnerProblem(db as Db, w as Workspace) === null)
+        .map((w) => w.id)
+      if (newlyEligibleWids.length) clampNewlyEligibleRelayWorkspacesDraft(db, newlyEligibleWids)
+    }
     revalidate(db)
   })
 }
@@ -1559,8 +1623,14 @@ export function saveCredential(
       name,
       acl: input.confidentiality === "PUBLIC" || input.scope !== "global" ? (input.scope === "global" ? [] : input.acl) : input.acl,
     }
-    if (cur) Object.assign(cur, base, { id, updated: nowIso() })
-    else d.credentials.push({ ...base, id, createdBy: userId, created: nowIso(), updated: nowIso() })
+    if (cur) {
+      Object.assign(cur, base, { id, updated: nowIso() })
+      if (input.kind === "env") {
+        for (const site of d.webSites) {
+          if (site.credentialIds.includes(id)) autoPurgePublicEdgeDraft(d, site)
+        }
+      }
+    } else d.credentials.push({ ...base, id, createdBy: userId, created: nowIso(), updated: nowIso() })
     revalidate(d)
   })
   return ok(id)
@@ -2208,6 +2278,325 @@ function syncWebSandboxDraft(db: D, wid: ID) {
   if (!vm || vm.status === "stopped") bootWebSandboxDraft(db, wid)
 }
 
+function sysAdminIds(db: D): ID[] {
+  return db.users.filter((u) => u.role === "system_admin" && !u.disabled).map((u) => u.id)
+}
+
+/** SQLite CHECK-safe custom-domain pause when disabling a site. */
+function pauseSiteCustomDomainDraft(site: Draft<WebSite>) {
+  if (!site.customDomain) return
+  site.customDomainWwwStatus = "disabled"
+  site.customDomainCertNotAfter = null
+  site.customDomainCertSha256 = null
+  site.customDomainWwwError = null
+  site.customDomainWwwCertNotAfter = null
+  if (site.visibility === "public" && site.customDomainStatus !== "blocked") {
+    site.customDomainStatus = "paused_disabled"
+    site.customDomainError = null
+  }
+}
+
+/** SQLite CHECK-safe clear of all dependent custom-domain fields. */
+function clearSiteCustomDomainDraft(site: Draft<WebSite>) {
+  site.customDomain = null
+  site.customDomainWwwRedirect = false
+  site.customDomainStatus = null
+  site.customDomainWwwStatus = null
+  site.customDomainError = null
+  site.customDomainCertNotAfter = null
+  site.customDomainCertSha256 = null
+  site.customDomainWwwError = null
+  site.customDomainWwwCertNotAfter = null
+  site.customDomainObserved = null
+  site.customDomainObservedWww = null
+  site.customDomainCheckedAt = null
+}
+
+function makeMockCertSha(seed: string): string {
+  return sha256Hex(`hortus-p384-cert:${seed}`)
+}
+
+function daysFromNowIso(days: number): string {
+  return new Date(Date.now() + days * 86_400_000).toISOString()
+}
+
+function syncSubdomainEdgeTlsDraft(db: D, site: Draft<WebSite>) {
+  if (site.enabled && site.visibility === "public" && relayL7EdgeActive(db as Db) && db.config.web.base_domain) {
+    const fqdn = `${site.subdomain}.${db.config.web.base_domain}`
+    if (!site.subdomainEdgeTls || site.subdomainEdgeTls.status !== "active") {
+      site.subdomainEdgeTls = {
+        status: "active",
+        error: null,
+        message: null,
+        certSha256: makeMockCertSha(fqdn),
+        certNotAfter: daysFromNowIso(84),
+        checkedAt: nowIso(),
+      }
+    }
+  } else {
+    site.subdomainEdgeTls = null
+  }
+}
+
+const PAUSE_REASON_LOG: Record<"relay_site_blocked" | "relay_public_unverified" | "relay_quota_exceeded", string> = {
+  relay_site_blocked: "address blocked by Relay",
+  relay_public_unverified: "account verification required for public apps",
+  relay_quota_exceeded: "published app limit reached",
+}
+
+function upsertLocalCertDraft(db: D, certKey: RelayTlsCert["certKey"], kind: RelayTlsCert["kind"], sanDns: string, issuerMethod: RelayTlsCert["issuerMethod"]) {
+  const dir = db.config.relay.acme.directory_url
+  const now = nowIso()
+  const existing = db.relayTlsCerts.find((c) => c.certKey === certKey)
+  if (existing) {
+    const changed = existing.sanDns !== sanDns || existing.directoryUrl !== dir || existing.issuerMethod !== issuerMethod
+    existing.sanDns = sanDns
+    existing.directoryUrl = dir
+    existing.issuerMethod = issuerMethod
+    if (changed || !existing.certSha256) {
+      existing.certSha256 = makeMockCertSha(`${sanDns}:${dir}`)
+      existing.notBefore = now
+      existing.notAfter = daysFromNowIso(89)
+      existing.lastError = null
+      existing.nextRetryAt = null
+      existing.updated = now
+    }
+  } else {
+    db.relayTlsCerts.push({
+      certKey,
+      kind,
+      directoryUrl: dir,
+      sanDns,
+      issuerMethod,
+      certSha256: makeMockCertSha(`${sanDns}:${dir}`),
+      notBefore: now,
+      notAfter: daysFromNowIso(89),
+      lastError: null,
+      nextRetryAt: null,
+      updated: now,
+    })
+  }
+}
+
+function ensureLocalSiteCertDraft(db: D, site: Draft<WebSite>) {
+  if (!relayEnabled(db as Db) || !site.enabled || !db.config.web.base_domain) return
+  if (site.visibility === "public" && relayL7EdgeActive(db as Db)) return
+  if (relayUsesWildcardCert(db as Db)) return
+  upsertLocalCertDraft(db, `site:${site.subdomain}`, "web_site", `${site.subdomain}.${db.config.web.base_domain}`, "tls-alpn-01")
+}
+
+function ensureActiveLocalCertsDraft(db: D) {
+  if (!relayEnabled(db as Db) || !db.relay) return
+  upsertLocalCertDraft(db, "console", "console", db.relay.consoleHost, "tls-alpn-01")
+  const base = db.config.web.base_domain
+  if (!base) return
+  if (relayUsesWildcardCert(db as Db)) {
+    upsertLocalCertDraft(db, "web_wildcard", "web_wildcard", `*.${base}`, "dns-01")
+  } else {
+    for (const site of db.webSites) ensureLocalSiteCertDraft(db, site)
+  }
+}
+
+function autoPurgePublicEdgeDraft(db: D, site: Draft<WebSite>) {
+  if (site.enabled && site.visibility === "public" && relayL7EdgeActive(db as Db)) {
+    site.lastCachePurgeAt = nowIso()
+  }
+}
+
+/** Unified re-eligibility headroom clamp when a disabled owner or group admin is restored. */
+function clampNewlyEligibleRelayWorkspacesDraft(db: D, newlyEligibleWids: ID[]) {
+  if (!relayEnabled(db as Db) || !webHostingOn(db as Db) || !db.relay) return
+  const newlySet = new Set(newlyEligibleWids)
+  const cap = effectiveSiteCap(db as Db)
+  const currentActive = eligibleActiveSites(db as Db).filter((s) => !newlySet.has(s.workspaceId)).length
+  let siteHeadroom = Math.max(0, cap - currentActive)
+
+  const candidates = db.webSites
+    .filter((s) => newlySet.has(s.workspaceId) && s.enabled)
+    .sort((a, b) => a.created.localeCompare(b.created) || a.id.localeCompare(b.id))
+
+  for (const site of candidates) {
+    const w = db.workspaces.find((x) => x.id === site.workspaceId)
+    if (!w) continue
+    let pauseReason: "relay_site_blocked" | "relay_public_unverified" | "relay_quota_exceeded" | null = null
+    if (isSubdomainBlocked(db as Db, site.subdomain)) pauseReason = "relay_site_blocked"
+    else if (site.visibility === "public" && !db.relay.allowPublicSites) pauseReason = "relay_public_unverified"
+    else if (siteHeadroom <= 0) pauseReason = "relay_quota_exceeded"
+
+    if (pauseReason) {
+      site.enabled = false
+      site.lastError = pauseReason
+      site.updated = nowIso()
+      site.subdomainEdgeTls = null
+      pauseSiteCustomDomainDraft(site)
+      appendLogs(site, [{ text: `Paused on re-enable (${PAUSE_REASON_LOG[pauseReason]})` }])
+      notify(db, [...workspaceAdmins(db, w), ...sysAdminIds(db)], {
+        workspaceId: w.id,
+        sessionId: null,
+        eventType: pauseReason === "relay_quota_exceeded" ? "relay_quota_exceeded" : "relay_site_blocked",
+        title: `Web app “${site.name}” paused in ${w.name}`,
+      })
+      syncWebSandboxDraft(db, w.id)
+    } else {
+      siteHeadroom -= 1
+      syncSubdomainEdgeTlsDraft(db, site)
+    }
+  }
+
+  // Symmetric custom-domain headroom clamp across newly re-eligible surviving enabled public sites.
+  const cdCap = effectiveCustomDomainCap(db as Db)
+  const currentCdActive = eligibleActiveCustomDomains(db as Db).filter((s) => !newlySet.has(s.workspaceId)).length
+  let cdHeadroom = Math.max(0, cdCap - currentCdActive)
+  const cdCandidates = candidates.filter((s) => s.enabled && s.visibility === "public" && !!s.customDomain && isActiveCustomDomainStatus(s.customDomainStatus))
+  for (const site of cdCandidates) {
+    const w = db.workspaces.find((x) => x.id === site.workspaceId)
+    if (!w || !site.customDomain) continue
+    if (isDomainBlocked(db as Db, site.customDomain)) {
+      site.customDomainStatus = "blocked"
+      site.customDomainWwwStatus = "disabled"
+      site.customDomainError = "blocked_domain"
+      site.customDomainCertNotAfter = null
+      site.customDomainCertSha256 = null
+      site.customDomainWwwError = null
+      site.customDomainWwwCertNotAfter = null
+      notify(db, [...workspaceAdmins(db, w), ...sysAdminIds(db)], {
+        workspaceId: w.id,
+        sessionId: null,
+        eventType: "relay_site_blocked",
+        title: `Custom domain ${site.customDomain} blocked on “${site.name}”`,
+      })
+    } else if (cdHeadroom <= 0) {
+      site.customDomainStatus = "paused_quota"
+      site.customDomainWwwStatus = "disabled"
+      site.customDomainError = db.relay.customDomainsAllowed ? "quota_exceeded" : "custom_domains_disabled"
+      site.customDomainCertNotAfter = null
+      site.customDomainCertSha256 = null
+      site.customDomainWwwError = null
+      site.customDomainWwwCertNotAfter = null
+      notify(db, [...workspaceAdmins(db, w), ...sysAdminIds(db)], {
+        workspaceId: w.id,
+        sessionId: null,
+        eventType: "relay_quota_exceeded",
+        title: `Custom domain ${site.customDomain} paused on “${site.name}” (app stays live)`,
+      })
+    } else {
+      cdHeadroom -= 1
+      if (site.customDomainStatus === "active" || site.customDomainStatus === "provisioning_tls") {
+        site.customDomainStatus = "pending_dns"
+        site.customDomainWwwStatus = site.customDomainWwwRedirect ? "pending_dns" : "disabled"
+        site.customDomainError = null
+        site.customDomainCertNotAfter = null
+        site.customDomainCertSha256 = null
+        site.customDomainWwwError = null
+        site.customDomainWwwCertNotAfter = null
+      }
+    }
+  }
+}
+
+/** Decoupled Relay reconciliation on PLAN_UPDATE / downgrade / policy change (never sets W.configInvalid). */
+function reconcileRelayPolicyDraft(db: D) {
+  if (!relayEnabled(db as Db) || !db.relay) return
+  const r = db.relay
+  const siteCap = effectiveSiteCap(db as Db)
+  const cdCap = effectiveCustomDomainCap(db as Db)
+  const orderedIds = eligibleActiveSites(db as Db).map((s) => s.id)
+  let keptSites = 0
+  let keptDomains = 0
+  const touchedWids = new Set<ID>()
+
+  // If custom domains capability is absent (e.g. L7 off / pure-L4), pause any active custom domains.
+  if (!relayCustomDomainsCapable(db as Db)) {
+    for (const site of db.webSites) {
+      if (site.customDomain && isActiveCustomDomainStatus(site.customDomainStatus)) {
+        site.customDomainStatus = "paused_disabled"
+        site.customDomainWwwStatus = "disabled"
+        site.customDomainError = null
+        site.customDomainCertNotAfter = null
+        site.customDomainCertSha256 = null
+        site.customDomainWwwError = null
+        site.customDomainWwwCertNotAfter = null
+      }
+    }
+  }
+
+  for (const sid of orderedIds) {
+    const site = db.webSites.find((x) => x.id === sid)
+    if (!site || !site.enabled) continue
+    const w = db.workspaces.find((x) => x.id === site.workspaceId)
+    if (!w) continue
+
+    let reject: "relay_site_blocked" | "relay_public_unverified" | "relay_quota_exceeded" | null = null
+    if (isSubdomainBlocked(db as Db, site.subdomain)) reject = "relay_site_blocked"
+    else if (site.visibility === "public" && !r.allowPublicSites) reject = "relay_public_unverified"
+    else if (keptSites >= siteCap) reject = "relay_quota_exceeded"
+
+    if (reject) {
+      site.enabled = false
+      site.lastError = reject
+      site.updated = nowIso()
+      site.subdomainEdgeTls = null
+      pauseSiteCustomDomainDraft(site)
+      appendLogs(site, [{ text: `Paused by Relay (${PAUSE_REASON_LOG[reject]})` }])
+      touchedWids.add(w.id)
+      notify(db, [...workspaceAdmins(db, w), ...sysAdminIds(db)], {
+        workspaceId: w.id,
+        sessionId: null,
+        eventType: reject === "relay_quota_exceeded" ? "relay_quota_exceeded" : "relay_site_blocked",
+        title: reject === "relay_quota_exceeded" ? `Web app “${site.name}” paused (Relay limit reached)` : `Web app “${site.name}” paused by Relay`,
+      })
+      continue
+    }
+
+    keptSites += 1
+    syncSubdomainEdgeTlsDraft(db, site)
+    ensureLocalSiteCertDraft(db, site)
+
+    // Custom domain layer strictly across surviving enabled public sites (site stays enabled=1 with zero downtime!)
+    if (site.visibility === "public" && site.customDomain && isActiveCustomDomainStatus(site.customDomainStatus)) {
+      if (isDomainBlocked(db as Db, site.customDomain)) {
+        site.customDomainStatus = "blocked"
+        site.customDomainWwwStatus = "disabled"
+        site.customDomainError = "blocked_domain"
+        site.customDomainCertNotAfter = null
+        site.customDomainCertSha256 = null
+        site.customDomainWwwError = null
+        site.customDomainWwwCertNotAfter = null
+        site.updated = nowIso()
+        notify(db, [...workspaceAdmins(db, w), ...sysAdminIds(db)], {
+          workspaceId: w.id,
+          sessionId: null,
+          eventType: "relay_site_blocked",
+          title: `Custom domain ${site.customDomain} blocked on “${site.name}”`,
+        })
+      } else if (!r.customDomainsAllowed || keptDomains >= cdCap) {
+        site.customDomainStatus = "paused_quota"
+        site.customDomainWwwStatus = "disabled"
+        site.customDomainError = r.customDomainsAllowed ? "quota_exceeded" : "custom_domains_disabled"
+        site.customDomainCertNotAfter = null
+        site.customDomainCertSha256 = null
+        site.customDomainWwwError = null
+        site.customDomainWwwCertNotAfter = null
+        site.updated = nowIso()
+        notify(db, [...workspaceAdmins(db, w), ...sysAdminIds(db)], {
+          workspaceId: w.id,
+          sessionId: null,
+          eventType: "relay_quota_exceeded",
+          title: `Custom domain ${site.customDomain} paused on “${site.name}” — app stays online at its default address`,
+        })
+      } else {
+        keptDomains += 1
+        if (site.customDomainWwwRedirect && isDomainBlocked(db as Db, `www.${site.customDomain}`)) {
+          site.customDomainWwwStatus = "error"
+          site.customDomainWwwError = "blocked_domain"
+        }
+      }
+    }
+  }
+
+  for (const wid of touchedWids) syncWebSandboxDraft(db, wid)
+}
+
 /** Runs from revalidate(): turns off apps whose credentials became unusable and stops sandboxes whose owner can't run them. */
 function revalidateWebApps(db: D, w: Draft<Workspace>) {
   const vm = db.webSandboxes.find((v) => v.workspaceId === w.id)
@@ -2222,6 +2611,8 @@ function revalidateWebApps(db: D, w: Draft<Workspace>) {
     if (!bad) continue
     site.enabled = false
     site.lastError = "credential_revoked"
+    site.subdomainEdgeTls = null
+    pauseSiteCustomDomainDraft(site)
     revoked = true
     notify(db, workspaceAdmins(db, w), { workspaceId: w.id, sessionId: null, eventType: "credential_revoked", title: `Web app “${site.name}” in ${w.name}` })
   }
@@ -2238,7 +2629,7 @@ function revalidateWebApps(db: D, w: Draft<Workspace>) {
 }
 
 /** Why a workspace's web sandbox can't start right now, or null. */
-function webAdmission(db: Db, w: Workspace): string | null {
+function webAdmission(db: Db, w: Workspace, directTransferFromWid?: ID): string | null {
   if (!webHostingOn(db)) return "Web hosting is turned off on this hortus server."
   const owner = webOwnerProblem(db, w)
   if (owner === "user_disabled") return "The owner of this workspace is disabled, so its web apps can't run."
@@ -2247,8 +2638,57 @@ function webAdmission(db: Db, w: Workspace): string | null {
   if (vm && vm.status !== "stopped") return null
   if (db.hostFreeDiskMb < db.config.workspaces.min_free_disk_mb) return "The hortus server is low on disk space. Ask a System Admin to free some up."
   if (diskUsedMb(w) >= w.quotaMb) return "This workspace is over its disk quota. Free up space first."
-  if (liveWebSandboxes(db).length >= db.config.vm.max_web)
+  const transferOk =
+    !!directTransferFromWid &&
+    directTransferFromWid !== w.id &&
+    liveWebSandboxes(db).some((x) => x.workspaceId === directTransferFromWid) &&
+    db.webSites.filter((x) => x.workspaceId === directTransferFromWid && x.enabled).length === 1
+  if (!transferOk && liveWebSandboxes(db).length >= db.config.vm.max_web)
     return `This server runs at most ${plural(db.config.vm.max_web, "web sandbox", "web sandboxes")} at once, and other workspaces are using ${db.config.vm.max_web === 1 ? "it" : "them all"}. Ask a System Admin to raise the limit, or try again later.`
+  return null
+}
+
+/** Checks Relay pre-commit rules when enabling or editing an enabled site. */
+export function checkRelaySiteGate(
+  db: Db,
+  opts: {
+    wid: ID
+    siteId: ID | null
+    subdomain: string
+    visibility: WebSite["visibility"]
+    enabling: boolean
+    swapSiteId?: ID
+    actorUserId?: ID
+  },
+): string | null {
+  if (!relayEnabled(db) || !db.relay) return null
+  if (relayRestartRequired(db)) return "Relay configuration changed; restart hortus to apply."
+  const blocked = isSubdomainBlocked(db, opts.subdomain)
+  if (blocked) return `The address ${opts.subdomain} is blocked by the Relay${blocked.reason ? ` (${blocked.reason})` : ""}.`
+  if (opts.visibility === "public" && !db.relay.allowPublicSites) {
+    return "Public apps require account verification on your Relay. Switch to Private or verify your Relay account."
+  }
+  if (!opts.enabling) return null
+
+  const active = eligibleActiveSites(db)
+  const alreadyCounted = opts.siteId ? active.some((s) => s.id === opts.siteId) : false
+  let projected = active.length + (alreadyCounted ? 0 : 1)
+
+  if (opts.swapSiteId) {
+    const swapSite = db.webSites.find((x) => x.id === opts.swapSiteId)
+    const swapWs = swapSite && db.workspaces.find((x) => x.id === swapSite.workspaceId)
+    if (!swapSite || !swapWs || !swapSite.enabled) return "The selected app to swap out is no longer active."
+    const actor = opts.actorUserId ? db.users.find((u) => u.id === opts.actorUserId) : undefined
+    const targetWs = db.workspaces.find((x) => x.id === opts.wid)
+    if (!actor || !targetWs || !isWorkspaceAdmin(db, actor, targetWs)) return "Only a Workspace Admin can swap active apps."
+    if (!isSysAdmin(actor) && !isWorkspaceAdmin(db, actor, swapWs)) return `You don't have permission to turn off “${swapSite.name}” in ${swapWs.name}.`
+    if (active.some((s) => s.id === swapSite.id)) projected -= 1
+  }
+
+  const cap = effectiveSiteCap(db)
+  if (projected > cap) {
+    return `Relay limit reached (${active.length} of ${cap} published ${cap === 1 ? "app" : "apps"}). Turn off or swap another app, or save this app as turned off.`
+  }
   return null
 }
 
@@ -2270,7 +2710,7 @@ export function validateSiteSpec(db: Db, wid: ID, spec: WebSiteSpec, id: ID | nu
   const cwdErr = cwdError(cwd)
   if (cwdErr) return fail(cwdErr)
   let subdomain = spec.subdomain.trim().toLowerCase()
-  const subErr = subdomainError(subdomain)
+  const subErr = subdomainError(subdomain, db.config.web.base_domain)
   if (subErr) return fail(subErr)
   if (subdomain && db.webSites.some((x) => x.id !== id && x.subdomain === subdomain))
     return fail(`The address ${subdomain} is already taken on this server. Pick another one.`)
@@ -2288,11 +2728,12 @@ export function validateSiteSpec(db: Db, wid: ID, spec: WebSiteSpec, id: ID | nu
   }
   const col = envCollisions(creds)
   if (col.length) return fail(`${col[0].key} is set by both “${col[0].names[0]}” and “${col[0].names[1]}”. Pick only one of them.`)
-  return ok({ name, subdomain, command, port: spec.port, cwd, visibility: spec.visibility, credentialIds: [...spec.credentialIds] })
+  const cacheMode: CacheMode = spec.cacheMode ?? "static_assets"
+  return ok({ name, subdomain, command, port: spec.port, cwd, visibility: spec.visibility, cacheMode, credentialIds: [...spec.credentialIds] })
 }
 
 /** Creates or edits a web app (Workspace Admins). Turning it on starts the web sandbox if needed. */
-export function saveSite(wid: ID, id: ID | null, spec: WebSiteSpec, enabled: boolean, userId: ID): Result<ID> {
+export function saveSite(wid: ID, id: ID | null, spec: WebSiteSpec, enabled: boolean, userId: ID, opts?: { swapSiteId?: ID }): Result<ID> {
   const db = getDb()
   const w = db.workspaces.find((x) => x.id === wid)
   if (!w) return fail("Workspace not found.")
@@ -2302,23 +2743,89 @@ export function saveSite(wid: ID, id: ID | null, spec: WebSiteSpec, enabled: boo
   if (!v.ok) return v
   const cur = id ? db.webSites.find((x) => x.id === id) : undefined
   if (id && !cur) return fail("This app no longer exists.")
+
+  const swapSite = opts?.swapSiteId ? db.webSites.find((x) => x.id === opts.swapSiteId) : undefined
+  if (enabled) {
+    const relayErr = checkRelaySiteGate(db, {
+      wid,
+      siteId: id,
+      subdomain: v.value.subdomain,
+      visibility: v.value.visibility,
+      enabling: !cur?.enabled,
+      swapSiteId: opts?.swapSiteId,
+      actorUserId: userId,
+    })
+    if (relayErr) return fail(relayErr)
+  }
   if (enabled && !cur?.enabled) {
-    const why = webAdmission(db, w)
+    const why = webAdmission(db, w, swapSite?.workspaceId)
     if (why) return fail(why)
   }
+
   const siteId = id ?? uid("web")
   mutate((d) => {
+    // Handle atomic swap of displaced site first.
+    if (opts?.swapSiteId) {
+      const oldSite = d.webSites.find((x) => x.id === opts.swapSiteId)
+      if (oldSite && oldSite.enabled) {
+        oldSite.enabled = false
+        oldSite.lastError = null
+        oldSite.updated = nowIso()
+        oldSite.subdomainEdgeTls = null
+        pauseSiteCustomDomainDraft(oldSite)
+        appendLogs(oldSite, [{ text: `Stopped (swapped out for “${v.value.name}”)` }])
+        syncWebSandboxDraft(d, oldSite.workspaceId)
+      }
+    }
+
     let site = d.webSites.find((x) => x.id === siteId)
     const restart =
       !!site &&
       site.enabled &&
       enabled &&
       (site.port !== v.value.port || site.command !== v.value.command || site.cwd !== v.value.cwd || site.credentialIds.join() !== v.value.credentialIds.join())
-    if (site?.enabled && !enabled) appendLogs(site, [{ text: "Stopped (app turned off)" }])
-    if (site) Object.assign(site, v.value, { enabled, updated: nowIso(), ...(enabled ? { lastError: null } : {}) })
-    else {
+    const cacheModeChanged = !!site && site.cacheMode !== (v.value.cacheMode ?? "static_assets")
+    const subdomainChanged = !!site && site.subdomain !== v.value.subdomain
+    const visChangedToPrivate = !!site && site.visibility === "public" && v.value.visibility === "private"
+    const visChangedToPublic = !!site && site.visibility === "private" && v.value.visibility === "public"
+
+    if (site?.enabled && !enabled) {
+      appendLogs(site, [{ text: "Stopped (app turned off)" }])
+      pauseSiteCustomDomainDraft(site)
+      site.subdomainEdgeTls = null
+    }
+    if (site) {
+      Object.assign(site, v.value, {
+        cacheMode: v.value.cacheMode ?? site.cacheMode ?? "static_assets",
+        enabled,
+        updated: nowIso(),
+        ...(enabled ? { lastError: null } : {}),
+      })
+      if (visChangedToPrivate && site.customDomain) {
+        site.customDomainStatus = "paused_private"
+        site.customDomainWwwStatus = "disabled"
+        site.customDomainError = null
+        site.customDomainCertNotAfter = null
+        site.customDomainCertSha256 = null
+        site.customDomainWwwError = null
+        site.customDomainWwwCertNotAfter = null
+      } else if (visChangedToPublic && site.customDomain && site.customDomainStatus === "paused_private") {
+        site.customDomainStatus = "paused_disabled"
+        site.customDomainWwwStatus = "disabled"
+        site.customDomainError = null
+      }
+      if (subdomainChanged) site.subdomainEdgeTls = null
+    } else {
       d.webSites.push({
         ...v.value,
+        cacheMode: v.value.cacheMode ?? "static_assets",
+        customDomain: null,
+        customDomainWwwRedirect: false,
+        customDomainStatus: null,
+        customDomainWwwStatus: null,
+        customDomainError: null,
+        customDomainCertNotAfter: null,
+        customDomainCertSha256: null,
         id: siteId,
         workspaceId: wid,
         createdBy: userId,
@@ -2332,6 +2839,10 @@ export function saveSite(wid: ID, id: ID | null, spec: WebSiteSpec, enabled: boo
       })
       site = d.webSites[d.webSites.length - 1]
     }
+    if (enabled && (restart || cacheModeChanged)) autoPurgePublicEdgeDraft(d, site)
+    syncSubdomainEdgeTlsDraft(d, site)
+    ensureLocalSiteCertDraft(d, site)
+
     const vm = d.webSandboxes.find((x) => x.workspaceId === wid)
     if (enabled && vm && vm.status !== "stopped" && (restart || site.process !== "running" || !cur?.enabled)) {
       site.process = "starting"
@@ -2342,28 +2853,57 @@ export function saveSite(wid: ID, id: ID | null, spec: WebSiteSpec, enabled: boo
   return ok(siteId)
 }
 
-export function setSiteEnabled(id: ID, enabled: boolean): Result {
+export function setSiteEnabled(id: ID, enabled: boolean, opts?: { swapSiteId?: ID; actorUserId?: ID }): Result {
   const db = getDb()
   const site = db.webSites.find((x) => x.id === id)
   const w = site && db.workspaces.find((x) => x.id === site.workspaceId)
   if (!site || !w) return fail("This app no longer exists.")
+  const swapSite = opts?.swapSiteId ? db.webSites.find((x) => x.id === opts.swapSiteId) : undefined
   if (enabled) {
     if (!webHostingOn(db)) return fail("Web hosting is turned off on this hortus server, so apps can't be turned on.")
     const v = validateSiteSpec(db, w.id, site, id)
     if (!v.ok) return v
-    const why = webAdmission(db, w)
+    const relayErr = checkRelaySiteGate(db, {
+      wid: w.id,
+      siteId: id,
+      subdomain: site.subdomain,
+      visibility: site.visibility,
+      enabling: !site.enabled,
+      swapSiteId: opts?.swapSiteId,
+      actorUserId: opts?.actorUserId ?? db.authUserId ?? undefined,
+    })
+    if (relayErr) return fail(relayErr)
+    const why = webAdmission(db, w, swapSite?.workspaceId)
     if (why) return fail(why)
   }
   mutate((d) => {
+    if (enabled && opts?.swapSiteId) {
+      const oldSite = d.webSites.find((y) => y.id === opts.swapSiteId)
+      if (oldSite && oldSite.enabled) {
+        oldSite.enabled = false
+        oldSite.lastError = null
+        oldSite.updated = nowIso()
+        oldSite.subdomainEdgeTls = null
+        pauseSiteCustomDomainDraft(oldSite)
+        appendLogs(oldSite, [{ text: `Stopped (swapped out for “${site.name}”)` }])
+        syncWebSandboxDraft(d, oldSite.workspaceId)
+      }
+    }
     const x = d.webSites.find((y) => y.id === id)!
     x.enabled = enabled
     x.updated = nowIso()
     if (enabled) {
       x.lastError = null
       x.process = "starting"
+      syncSubdomainEdgeTlsDraft(d, x)
+      ensureLocalSiteCertDraft(d, x)
       const vm = d.webSandboxes.find((y) => y.workspaceId === w.id)
       if (vm?.status === "running") finishStarting(w.id, id)
-    } else appendLogs(x, [{ text: "Stopped (app turned off)" }])
+    } else {
+      x.subdomainEdgeTls = null
+      pauseSiteCustomDomainDraft(x)
+      appendLogs(x, [{ text: "Stopped (app turned off)" }])
+    }
     syncWebSandboxDraft(d, w.id)
   })
   return done()
@@ -2378,8 +2918,8 @@ export function deleteSite(id: ID) {
   })
 }
 
-/** Restarts one turned-on app (any member), e.g. after editing its code. */
-export function restartSite(id: ID): Result {
+/** Restarts one turned-on app (any member), e.g. after editing its code. Purges public edge cache automatically. */
+export function restartSite(id: ID): Result<{ cachePurged: boolean }> {
   const db = getDb()
   const site = db.webSites.find((x) => x.id === id)
   if (!site) return fail("This app no longer exists.")
@@ -2387,11 +2927,41 @@ export function restartSite(id: ID): Result {
   if (!site.enabled) return fail("This app is turned off. A Workspace Admin can turn it on.")
   const vm = webSandboxOf(db, site.workspaceId)
   if (!vm || vm.status === "stopped") return fail("The web sandbox is stopped. A Workspace Admin can start it.")
+  const cachePurged = site.visibility === "public" && relayL7EdgeActive(db)
   mutate((d) => {
     const x = d.webSites.find((y) => y.id === id)!
-    appendLogs(x, [{ text: "Restarting…" }])
+    appendLogs(x, [{ text: cachePurged ? "Restarting… (edge cache cleared)" : "Restarting…" }])
     x.process = x.process === "running" ? "restarting" : "starting"
+    if (cachePurged) x.lastCachePurgeAt = nowIso()
     if (vm.status === "running") finishStarting(site.workspaceId, id)
+  })
+  return ok({ cachePurged })
+}
+
+/** Manual Purge Cache (any Workspace Member on enabled public sites when L7 edge is active). */
+export function purgeSiteCache(id: ID, prefix?: string): Result {
+  const db = getDb()
+  const site = db.webSites.find((x) => x.id === id)
+  if (!site) return fail("This app no longer exists.")
+  if (relayRestartRequired(db)) return fail("Relay configuration changed; restart hortus to apply.")
+  if (!relayConnected(db)) return fail("The Relay is currently disconnected. Try again once it reconnects.")
+  if (!relayL7EdgeActive(db)) return fail("Edge caching isn't active on the connected Relay.")
+  if (!site.enabled) return fail("Turn this app on before purging its cache.")
+  if (site.visibility !== "public") return fail("Edge caching applies to public apps only.")
+  const cleanPrefix = prefix?.trim()
+  const hasControl =
+    !!cleanPrefix &&
+    Array.from(cleanPrefix).some((ch) => {
+      const code = ch.charCodeAt(0)
+      return code <= 0x1f || code === 0x7f
+    })
+  if (cleanPrefix && (!cleanPrefix.startsWith("/") || cleanPrefix.length > 256 || hasControl)) {
+    return fail("Enter a path starting with / (for example, /assets/).")
+  }
+  mutate((d) => {
+    const x = d.webSites.find((y) => y.id === id)!
+    x.lastCachePurgeAt = nowIso()
+    appendLogs(x, [{ text: cleanPrefix ? `Edge cache cleared for prefix ${cleanPrefix}` : "Edge cache cleared for all paths" }])
   })
   return done()
 }
@@ -2403,7 +2973,10 @@ export function startWebSandbox(wid: ID): Result {
   if (!db.webSites.some((x) => x.workspaceId === wid && x.enabled)) return fail("Turn on at least one app first.")
   const why = webAdmission(db, w)
   if (why) return fail(why)
-  mutate((d) => bootWebSandboxDraft(d, wid))
+  mutate((d) => {
+    for (const x of d.webSites) if (x.workspaceId === wid) autoPurgePublicEdgeDraft(d, x)
+    bootWebSandboxDraft(d, wid)
+  })
   return done()
 }
 
@@ -2426,7 +2999,12 @@ export function restartWebSandbox(wid: ID): Result {
   const vm = webSandboxOf(db, wid)
   if (!vm || vm.status === "stopped") return startWebSandbox(wid)
   mutate((d) => {
-    for (const x of d.webSites) if (x.workspaceId === wid && x.enabled) appendLogs(x, [{ text: "Restarting (web sandbox restarted)…" }])
+    for (const x of d.webSites) {
+      if (x.workspaceId === wid && x.enabled) {
+        autoPurgePublicEdgeDraft(d, x)
+        appendLogs(x, [{ text: "Restarting (web sandbox restarted)…" }])
+      }
+    }
     bootWebSandboxDraft(d, wid)
   })
   return done()
@@ -2436,10 +3014,18 @@ export function restartWebSandbox(wid: ID): Result {
 export function setWebHosting(domain: string | null) {
   mutate((d) => {
     const wasOn = !!d.config.web.base_domain
+    const prevDomain = d.config.web.base_domain
     d.config.web.base_domain = domain
+    if (d.relay) d.relay.webBaseDomain = domain
     if (!domain) {
-      // Apps become unreachable: stop every web sandbox and cancel pending requests to host apps.
+      // Apps become unreachable: stop every web sandbox, pause active custom domains, clear edge TLS, and cancel pending requests.
       for (const vm of d.webSandboxes) if (vm.status !== "stopped") stopWebSandboxDraft(d, vm.workspaceId, "hosting_off")
+      for (const s of d.webSites) {
+        s.subdomainEdgeTls = null
+        if (s.customDomain && isActiveCustomDomainStatus(s.customDomainStatus)) {
+          pauseSiteCustomDomainDraft(s)
+        }
+      }
       for (const a of d.approvals) {
         if (a.status !== "pending" || a.kind !== "web_site_register") continue
         const s = d.sessions.find((x) => x.id === a.sessionId)
@@ -2451,18 +3037,27 @@ export function setWebHosting(domain: string | null) {
         pushEvent(d, s, "system_notice", { text: "Web hosting was turned off on this server, so the request to host a web app was cancelled.", tag: "revoked" })
         s.status = "waiting"
       }
-    } else if (!wasOn) {
-      // Like a server start: bring back workspaces that have apps turned on.
-      for (const w of d.workspaces) {
-        const vm = d.webSandboxes.find((v) => v.workspaceId === w.id)
-        const anyOn = d.webSites.some((x) => x.workspaceId === w.id && x.enabled)
-        if (
-          anyOn &&
-          (!vm || (vm.status === "stopped" && (vm.error === "hosting_off" || !vm.error))) &&
-          !webOwnerProblem(d as Db, w as Workspace) &&
-          liveWebSandboxes(d as Db).length < d.config.vm.max_web
-        )
-          bootWebSandboxDraft(d, w.id)
+    } else {
+      if (domain !== prevDomain) {
+        for (const s of d.webSites) s.subdomainEdgeTls = null
+      }
+      if (!wasOn) {
+        // Like a server start: bring back workspaces that have apps turned on.
+        for (const w of d.workspaces) {
+          const vm = d.webSandboxes.find((v) => v.workspaceId === w.id)
+          const anyOn = d.webSites.some((x) => x.workspaceId === w.id && x.enabled)
+          if (
+            anyOn &&
+            (!vm || (vm.status === "stopped" && (vm.error === "hosting_off" || !vm.error))) &&
+            !webOwnerProblem(d as Db, w as Workspace) &&
+            liveWebSandboxes(d as Db).length < d.config.vm.max_web
+          )
+            bootWebSandboxDraft(d, w.id)
+        }
+      }
+      if (relayEnabled(d as Db)) {
+        for (const s of d.webSites) syncSubdomainEdgeTlsDraft(d, s)
+        ensureActiveLocalCertsDraft(d)
       }
     }
   })
@@ -2472,6 +3067,7 @@ export function setWebHosting(domain: string | null) {
 export function markSiteRestartedDraft(db: D, id: ID) {
   const site = db.webSites.find((x) => x.id === id)
   if (!site || !site.enabled) return
+  autoPurgePublicEdgeDraft(db, site)
   appendLogs(site, [{ text: "Restarting…" }, ...startupLines(site as WebSite)])
   site.process = "running"
   site.exitCode = null
@@ -2506,25 +3102,939 @@ export function simulateSiteCrash(id: ID) {
 }
 
 /** Turns an approved request_web_site into an app. Used by the approval flow. */
-export function createSiteFromApproval(db: D, wid: ID, spec: WebSiteSpec, userId: ID): ID {
+export function createSiteFromApproval(db: D, wid: ID, spec: WebSiteSpec, userId: ID, opts?: { asDraft?: boolean; swapSiteId?: ID }): ID {
   const id = uid("web")
+  if (!opts?.asDraft && opts?.swapSiteId) {
+    const oldSite = db.webSites.find((x) => x.id === opts.swapSiteId)
+    if (oldSite && oldSite.enabled) {
+      oldSite.enabled = false
+      oldSite.lastError = null
+      oldSite.updated = nowIso()
+      oldSite.subdomainEdgeTls = null
+      pauseSiteCustomDomainDraft(oldSite)
+      appendLogs(oldSite, [{ text: `Stopped (swapped out for “${spec.name}”)` }])
+      syncWebSandboxDraft(db, oldSite.workspaceId)
+    }
+  }
+  const enabled = !opts?.asDraft
   db.webSites.push({
     ...spec,
+    cacheMode: spec.cacheMode ?? "static_assets",
+    customDomain: null,
+    customDomainWwwRedirect: false,
+    customDomainStatus: null,
+    customDomainWwwStatus: null,
+    customDomainError: null,
+    customDomainCertNotAfter: null,
+    customDomainCertSha256: null,
     id,
     workspaceId: wid,
     createdBy: userId,
-    enabled: true,
-    lastError: null,
+    enabled,
+    lastError: opts?.asDraft ? "relay_quota_exceeded" : null,
     created: nowIso(),
     updated: nowIso(),
     process: "starting",
     exitCode: null,
     logs: [],
   })
-  const vm = db.webSandboxes.find((x) => x.workspaceId === wid)
-  if (vm?.status === "running") finishStarting(wid, id)
-  syncWebSandboxDraft(db, wid)
+  const createdSite = db.webSites[db.webSites.length - 1]
+  if (enabled) {
+    syncSubdomainEdgeTlsDraft(db, createdSite)
+    ensureLocalSiteCertDraft(db, createdSite)
+    const vm = db.webSandboxes.find((x) => x.workspaceId === wid)
+    if (vm?.status === "running") finishStarting(wid, id)
+    syncWebSandboxDraft(db, wid)
+  }
   return id
+}
+
+// ───────────────────────── Relay & custom domains ─────────────────────────
+
+/** Sets, updates, or clears a public app's custom domain & www redirect. */
+export function saveCustomDomain(siteId: ID, rawDomain: string | null, wwwRedirect: boolean, userId: ID): Result {
+  const db = getDb()
+  const site = db.webSites.find((x) => x.id === siteId)
+  const w = site && db.workspaces.find((x) => x.id === site.workspaceId)
+  const actor = db.users.find((u) => u.id === userId)
+  if (!site || !w) return fail("This app no longer exists.")
+  if (!actor || !isWorkspaceAdmin(db, actor, w)) return fail("Only a Workspace Admin can change custom domains.")
+
+  const domain = rawDomain ? rawDomain.trim().toLowerCase() : null
+  if (!domain) {
+    if (relayRestartRequired(db)) return fail("Relay configuration changed; restart hortus to apply.")
+    mutate((d) => {
+      const s = d.webSites.find((x) => x.id === siteId)
+      if (!s) return
+      clearSiteCustomDomainDraft(s)
+      s.updated = nowIso()
+    })
+    return done()
+  }
+
+  if (!webHostingOn(db)) return fail("Web hosting is turned off on this hortus server.")
+  if (!relayEnabled(db)) return fail("Custom domains require a connected Relay.")
+  if (relayRestartRequired(db)) return fail("Relay configuration changed; restart hortus to apply.")
+  if (site.visibility !== "public") return fail("Custom domains are available on public apps only.")
+
+  const vErr = validateCustomDomain(db, domain, wwwRedirect, siteId)
+  if (vErr) return fail(vErr)
+
+  // On enabled sites, activating a custom domain checks Relay capability & quota.
+  if (site.enabled) {
+    if (!relayCustomDomainsCapable(db)) return fail("The connected Relay does not support custom domains.")
+    if (!db.relay?.customDomainsAllowed) {
+      return fail(db.relay?.plan === "free" ? "Custom domains aren't included on the Free plan." : "Custom domains aren't enabled on this Relay.")
+    }
+    const active = eligibleActiveCustomDomains(db)
+    const alreadyActive = active.some((s) => s.id === siteId)
+    const cap = effectiveCustomDomainCap(db)
+    if (!alreadyActive && active.length >= cap) {
+      return fail(
+        db.relay?.upgradeUrl
+          ? `Custom domain limit reached (${active.length} of ${cap}). Pause another custom domain or upgrade your plan.`
+          : `Custom domain limit reached (${active.length} of ${cap}). Pause another custom domain to free a slot.`,
+      )
+    }
+  }
+
+  mutate((d) => {
+    const s = d.webSites.find((x) => x.id === siteId)
+    if (!s) return
+    const domainChanged = s.customDomain !== domain
+    const wwwChanged = s.customDomainWwwRedirect !== wwwRedirect
+    s.customDomain = domain
+    s.customDomainWwwRedirect = wwwRedirect
+    s.updated = nowIso()
+    if (!s.enabled) {
+      s.customDomainStatus = "paused_disabled"
+      s.customDomainWwwStatus = "disabled"
+      s.customDomainError = null
+      s.customDomainCertNotAfter = null
+      s.customDomainCertSha256 = null
+      s.customDomainWwwError = null
+      s.customDomainWwwCertNotAfter = null
+      if (domainChanged) {
+        s.customDomainObserved = null
+        s.customDomainObservedWww = null
+        s.customDomainCheckedAt = null
+      } else if (!wwwRedirect) {
+        s.customDomainObservedWww = null
+      }
+    } else if (domainChanged || !isActiveCustomDomainStatus(s.customDomainStatus)) {
+      s.customDomainStatus = "pending_dns"
+      s.customDomainWwwStatus = wwwRedirect ? "pending_dns" : "disabled"
+      s.customDomainError = null
+      s.customDomainCertNotAfter = null
+      s.customDomainCertSha256 = null
+      s.customDomainWwwError = null
+      s.customDomainWwwCertNotAfter = null
+      s.customDomainObserved = null
+      s.customDomainObservedWww = null
+      s.customDomainCheckedAt = null
+    } else if (wwwChanged) {
+      s.customDomainWwwStatus = wwwRedirect ? "pending_dns" : "disabled"
+      s.customDomainWwwError = null
+      s.customDomainWwwCertNotAfter = null
+      if (!wwwRedirect) s.customDomainObservedWww = null
+    }
+  })
+  return done()
+}
+
+/** Pauses an active/pending custom domain (Workspace Admin OR System Admin metadata-only). */
+export function pauseCustomDomain(siteId: ID, actorUserId: ID): Result {
+  const db = getDb()
+  const site = db.webSites.find((x) => x.id === siteId)
+  const w = site && db.workspaces.find((x) => x.id === site.workspaceId)
+  const actor = db.users.find((u) => u.id === actorUserId)
+  if (!site || !w) return fail("This app no longer exists.")
+  if (!actor || (!isWorkspaceAdmin(db, actor, w) && !isSysAdmin(actor))) return fail("You don't have permission to pause this custom domain.")
+  if (relayRestartRequired(db)) return fail("Relay configuration changed; restart hortus to apply.")
+  if (!site.customDomain || site.visibility !== "public") return fail("No active custom domain to pause.")
+  if (site.customDomainStatus === "blocked") return fail("This domain is blocked by the Relay and can't be paused manually.")
+  mutate((d) => {
+    const s = d.webSites.find((x) => x.id === siteId)
+    if (!s) return
+    s.customDomainStatus = "paused_disabled"
+    s.customDomainWwwStatus = "disabled"
+    s.customDomainError = null
+    s.customDomainCertNotAfter = null
+    s.customDomainCertSha256 = null
+    s.customDomainWwwError = null
+    s.customDomainWwwCertNotAfter = null
+    s.updated = nowIso()
+  })
+  return done()
+}
+
+/** Re-activates a paused/blocked/error custom domain on an enabled public site (Workspace Admin). */
+export function activateCustomDomain(siteId: ID, actorUserId: ID): Result {
+  const db = getDb()
+  const site = db.webSites.find((x) => x.id === siteId)
+  const w = site && db.workspaces.find((x) => x.id === site.workspaceId)
+  const actor = db.users.find((u) => u.id === actorUserId)
+  if (!site || !w) return fail("This app no longer exists.")
+  if (!actor || !isWorkspaceAdmin(db, actor, w)) return fail("Only a Workspace Admin can activate custom domains.")
+  if (!webHostingOn(db)) return fail("Web hosting is turned off on this hortus server.")
+  if (!relayEnabled(db)) return fail("Custom domains require a connected Relay.")
+  if (relayRestartRequired(db)) return fail("Relay configuration changed; restart hortus to apply.")
+  if (!site.enabled) return fail("Turn this app on before activating its custom domain.")
+  if (site.visibility !== "public" || !site.customDomain) return fail("Custom domains are available on public apps only.")
+  if (!relayCustomDomainsCapable(db)) return fail("The connected Relay does not support custom domains.")
+  if (!db.relay?.customDomainsAllowed) {
+    return fail(db.relay?.plan === "free" ? "Custom domains aren't included on the Free plan." : "Custom domains aren't enabled on this Relay.")
+  }
+
+  const blocked = isDomainBlocked(db, site.customDomain)
+  if (blocked) return fail(`This domain is still blocked by the Relay${blocked.reason ? ` (${blocked.reason})` : ""}.`)
+  if (site.customDomainWwwRedirect && isDomainBlocked(db, `www.${site.customDomain}`)) {
+    return fail(`www.${site.customDomain} is blocked by the Relay. Turn off the www redirect to activate the main domain.`)
+  }
+
+  const active = eligibleActiveCustomDomains(db)
+  const alreadyActive = active.some((s) => s.id === siteId)
+  const cap = effectiveCustomDomainCap(db)
+  if (!alreadyActive && active.length >= cap) {
+    return fail(
+      db.relay?.upgradeUrl
+        ? `Custom domain limit reached (${active.length} of ${cap}). Pause another custom domain or upgrade your plan.`
+        : `Custom domain limit reached (${active.length} of ${cap}). Pause another custom domain to free a slot.`,
+    )
+  }
+
+  mutate((d) => {
+    const s = d.webSites.find((x) => x.id === siteId)
+    if (!s) return
+    s.customDomainStatus = "pending_dns"
+    s.customDomainWwwStatus = s.customDomainWwwRedirect ? "pending_dns" : "disabled"
+    s.customDomainError = null
+    s.customDomainCertNotAfter = null
+    s.customDomainCertSha256 = null
+    s.customDomainWwwError = null
+    s.customDomainWwwCertNotAfter = null
+    s.customDomainObserved = null
+    s.customDomainObservedWww = null
+    s.customDomainCheckedAt = null
+    s.updated = nowIso()
+  })
+  return done()
+}
+
+export type VerifySimOutcome = "verified" | "dns_txt_missing" | "dns_target_mismatch" | "dns_mixed_ips" | "domain_in_use" | "caa_forbidden" | "www_mismatch"
+
+/** On-demand Verify DNS Now (mirrors 0x29 / 0x2A CUSTOM_DOMAIN_VERIFY). */
+export function verifyCustomDomain(siteId: ID, simOutcome: VerifySimOutcome = "verified"): Result {
+  const db = getDb()
+  const site = db.webSites.find((x) => x.id === siteId)
+  const w = site && db.workspaces.find((x) => x.id === site.workspaceId)
+  if (!site || !w) return fail("This app no longer exists.")
+  if (relayRestartRequired(db)) return fail("Relay configuration changed; restart hortus to apply.")
+  if (!relayConnected(db)) return fail("The Relay is disconnected. Reconnect before verifying DNS.")
+  if (!relayCustomDomainsCapable(db)) return fail("The connected Relay does not support custom domains.")
+  if (!site.customDomain) return fail("Set a custom domain first.")
+  if (!isActiveCustomDomainStatus(site.customDomainStatus)) {
+    return fail("Activate the custom domain before verifying DNS.")
+  }
+
+  const targets = db.relay?.edgeDnsTargets
+  const edgeIpv4 = targets?.ipv4 ?? ["203.0.113.40", "203.0.113.41"]
+  const edgeIpv6 = targets?.ipv6 ?? ["2001:db8:40::1"]
+  const cnameTarget = targets?.cnameTarget ?? "edge.hortus.app"
+  const dom = site.customDomain
+  const checkedAt = nowIso()
+
+  mutate((d) => {
+    const s = d.webSites.find((x) => x.id === siteId)
+    if (!s) return
+    s.customDomainCheckedAt = checkedAt
+    s.updated = checkedAt
+
+    switch (simOutcome) {
+      case "verified": {
+        s.customDomainStatus = "active"
+        s.customDomainError = null
+        s.customDomainCertSha256 = makeMockCertSha(dom)
+        s.customDomainCertNotAfter = daysFromNowIso(89)
+        s.customDomainObserved = {
+          cname: dom.split(".").length > 2 ? cnameTarget : null,
+          a: [...edgeIpv4],
+          aaaa: [...edgeIpv6],
+          txtMatched: true,
+          unexpectedIps: [],
+          caaWarning: null,
+        }
+        if (s.customDomainWwwRedirect) {
+          s.customDomainWwwStatus = "active"
+          s.customDomainWwwError = null
+          s.customDomainWwwCertNotAfter = daysFromNowIso(89)
+          s.customDomainObservedWww = {
+            cname: dom,
+            a: [...edgeIpv4],
+            aaaa: [...edgeIpv6],
+            txtMatched: true,
+            unexpectedIps: [],
+            caaWarning: null,
+          }
+        } else {
+          s.customDomainWwwStatus = "disabled"
+          s.customDomainWwwError = null
+          s.customDomainWwwCertNotAfter = null
+          s.customDomainObservedWww = null
+        }
+        break
+      }
+      case "dns_txt_missing": {
+        s.customDomainStatus = "pending_dns"
+        s.customDomainError = "dns_txt_missing"
+        s.customDomainCertSha256 = null
+        s.customDomainCertNotAfter = null
+        s.customDomainObserved = {
+          cname: dom.split(".").length > 2 ? cnameTarget : null,
+          a: [...edgeIpv4],
+          aaaa: [...edgeIpv6],
+          txtMatched: false,
+          unexpectedIps: [],
+          caaWarning: null,
+        }
+        if (s.customDomainWwwRedirect) {
+          s.customDomainWwwStatus = "pending_dns"
+          s.customDomainWwwError = null
+          s.customDomainWwwCertNotAfter = null
+          s.customDomainObservedWww = {
+            cname: dom,
+            a: [...edgeIpv4],
+            aaaa: [...edgeIpv6],
+            txtMatched: false,
+            unexpectedIps: [],
+            caaWarning: null,
+          }
+        } else {
+          s.customDomainObservedWww = null
+          s.customDomainWwwCertNotAfter = null
+        }
+        break
+      }
+      case "dns_target_mismatch": {
+        s.customDomainStatus = "pending_dns"
+        s.customDomainError = "dns_target_mismatch"
+        s.customDomainCertSha256 = null
+        s.customDomainCertNotAfter = null
+        s.customDomainObserved = {
+          cname: null,
+          a: ["198.51.100.22"],
+          aaaa: [],
+          txtMatched: true,
+          unexpectedIps: ["198.51.100.22"],
+          caaWarning: null,
+        }
+        s.customDomainWwwCertNotAfter = null
+        s.customDomainObservedWww = null
+        if (s.customDomainWwwRedirect) {
+          s.customDomainWwwStatus = "pending_dns"
+          s.customDomainWwwError = null
+        }
+        break
+      }
+      case "dns_mixed_ips": {
+        s.customDomainStatus = "pending_dns"
+        s.customDomainError = "dns_mixed_ips"
+        s.customDomainCertSha256 = null
+        s.customDomainCertNotAfter = null
+        s.customDomainObserved = {
+          cname: null,
+          a: [edgeIpv4[0] ?? "203.0.113.40", "198.51.100.9"],
+          aaaa: [],
+          txtMatched: true,
+          unexpectedIps: ["198.51.100.9"],
+          caaWarning: null,
+        }
+        s.customDomainWwwCertNotAfter = null
+        s.customDomainObservedWww = null
+        if (s.customDomainWwwRedirect) {
+          s.customDomainWwwStatus = "pending_dns"
+          s.customDomainWwwError = null
+        }
+        break
+      }
+      case "domain_in_use": {
+        s.customDomainStatus = "pending_dns"
+        s.customDomainError = "domain_in_use"
+        s.customDomainCertSha256 = null
+        s.customDomainCertNotAfter = null
+        s.customDomainObserved = {
+          cname: cnameTarget,
+          a: [...edgeIpv4],
+          aaaa: [...edgeIpv6],
+          txtMatched: true,
+          unexpectedIps: [],
+          caaWarning: null,
+        }
+        s.customDomainWwwCertNotAfter = null
+        s.customDomainObservedWww = null
+        if (s.customDomainWwwRedirect) {
+          s.customDomainWwwStatus = "pending_dns"
+          s.customDomainWwwError = null
+        }
+        break
+      }
+      case "caa_forbidden": {
+        s.customDomainStatus = "provisioning_tls"
+        s.customDomainError = "caa_forbidden"
+        s.customDomainCertSha256 = null
+        s.customDomainCertNotAfter = null
+        s.customDomainObserved = {
+          cname: cnameTarget,
+          a: [...edgeIpv4],
+          aaaa: [...edgeIpv6],
+          txtMatched: true,
+          unexpectedIps: [],
+          caaWarning: `CAA record on ${dom} only allows digicert.com (add letsencrypt.org)`,
+        }
+        s.customDomainWwwCertNotAfter = null
+        s.customDomainObservedWww = null
+        if (s.customDomainWwwRedirect) {
+          s.customDomainWwwStatus = "pending_dns"
+          s.customDomainWwwError = null
+        }
+        break
+      }
+      case "www_mismatch": {
+        // Apex activates cleanly even when www.<domain> DNS is missing or wrong!
+        s.customDomainStatus = "active"
+        s.customDomainError = null
+        s.customDomainCertSha256 = makeMockCertSha(dom)
+        s.customDomainCertNotAfter = daysFromNowIso(89)
+        s.customDomainObserved = {
+          cname: dom.split(".").length > 2 ? cnameTarget : null,
+          a: [...edgeIpv4],
+          aaaa: [...edgeIpv6],
+          txtMatched: true,
+          unexpectedIps: [],
+          caaWarning: null,
+        }
+        if (s.customDomainWwwRedirect) {
+          s.customDomainWwwStatus = "pending_dns"
+          s.customDomainWwwError = "dns_target_mismatch"
+          s.customDomainWwwCertNotAfter = null
+          s.customDomainObservedWww = {
+            cname: null,
+            a: [],
+            aaaa: [],
+            txtMatched: true,
+            unexpectedIps: [],
+            caaWarning: null,
+          }
+        }
+        break
+      }
+    }
+  })
+  return done()
+}
+
+/** 1-click Workspace Admin recovery banner: re-enable sites paused by Relay quota up to available headroom. */
+export function reenablePausedSites(wid: ID, actorUserId: ID): Result<number> {
+  const db = getDb()
+  const w = db.workspaces.find((x) => x.id === wid)
+  const actor = db.users.find((u) => u.id === actorUserId)
+  if (!w) return fail("Workspace not found.")
+  if (!actor || !isWorkspaceAdmin(db, actor, w)) return fail("Only a Workspace Admin can re-enable apps.")
+  if (relayRestartRequired(db)) return fail("Relay configuration changed; restart hortus to apply.")
+  if (!webHostingOn(db)) return fail("Web hosting is turned off.")
+
+  const paused = db.webSites
+    .filter((s) => s.workspaceId === wid && !s.enabled && s.lastError === "relay_quota_exceeded")
+    .sort((a, b) => a.created.localeCompare(b.created) || a.id.localeCompare(b.id))
+  if (paused.length === 0) return ok(0)
+
+  const cap = effectiveSiteCap(db)
+  let headroom = Math.max(0, cap - eligibleActiveSites(db).length)
+  if (headroom <= 0) {
+    return fail(
+      db.relay?.upgradeUrl
+        ? "No published app slots are available yet. Upgrade your plan or turn off another app."
+        : "No published app slots are available yet. Turn off another app to free a slot.",
+    )
+  }
+
+  const why = webAdmission(db, w)
+  if (why) return fail(why)
+
+  let count = 0
+  mutate((d) => {
+    for (const p of paused) {
+      if (headroom <= 0) break
+      const s = d.webSites.find((x) => x.id === p.id)
+      if (!s) continue
+      if (isSubdomainBlocked(d as Db, s.subdomain)) continue
+      if (s.visibility === "public" && d.relay && !d.relay.allowPublicSites) continue
+      s.enabled = true
+      s.lastError = null
+      s.process = "starting"
+      s.updated = nowIso()
+      syncSubdomainEdgeTlsDraft(d, s)
+      ensureLocalSiteCertDraft(d, s)
+      headroom -= 1
+      count += 1
+      const vm = d.webSandboxes.find((y) => y.workspaceId === wid)
+      if (vm?.status === "running") finishStarting(wid, s.id)
+    }
+    if (count > 0) syncWebSandboxDraft(d, wid)
+  })
+  if (count === 0) return fail("None of the paused apps can be turned on right now (check if any are blocked or require account verification).")
+  return ok(count)
+}
+
+/** 1-click Workspace Admin recovery banner: re-activate custom domains paused by Relay quota up to available headroom. */
+export function reactivatePausedCustomDomains(wid: ID, actorUserId: ID): Result<number> {
+  const db = getDb()
+  const w = db.workspaces.find((x) => x.id === wid)
+  const actor = db.users.find((u) => u.id === actorUserId)
+  if (!w) return fail("Workspace not found.")
+  if (!actor || !isWorkspaceAdmin(db, actor, w)) return fail("Only a Workspace Admin can re-activate custom domains.")
+  if (!webHostingOn(db)) return fail("Web hosting is turned off.")
+  if (relayRestartRequired(db)) return fail("Relay configuration changed; restart hortus to apply.")
+  if (!relayCustomDomainsCapable(db) || !db.relay?.customDomainsAllowed) {
+    return fail(db.relay?.plan === "free" ? "Custom domains aren't included on the Free plan." : "Custom domains aren't available on this Relay.")
+  }
+
+  const paused = db.webSites
+    .filter((s) => s.workspaceId === wid && s.enabled && s.visibility === "public" && !!s.customDomain && s.customDomainStatus === "paused_quota")
+    .sort((a, b) => a.created.localeCompare(b.created) || a.id.localeCompare(b.id))
+  if (paused.length === 0) return ok(0)
+
+  const cap = effectiveCustomDomainCap(db)
+  let headroom = Math.max(0, cap - eligibleActiveCustomDomains(db).length)
+  if (headroom <= 0) return fail("No custom domain slots are available yet.")
+
+  let count = 0
+  mutate((d) => {
+    for (const p of paused) {
+      if (headroom <= 0) break
+      const s = d.webSites.find((x) => x.id === p.id)
+      if (!s || !s.customDomain) continue
+      if (isDomainBlocked(d as Db, s.customDomain)) continue
+      if (s.customDomainWwwRedirect && isDomainBlocked(d as Db, `www.${s.customDomain}`)) continue
+      s.customDomainStatus = "pending_dns"
+      s.customDomainWwwStatus = s.customDomainWwwRedirect ? "pending_dns" : "disabled"
+      s.customDomainError = null
+      s.customDomainWwwError = null
+      s.customDomainWwwCertNotAfter = null
+      s.customDomainObserved = null
+      s.customDomainObservedWww = null
+      s.customDomainCheckedAt = null
+      s.updated = nowIso()
+      headroom -= 1
+      count += 1
+    }
+  })
+  if (count === 0) return fail("None of the paused custom domains can be re-activated right now (they may be blocked by the Relay).")
+  return ok(count)
+}
+
+/** Admin Panel: Reconnect the Relay tunnel. */
+export function reconnectRelay(): Result {
+  const db = getDb()
+  if (!relayEnabled(db) || !db.relay) return fail("Relay is turned off.")
+  if (relayRestartRequired(db)) return fail("Relay configuration changed; restart hortus to apply.")
+  if (db.relay.connectionStatus === "config_mismatch") {
+    return fail("Fix the Console or web apps domain mismatch in server settings (or re-enroll) before reconnecting.")
+  }
+  mutate((d) => {
+    if (!d.relay) return
+    d.relay.connectionStatus = d.config.relay.transport === "ws" ? "connected_ws" : "connected_quic"
+    d.relay.rttMs = d.config.relay.transport === "ws" ? 29 : 16
+    d.relay.lastError = null
+    d.relay.updated = nowIso()
+  })
+  return done()
+}
+
+/** Admin Panel / Web Apps: Retry local ECDSA P-384 HTTPS certificate issuance/renewal. */
+export function retryRelayCert(certKey: RelayTlsCert["certKey"]): Result {
+  const db = getDb()
+  if (!relayEnabled(db) || !db.relay) return fail("Relay is turned off.")
+  if (relayRestartRequired(db)) return fail("Relay configuration changed; restart hortus to apply.")
+  if (!relayConnected(db)) return fail("Reconnect the Relay before retrying certificate issuance.")
+  mutate((d) => {
+    const dir = d.config.relay.acme.directory_url
+    const now = nowIso()
+    const cert = d.relayTlsCerts.find((c) => c.certKey === certKey)
+    if (cert) {
+      cert.directoryUrl = dir
+      cert.certSha256 = makeMockCertSha(`${cert.sanDns}:${now}`)
+      cert.notBefore = now
+      cert.notAfter = daysFromNowIso(89)
+      cert.lastError = null
+      cert.nextRetryAt = null
+      cert.updated = now
+    } else if (d.relay) {
+      const san =
+        certKey === "console"
+          ? d.relay.consoleHost
+          : certKey === "web_wildcard"
+            ? `*.${d.config.web.base_domain ?? d.relay.webBaseDomain ?? ""}`
+            : `${certKey.replace(/^site:/, "")}.${d.config.web.base_domain ?? d.relay.webBaseDomain ?? ""}`
+      const kind: RelayTlsCert["kind"] = certKey === "console" ? "console" : certKey === "web_wildcard" ? "web_wildcard" : "web_site"
+      const method: RelayTlsCert["issuerMethod"] = certKey === "web_wildcard" ? "dns-01" : "tls-alpn-01"
+      upsertLocalCertDraft(d, certKey, kind, san, method)
+    }
+  })
+  return done()
+}
+
+/** Admin Panel: Update Relay static daemon configuration. */
+export function updateRelayConfig(patch: Partial<Omit<HortusConfig["relay"], "acme">> & { acme?: Partial<HortusConfig["relay"]["acme"]> }): Result {
+  mutate((d) => {
+    const { acme, ...rest } = patch
+    Object.assign(d.config.relay, rest)
+    if (acme) Object.assign(d.config.relay.acme, acme)
+
+    if (patch.enabled === false) {
+      d.notifications = d.notifications.filter((n) => n.eventType !== "relay_plan_warning")
+      for (const s of d.webSites) {
+        s.subdomainEdgeTls = null
+        if (s.customDomain && isActiveCustomDomainStatus(s.customDomainStatus)) {
+          pauseSiteCustomDomainDraft(s)
+        }
+      }
+      return
+    }
+
+    if (d.relay) {
+      if (patch.enabled === true) {
+        // Restore enrolled Console & web app domains (matching `hortus relay enable`).
+        d.config.console.base_url = `https://${d.relay.consoleHost}`
+        d.config.web.base_domain = d.relay.webBaseDomain
+        const supportsL7 = relayServerSupportsL7(d as Db)
+        d.relay.l7PublicEdge = d.config.relay.l7_public_edge && supportsL7
+        d.relay.customDomainsCapable = d.relay.l7PublicEdge && d.relay.capabilities.includes("custom_domains")
+        d.relay.connectionStatus = d.config.relay.transport === "ws" ? "connected_ws" : "connected_quic"
+        d.relay.rttMs = d.config.relay.transport === "ws" ? 28 : 17
+        d.relay.lastError = null
+        reconcileRelayPolicyDraft(d)
+        ensureActiveLocalCertsDraft(d)
+      }
+      if (patch.l7_public_edge !== undefined) {
+        const supportsL7 = relayServerSupportsL7(d as Db)
+        const nextL7 = patch.l7_public_edge && supportsL7
+        d.relay.l7PublicEdge = nextL7
+        d.relay.customDomainsCapable = nextL7 && d.relay.capabilities.includes("custom_domains")
+        if (!nextL7) {
+          reconcileRelayPolicyDraft(d)
+          for (const s of d.webSites) syncSubdomainEdgeTlsDraft(d, s)
+          ensureActiveLocalCertsDraft(d)
+        } else {
+          for (const s of d.webSites) syncSubdomainEdgeTlsDraft(d, s)
+        }
+      }
+      if (patch.acme?.prefer_dns01_wildcard !== undefined || patch.acme?.directory_url !== undefined) {
+        ensureActiveLocalCertsDraft(d)
+      }
+      if (patch.transport !== undefined) {
+        if (patch.transport === "ws" && d.relay.connectionStatus === "connected_quic") {
+          d.relay.connectionStatus = "connected_ws"
+          d.relay.rttMs = 28
+        } else if (patch.transport !== "ws" && d.relay.connectionStatus === "connected_ws") {
+          d.relay.connectionStatus = "connected_quic"
+          d.relay.rttMs = 17
+        }
+      }
+      d.relay.updated = nowIso()
+    }
+  })
+  return done()
+}
+
+export type RelayDemoPreset = "managed_paid" | "managed_free" | "oss_full" | "oss_l4" | "direct"
+
+/** Demo only: switch between Managed Pro, Managed Free, Self-hosted OSS (Full / Pure-L4), and Direct hosting. */
+export function applyRelayDemoPreset(preset: RelayDemoPreset) {
+  mutate((d) => {
+    const now = nowIso()
+    if (preset === "direct") {
+      d.config.relay.enabled = false
+      d.config.console.base_url = "https://hortus.example.net"
+      d.config.web.base_domain = "apps.example.net"
+      d.config.ssh.listen = "0.0.0.0:2222"
+      d.notifications = d.notifications.filter((n) => n.eventType !== "relay_plan_warning")
+      for (const s of d.webSites) {
+        s.subdomainEdgeTls = null
+        if (s.customDomain && isActiveCustomDomainStatus(s.customDomainStatus)) {
+          pauseSiteCustomDomainDraft(s)
+        }
+      }
+      return
+    }
+
+    const prevEndpoint = d.config.relay.endpoint
+    d.config.relay.enabled = true
+    const pubkey = d.relay?.tunnelPublicKey ?? "x9K2mP7vQ4rT8wZ1bN6cJ3fH5yL0dS2uA8eV4nM1kX9"
+    const enrolledAt = d.relay?.enrolledAt ?? now
+
+    if (preset === "managed_paid") {
+      d.config.relay.endpoint = "tunnel.hortus.dev"
+      d.config.relay.l7_public_edge = true
+      d.config.relay.acme.prefer_dns01_wildcard = true
+      d.config.console.base_url = "https://acme.hortus.me"
+      d.config.web.base_domain = "acme.hortus.app"
+      d.config.ssh.listen = "127.0.0.1:2222"
+      d.relay = {
+        instanceId: "acme",
+        consoleHost: "acme.hortus.me",
+        webBaseDomain: "acme.hortus.app",
+        tunnelPublicKey: pubkey,
+        plan: "paid",
+        maxWebSites: 10,
+        allowPublicSites: true,
+        l7PublicEdge: true,
+        customDomainsCapable: true,
+        customDomainsAllowed: true,
+        maxCustomDomains: 5,
+        blockedSni: [],
+        blockedDomains: [],
+        edgeDnsTargets: {
+          cnameTarget: "edge.hortus.app",
+          ipv4: ["203.0.113.40", "203.0.113.41"],
+          ipv6: ["2001:db8:40::1"],
+          acmeAccountUri: "https://acme-v02.api.letsencrypt.org/acme/acct/987654321",
+        },
+        upgradeUrl: "https://billing.hortus.dev/instances/acme",
+        graceUntil: null,
+        enrolledAt,
+        updated: now,
+        connectionStatus: "connected_quic",
+        rttMs: 17,
+        relayId: "relay-tyo-01",
+        capabilities: ["dns01_wildcard", "tls_alpn01", "l7_public_edge", "custom_domains"],
+        localAcmeAccountUrl: "https://acme-v02.api.letsencrypt.org/acme/acct/123456789",
+        lastError: null,
+      }
+    } else if (preset === "managed_free") {
+      d.config.relay.endpoint = "tunnel.hortus.dev"
+      d.config.relay.l7_public_edge = true
+      d.config.relay.acme.prefer_dns01_wildcard = true
+      d.config.console.base_url = "https://acme.hortus.me"
+      d.config.web.base_domain = "acme.hortus.app"
+      d.config.ssh.listen = "127.0.0.1:2222"
+      d.relay = {
+        instanceId: "acme",
+        consoleHost: "acme.hortus.me",
+        webBaseDomain: "acme.hortus.app",
+        tunnelPublicKey: pubkey,
+        plan: "free",
+        maxWebSites: 1,
+        allowPublicSites: true,
+        l7PublicEdge: true,
+        customDomainsCapable: true,
+        customDomainsAllowed: false,
+        maxCustomDomains: 0,
+        blockedSni: [],
+        blockedDomains: [],
+        edgeDnsTargets: {
+          cnameTarget: "edge.hortus.app",
+          ipv4: ["203.0.113.40", "203.0.113.41"],
+          ipv6: ["2001:db8:40::1"],
+          acmeAccountUri: "https://acme-v02.api.letsencrypt.org/acme/acct/987654321",
+        },
+        upgradeUrl: "https://billing.hortus.dev/instances/acme/upgrade",
+        graceUntil: null,
+        enrolledAt,
+        updated: now,
+        connectionStatus: "connected_quic",
+        rttMs: 18,
+        relayId: "relay-tyo-01",
+        capabilities: ["dns01_wildcard", "tls_alpn01", "l7_public_edge", "custom_domains"],
+        localAcmeAccountUrl: "https://acme-v02.api.letsencrypt.org/acme/acct/123456789",
+        lastError: null,
+      }
+    } else if (preset === "oss_full") {
+      d.config.relay.endpoint = "relay.example.net"
+      d.config.relay.l7_public_edge = true
+      d.config.relay.acme.prefer_dns01_wildcard = true
+      d.config.console.base_url = "https://hortus.example.net"
+      d.config.web.base_domain = "apps.example.net"
+      d.config.ssh.listen = "127.0.0.1:2222"
+      d.relay = {
+        instanceId: "office-lab",
+        consoleHost: "hortus.example.net",
+        webBaseDomain: "apps.example.net",
+        tunnelPublicKey: pubkey,
+        plan: "oss",
+        maxWebSites: 0,
+        allowPublicSites: true,
+        l7PublicEdge: true,
+        customDomainsCapable: true,
+        customDomainsAllowed: true,
+        maxCustomDomains: 0,
+        blockedSni: [],
+        blockedDomains: [],
+        edgeDnsTargets: {
+          cnameTarget: "edge.example.net",
+          ipv4: ["198.51.100.40"],
+          ipv6: ["2001:db8:100::40"],
+          acmeAccountUri: "https://acme-v02.api.letsencrypt.org/acme/acct/555666777",
+        },
+        upgradeUrl: null,
+        graceUntil: null,
+        enrolledAt,
+        updated: now,
+        connectionStatus: "connected_quic",
+        rttMs: 11,
+        relayId: "oss-relay-01",
+        capabilities: ["dns01_wildcard", "tls_alpn01", "l7_public_edge", "custom_domains"],
+        localAcmeAccountUrl: "https://acme-v02.api.letsencrypt.org/acme/acct/123456789",
+        lastError: null,
+      }
+    } else {
+      // oss_l4: minimal pure-L4 OSS Relay, per-site TLS-ALPN-01 fallback
+      d.config.relay.endpoint = "relay.example.net"
+      d.config.relay.l7_public_edge = false
+      d.config.relay.acme.prefer_dns01_wildcard = false
+      d.config.console.base_url = "https://hortus.example.net"
+      d.config.web.base_domain = "apps.example.net"
+      d.config.ssh.listen = "127.0.0.1:2222"
+      d.relay = {
+        instanceId: "office-lab",
+        consoleHost: "hortus.example.net",
+        webBaseDomain: "apps.example.net",
+        tunnelPublicKey: pubkey,
+        plan: "oss",
+        maxWebSites: 0,
+        allowPublicSites: true,
+        l7PublicEdge: false,
+        customDomainsCapable: false,
+        customDomainsAllowed: false,
+        maxCustomDomains: 0,
+        blockedSni: [],
+        blockedDomains: [],
+        edgeDnsTargets: null,
+        upgradeUrl: null,
+        graceUntil: null,
+        enrolledAt,
+        updated: now,
+        connectionStatus: "connected_quic",
+        rttMs: 9,
+        relayId: "oss-l4-01",
+        capabilities: ["tls_alpn01"],
+        localAcmeAccountUrl: "https://acme-v02.api.letsencrypt.org/acme/acct/123456789",
+        lastError: null,
+      }
+    }
+
+    // Clean up billing notifications & stale cross-relay DNS observations when switching presets
+    if (!d.relay.upgradeUrl) {
+      d.notifications = d.notifications.filter((n) => n.eventType !== "relay_plan_warning")
+    }
+    if (d.config.relay.endpoint !== prevEndpoint) {
+      for (const s of d.webSites) {
+        s.customDomainObserved = null
+        s.customDomainObservedWww = null
+        s.customDomainCheckedAt = null
+      }
+    }
+
+    // Update local certs to match active consoleHost/webBaseDomain and ACME mode
+    ensureActiveLocalCertsDraft(d)
+
+    // Run authoritative reconciliation (Paid -> Free pauses excess sites & custom domains cleanly;
+    // Free -> Paid NEVER silently re-enables paused sites or custom domains!)
+    reconcileRelayPolicyDraft(d)
+    ensureActiveLocalCertsDraft(d)
+  })
+}
+
+export function toggleRelayGraceDemo() {
+  mutate((d) => {
+    if (!d.relay || !d.relay.upgradeUrl) return
+    if (d.relay.graceUntil) {
+      d.relay.graceUntil = null
+    } else {
+      d.relay.graceUntil = daysFromNowIso(5)
+      notify(d, sysAdminIds(d), {
+        workspaceId: null,
+        sessionId: null,
+        eventType: "relay_plan_warning",
+        title: "Relay billing grace period active — update payment within 5 days",
+      })
+    }
+    d.relay.updated = nowIso()
+  })
+}
+
+export function toggleRelayTransportDemo() {
+  mutate((d) => {
+    if (!d.relay) return
+    if (d.relay.connectionStatus === "connected_quic") {
+      d.relay.connectionStatus = "connected_ws"
+      d.relay.rttMs = 31
+      d.relay.updated = nowIso()
+    } else if (d.relay.connectionStatus === "connected_ws") {
+      d.relay.connectionStatus = "connected_quic"
+      d.relay.rttMs = 17
+      d.relay.updated = nowIso()
+    }
+  })
+}
+
+export function toggleRelayDisconnectDemo() {
+  mutate((d) => {
+    if (!d.relay) return
+    if (d.relay.connectionStatus === "disconnected") {
+      d.relay.connectionStatus = "connected_quic"
+      d.relay.rttMs = 17
+      d.relay.lastError = null
+    } else {
+      d.relay.connectionStatus = "disconnected"
+      d.relay.rttMs = null
+      d.relay.lastError = "Connection lost (offline for > 5 min)"
+      notify(d, sysAdminIds(d), {
+        workspaceId: null,
+        sessionId: null,
+        eventType: "relay_disconnected",
+        title: `Relay disconnected from ${d.config.relay.endpoint ?? "relay"}`,
+      })
+    }
+    d.relay.updated = nowIso()
+  })
+}
+
+export function simulateRelayCertErrorDemo() {
+  mutate((d) => {
+    if (!d.relay) return
+    const active = activeLocalRelayCerts(d as Db)
+    const targetKey = active.find((c) => c.certKey !== "console")?.certKey ?? active[0]?.certKey
+    const target = targetKey ? d.relayTlsCerts.find((c) => c.certKey === targetKey) : undefined
+    if (!target) return
+    target.lastError = "Certificate verification timed out waiting for the DNS record to update."
+    target.nextRetryAt = new Date(Date.now() + 10 * 60_000).toISOString()
+    target.updated = nowIso()
+    notify(d, sysAdminIds(d), {
+      workspaceId: null,
+      sessionId: null,
+      eventType: "relay_cert_error",
+      title: `HTTPS certificate renewal failed for ${target.sanDns}`,
+    })
+  })
+}
+
+export function toggleRelayAllowPublicDemo() {
+  mutate((d) => {
+    if (!d.relay) return
+    d.relay.allowPublicSites = !d.relay.allowPublicSites
+    d.relay.updated = nowIso()
+    if (!d.relay.allowPublicSites) reconcileRelayPolicyDraft(d)
+  })
+}
+
+export function simulateRelayConnectingDemo() {
+  mutate((d) => {
+    if (!d.relay) return
+    d.relay.connectionStatus = d.relay.connectionStatus === "connecting" ? "connected_quic" : "connecting"
+    d.relay.rttMs = d.relay.connectionStatus === "connecting" ? null : 17
+    d.relay.updated = nowIso()
+  })
 }
 
 /** After a page load: finish any web sandbox or app that was still starting. */
@@ -2538,7 +4048,7 @@ export function resumeWebSandboxes() {
   }
 }
 
-export { webAdmission, siteUrl }
+export { webAdmission, siteUrl, customDomainVerifyTxt }
 
 // ───────────────────────── notifications ─────────────────────────
 

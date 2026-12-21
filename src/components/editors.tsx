@@ -13,10 +13,11 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Switch } from "@/components/ui/switch"
 import { useBusy } from "@/hooks/use-busy"
 import type { Result } from "@/lib/actions"
-import { ACTIONABLE_EVENTS, ALL_EVENTS, EVENT_LABEL, EVENT_TYPES, eventPreset } from "@/lib/events"
+import { ALL_EVENTS, EVENT_LABEL, eventPreset } from "@/lib/events"
 import { principalName } from "@/lib/perms"
+import { visibleActionableEventTypes, visibleEventTypes } from "@/lib/relay"
 import { useDb } from "@/lib/store"
-import type { CidrRule, Confidentiality, DnsZone, ID, Integrity, Principal } from "@/lib/types"
+import type { CidrRule, Confidentiality, DnsZone, EventType, ID, Integrity, Principal } from "@/lib/types"
 
 const CHIP = "inline-flex h-7 items-center gap-1 rounded-md border bg-muted/60 pr-0.5 text-xs"
 const CHIP_REMOVE =
@@ -514,14 +515,17 @@ export function FieldBlock({
 }
 
 export function EventsPicker({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
-  const preset = eventPreset(value)
-  const selected = preset === "all" ? EVENT_TYPES : value
+  const db = useDb()
+  const visibleEvents = visibleEventTypes(db)
+  const visibleActionable = visibleActionableEventTypes(db)
+  const preset = eventPreset(value, visibleEvents)
+  const selected = preset === "all" ? [...visibleEvents] : value.filter((e) => visibleEvents.includes(e as EventType))
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap gap-2">
         {(
           [
-            ["actionable", "Actionable events", ACTIONABLE_EVENTS],
+            ["actionable", "Actionable events", [...visibleActionable]],
             ["all", "All events", ALL_EVENTS],
           ] as const
         ).map(([key, label, events]) => (
@@ -531,7 +535,7 @@ export function EventsPicker({ value, onChange }: { value: string[]; onChange: (
             size="sm"
             variant={preset === key ? "secondary" : "outline"}
             aria-pressed={preset === key}
-            onClick={() => onChange(events)}
+            onClick={() => onChange([...events])}
           >
             {preset === key && <CheckIcon />} {label}
           </Button>
@@ -542,23 +546,23 @@ export function EventsPicker({ value, onChange }: { value: string[]; onChange: (
           ? "Everything except “Turn completed”, so routine replies don't notify you. Tick “Turn completed” to include it."
           : preset === "all"
             ? "Every event, including each completed turn."
-            : `Your own selection: ${selected.length} of ${EVENT_TYPES.length} events.`}
+            : `Your own selection: ${selected.length} of ${visibleEvents.length} events.`}
       </p>
       <div role="group" aria-label="Events" className="grid gap-x-4 gap-y-1.5 rounded-lg border p-3 sm:grid-cols-2">
-        {EVENT_TYPES.map((event) => (
+        {visibleEvents.map((event) => (
           <label key={event} className="flex cursor-pointer items-center gap-2 text-sm">
             <Checkbox
               checked={selected.includes(event)}
               onCheckedChange={(checked) => {
-                const next = EVENT_TYPES.filter((e) => (e === event ? checked === true : selected.includes(e)))
-                onChange(next.length === EVENT_TYPES.length ? ALL_EVENTS : next)
+                const next = visibleEvents.filter((e) => (e === event ? checked === true : selected.includes(e)))
+                onChange(next.length === visibleEvents.length ? ALL_EVENTS : next)
               }}
             />
             {EVENT_LABEL[event]}
           </label>
         ))}
       </div>
-      {value.length === 0 && (
+      {preset !== "all" && selected.length === 0 && (
         <p role="alert" className="text-xs text-destructive">
           Choose at least one event. To stop notifications for a while, turn the channel off instead.
         </p>

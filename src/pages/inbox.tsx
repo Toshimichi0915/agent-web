@@ -8,10 +8,10 @@ import { EmptyState, IconBtn, PageHeader, Pill, Section, type Tone } from "@/com
 import { Button } from "@/components/ui/button"
 import { markAllNotificationsRead, markNotificationRead } from "@/lib/actions"
 import { fullTime, plural, relTime } from "@/lib/format"
-import { canDecide, myWorkspaces } from "@/lib/perms"
+import { canDecide, isMember, myWorkspaces } from "@/lib/perms"
 import { approvalSummary, approvalTitle } from "@/lib/sessions"
 import { useDb, useMe } from "@/lib/store"
-import type { EventType, Notification } from "@/lib/types"
+import type { Db, EventType, Notification, User } from "@/lib/types"
 import { EVENT_LABELS as EVENT_LABEL } from "@/lib/wording"
 
 const NEEDS_YOU: EventType[] = [
@@ -23,6 +23,7 @@ const NEEDS_YOU: EventType[] = [
   "web_site_approval_needed",
   "service_approval_needed",
   "classifier_halted",
+  "relay_plan_warning",
 ]
 const PROBLEMS: EventType[] = [
   "session_failed",
@@ -38,17 +39,34 @@ const PROBLEMS: EventType[] = [
   "service_update_failed",
   "schedule_check_failed",
   "schedule_check_error",
+  "relay_quota_exceeded",
+  "relay_site_blocked",
+  "relay_cert_error",
+  "relay_disconnected",
+  "relay_auth_failed",
+]
+const WEB_EVENTS: EventType[] = ["web_site_crashed", "web_vm_stopped", "relay_quota_exceeded", "relay_site_blocked", "relay_cert_error"]
+const RELAY_ADMIN_EVENTS: EventType[] = [
+  "relay_quota_exceeded",
+  "relay_site_blocked",
+  "relay_plan_warning",
+  "relay_disconnected",
+  "relay_auth_failed",
+  "relay_cert_error",
 ]
 const toneOf = (event: EventType): Tone => (NEEDS_YOU.includes(event) ? "amber" : PROBLEMS.includes(event) ? "rose" : "neutral")
 const loggedSchedule = (url: string) => new URL(url, location.origin).searchParams.get("log")
 
-function consoleUrl(n: Notification): string {
+function consoleUrl(n: Notification, db: Db, me: User): string {
   if (n.consoleUrl) return n.consoleUrl
   const w = n.workspaceId
-  if (!w) return "/inbox"
+  if (!w) return RELAY_ADMIN_EVENTS.includes(n.eventType) ? "/settings/admin/relay" : "/inbox"
   if (n.sessionId) return `/w/${w}/s/${n.sessionId}`
   if (n.eventType.startsWith("schedule_")) return `/w/${w}/schedules`
-  if (n.eventType.startsWith("web_")) return `/w/${w}/apps`
+  if (n.eventType.startsWith("web_") || WEB_EVENTS.includes(n.eventType)) {
+    const ws = db.workspaces.find((x) => x.id === w)
+    return ws && isMember(db, me, ws) ? `/w/${w}/apps` : `/settings/workspace/${w}/web`
+  }
   if (n.eventType.startsWith("service_")) return `/w/${w}/services`
   if (n.eventType === "quota_exceeded") return `/settings/workspace/${w}/storage`
   return `/settings/workspace/${w}/resources`
@@ -133,7 +151,7 @@ function Notifications() {
         <ul className="divide-y rounded-xl border bg-card">
           {unreadFirst.map((n) => {
             const workspace = db.workspaces.find((w) => w.id === n.workspaceId && w.name !== n.title)
-            const to = consoleUrl(n)
+            const to = consoleUrl(n, db, me)
             const news = n.eventType === "schedule_check_failed" && db.schedules.find((s) => s.id === loggedSchedule(to))?.checkKind === "dof"
             return (
               <li key={n.id} className="flex items-center gap-3 px-4 py-3">

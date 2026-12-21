@@ -11,10 +11,11 @@ import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { useBusy } from "@/hooks/use-busy"
 import { createNotificationChannel, deleteNotificationChannel, testNotificationChannel, updateNotificationChannel } from "@/lib/actions"
-import { ACTIONABLE_EVENTS, ALL_EVENTS, summarizeEvents } from "@/lib/events"
+import { ALL_EVENTS, summarizeEvents } from "@/lib/events"
+import { visibleActionableEventTypes, visibleEventTypes } from "@/lib/relay"
 import { confirm, useDb, useMe } from "@/lib/store"
 import { toast } from "@/lib/toast"
-import type { ID, NotificationChannel } from "@/lib/types"
+import type { EventType, ID, NotificationChannel } from "@/lib/types"
 
 type Kind = NotificationChannel["kind"]
 const urlHost = (c: NotificationChannel) => (c.kind === "webhook" && URL.canParse(c.url) ? new URL(c.url).host : null)
@@ -27,10 +28,13 @@ const DM_KINDS = ["slack_dm", "discord_dm"] as const
 function ChannelForm({ channel, ownerKind, ownerId, onDone }: Owner & { channel: NotificationChannel | null; onDone: () => void }) {
   const db = useDb()
   const me = useMe()
+  const visible = visibleEventTypes(db)
   const [kind, setKind] = React.useState<Kind>(channel?.kind ?? "webhook")
   const [label, setLabel] = React.useState(channel && channel.label !== KIND_LABEL[channel.kind] ? channel.label : "")
   const [url, setUrl] = React.useState("")
-  const [events, setEvents] = React.useState(channel?.events ?? ALL_EVENTS)
+  const [events, setEvents] = React.useState<string[]>(() =>
+    channel?.events ? (channel.events.includes("*") ? ALL_EVENTS : channel.events.filter((e) => visible.includes(e as EventType))) : ALL_EVENTS,
+  )
   const platform = kind === "webhook" ? null : DM_PLATFORM[kind]
   const unavailable = (dm: (typeof DM_KINDS)[number]) =>
     !db.integrations.some((i) => i.platform === DM_PLATFORM[dm])
@@ -39,13 +43,14 @@ function ChannelForm({ channel, ownerKind, ownerId, onDone }: Owner & { channel:
         ? "already added"
         : null
   const noun = ownerKind === "workspace" ? "workspace webhook" : "notification channel"
+  const hasVisibleEvents = events.includes("*") || events.some((e) => visible.includes(e as EventType))
 
   return (
     <DialogForm
       title={channel ? `Edit ${channel.label}` : `Add ${noun}`}
       description="Notifications contain only the event type, the workspace name, the session title and a Console link — never the agent's output."
       submitLabel={channel ? "Save changes" : ownerKind === "workspace" ? "Add webhook" : "Add channel"}
-      canSubmit={events.length > 0}
+      canSubmit={hasVisibleEvents}
       save={() => {
         const body = { label, url: url.trim() || null, events, enabled: channel?.enabled ?? true }
         return channel
@@ -67,7 +72,7 @@ function ChannelForm({ channel, ownerKind, ownerId, onDone }: Owner & { channel:
             onChange={(e) => {
               const next = e.target.value as Kind
               setKind(next)
-              setEvents(next === "webhook" ? ALL_EVENTS : ACTIONABLE_EVENTS)
+              setEvents(next === "webhook" ? ALL_EVENTS : [...visibleActionableEventTypes(db)])
             }}
           >
             <NativeSelectOption value="webhook">Webhook</NativeSelectOption>
@@ -126,6 +131,7 @@ function ChannelForm({ channel, ownerKind, ownerId, onDone }: Owner & { channel:
 }
 
 function ChannelRow({ channel: c, onEdit }: { channel: NotificationChannel; onEdit: () => void }) {
+  const db = useDb()
   const [busy, run] = useBusy()
   const [result, setResult] = React.useState<{ ok: boolean; text: string } | "sending" | null>(null)
 
@@ -167,7 +173,7 @@ function ChannelRow({ channel: c, onEdit }: { channel: NotificationChannel; onEd
             {!c.enabled && <Pill tone="amber">Turned off</Pill>}
           </div>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            {summarizeEvents(c.events)}
+            {summarizeEvents(c.events, visibleEventTypes(db))}
             {urlHost(c) && (
               <>
                 {" · sends to "}

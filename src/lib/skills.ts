@@ -61,9 +61,8 @@ const SHA256_K = new Uint32Array([
   0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ])
 
-/** Exact FIPS 180-4 SHA-256 over UTF-8 bytes, synchronous for in-memory store use. */
-export function sha256Hex(input: string): string {
-  const bytes = encoder.encode(input)
+/** Exact FIPS 180-4 SHA-256 over raw bytes, synchronous for in-memory store use. */
+export function sha256Bytes(bytes: Uint8Array): Uint8Array {
   const bitLen = bytes.length * 8
   const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64
   const buf = new Uint8Array(paddedLen)
@@ -123,7 +122,16 @@ export function sha256Hex(input: string): string {
     h6 = (h6 + g) >>> 0
     h7 = (h7 + h) >>> 0
   }
-  return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => x.toString(16).padStart(8, "0")).join("")
+  const out = new Uint8Array(32)
+  const ov = new DataView(out.buffer)
+  const hs = [h0, h1, h2, h3, h4, h5, h6, h7]
+  for (let i = 0; i < 8; i++) ov.setUint32(i * 4, hs[i], false)
+  return out
+}
+
+/** Exact FIPS 180-4 SHA-256 over UTF-8 bytes, synchronous for in-memory store use. */
+export function sha256Hex(input: string): string {
+  return Array.from(sha256Bytes(encoder.encode(input)), (b) => b.toString(16).padStart(2, "0")).join("")
 }
 
 export const shortHash = (sha: string) => sha.slice(0, 10)

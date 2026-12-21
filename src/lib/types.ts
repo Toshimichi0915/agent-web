@@ -83,6 +83,44 @@ export type ShellSandbox = {
 
 /** A web app hosted from a workspace (workspace_web_sites), plus mock runtime state. */
 export type WebVisibility = "private" | "public"
+export type CacheMode = "static_assets" | "respect_origin" | "bypass"
+export type CustomDomainStatus = "pending_dns" | "provisioning_tls" | "active" | "paused_quota" | "paused_private" | "paused_disabled" | "blocked" | "error"
+export type CustomDomainWwwStatus = "disabled" | "pending_dns" | "provisioning_tls" | "active" | "error"
+export type CustomDomainError =
+  | "dns_txt_missing"
+  | "dns_target_mismatch"
+  | "dns_mixed_ips"
+  | "domain_in_use"
+  | "domain_reclaimed"
+  | "caa_forbidden"
+  | "acme_failed"
+  | "acme_rate_limited"
+  | "txt_expiring"
+  | "blocked_domain"
+  | "custom_domains_disabled"
+  | "quota_exceeded"
+  | "invalid_domain"
+  | "duplicate_domain"
+  | "private_site_disallowed"
+
+export type ObservedDns = {
+  cname: string | null
+  a: string[]
+  aaaa: string[]
+  txtMatched: boolean
+  unexpectedIps: string[]
+  caaWarning: string | null
+}
+
+export type SubdomainEdgeTls = {
+  status: "provisioning_tls" | "active" | "error"
+  error: CustomDomainError | null
+  message: string | null
+  certSha256: string | null
+  certNotAfter: string | null
+  checkedAt: string
+}
+
 export type WebSiteSpec = {
   name: string
   subdomain: string // empty = generate one
@@ -90,22 +128,95 @@ export type WebSiteSpec = {
   port: number
   cwd: string // relative to /workspace
   visibility: WebVisibility
+  cacheMode?: CacheMode // public edge cache preset (effective on public sites when edge delivery is active)
   credentialIds: ID[] // env credentials only
 }
 export type WebSiteProcess = "starting" | "running" | "restarting" | "crash_loop"
 export type WebLogLine = { at: string; stream: "out" | "err"; text: string }
-export type WebSite = WebSiteSpec & {
+export type WebSite = Omit<WebSiteSpec, "cacheMode"> & {
   id: ID
   workspaceId: ID
   createdBy: ID | null
+  cacheMode: CacheMode
+  customDomain: string | null
+  customDomainWwwRedirect: boolean
+  customDomainStatus: CustomDomainStatus | null
+  customDomainWwwStatus: CustomDomainWwwStatus | null
+  customDomainError: CustomDomainError | null
+  customDomainCertNotAfter: string | null
+  customDomainCertSha256: string | null
   enabled: boolean
-  lastError: string | null // e.g. credential_revoked when hortus turned it off
+  lastError: string | null // e.g. credential_revoked, relay_quota_exceeded, relay_site_blocked, relay_public_unverified
   created: string
   updated: string
-  // mock runtime state
+  // mock runtime & in-memory Relay diagnostic state
   process: WebSiteProcess
   exitCode: number | null
   logs: WebLogLine[] // host-side ring buffer, secrets already hidden
+  customDomainWwwError?: CustomDomainError | null
+  customDomainWwwCertNotAfter?: string | null
+  customDomainObserved?: ObservedDns | null
+  customDomainObservedWww?: ObservedDns | null
+  customDomainCheckedAt?: string | null
+  subdomainEdgeTls?: SubdomainEdgeTls | null
+  lastCachePurgeAt?: string | null
+}
+
+/** Hybrid E2EE + L7 Edge Relay (hrp/1) state & cached policy (relay_state + live runtime). */
+export type RelayPlan = "free" | "paid" | "oss"
+export type RelayTransport = "auto" | "quic" | "ws"
+export type RelayCapability = "dns01_wildcard" | "tls_alpn01" | "l7_public_edge" | "custom_domains"
+export type RelayConnectionStatus =
+  "connected_quic" | "connected_ws" | "connecting" | "draining" | "reconnecting" | "disconnected" | "config_mismatch" | "restart_required"
+
+export type EdgeDnsTargets = {
+  cnameTarget: string | null
+  ipv4: string[]
+  ipv6: string[]
+  acmeAccountUri: string | null
+}
+
+export type RelayState = {
+  instanceId: string
+  consoleHost: string
+  webBaseDomain: string | null
+  tunnelPublicKey: string // 43-char unpadded base64url Ed25519 pubkey
+  plan: RelayPlan
+  maxWebSites: number // 0 = unlimited (wire cap 256)
+  allowPublicSites: boolean
+  l7PublicEdge: boolean
+  customDomainsCapable: boolean
+  customDomainsAllowed: boolean
+  maxCustomDomains: number // 0 = unlimited when allowed (wire cap 48)
+  blockedSni: { subdomain: string; reason: string }[]
+  blockedDomains: { domain: string; reason: string }[]
+  edgeDnsTargets: EdgeDnsTargets | null
+  upgradeUrl: string | null // null on OSS Relay — hides all billing UI
+  graceUntil: string | null
+  enrolledAt: string
+  updated: string
+  // live runtime tunnel state
+  connectionStatus: RelayConnectionStatus
+  rttMs: number | null
+  relayId: string
+  capabilities: RelayCapability[]
+  localAcmeAccountUrl: string | null
+  lastError: string | null
+}
+
+/** Local encrypted E2EE TLS certificate managed on hortusd (relay_tls_certs). */
+export type RelayTlsCert = {
+  certKey: "console" | "web_wildcard" | `site:${string}`
+  kind: "console" | "web_wildcard" | "web_site"
+  directoryUrl: string
+  sanDns: string
+  issuerMethod: "dns-01" | "tls-alpn-01" | null
+  certSha256: string | null
+  notBefore: string | null
+  notAfter: string | null
+  lastError: string | null
+  nextRetryAt: string | null
+  updated: string
 }
 
 /** The one web sandbox per workspace that runs all of its turned-on web apps. */
@@ -782,6 +893,12 @@ export const EVENT_TYPES = [
   "service_update_failed",
   "schedule_check_failed",
   "schedule_check_error",
+  "relay_quota_exceeded",
+  "relay_site_blocked",
+  "relay_cert_error",
+  "relay_plan_warning",
+  "relay_disconnected",
+  "relay_auth_failed",
 ] as const
 export type EventType = (typeof EVENT_TYPES)[number]
 
@@ -859,6 +976,22 @@ export type HortusConfig = {
     registry_cache_max_mb: number
     max_blob_mb: number
     registry_mirrors: RegistryMirror[]
+  }
+  relay: {
+    enabled: boolean
+    endpoint: string | null
+    transport: RelayTransport
+    ssh_enabled: boolean
+    l7_public_edge: boolean
+    ca_bundle: string | null
+    spki_pin: string | null
+    allow_private_endpoint: boolean
+    acme: {
+      directory_url: string
+      ca_bundle: string | null
+      contact_email: string | null
+      prefer_dns01_wildcard: boolean
+    }
   }
   model_presets: ModelPreset[]
   default_model_preset: ID
@@ -944,6 +1077,8 @@ export type Db = {
   serviceSandboxes: ServiceSandbox[]
   imageCacheMb: number // what the server-wide cache of public images uses
   loginVms: LoginVm[]
+  relay: RelayState | null
+  relayTlsCerts: RelayTlsCert[]
   enrollCodes: EnrollCode[]
   consoleSessions: ConsoleSession[]
   groups: Group[]
