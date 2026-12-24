@@ -96,7 +96,18 @@ import {
 import { fullTime, isPast, listAnd, mb, plural, relTime, resetTime, usd } from "@/lib/format"
 import { activeAdmins, dailyUsage, isOnlyAdmin, ownerLabel, uncoveredFor, userName } from "@/lib/perms"
 import { defaultPreset, presetNeedsSetup, workspacePreset } from "@/lib/presets"
-import { effectiveSiteCap, eligibleActiveSites, RELAY_STATUS_META, relayConnected, relayEnabled, relayPlanLabel, relaySshActive } from "@/lib/relay"
+import {
+  effectiveSiteCap,
+  eligibleActiveSites,
+  isActiveCustomDomainStatus,
+  isLikelyApexDomain,
+  RELAY_STATUS_META,
+  relayConnected,
+  relayControlHost,
+  relayEnabled,
+  relayPlanLabel,
+  relaySshActive,
+} from "@/lib/relay"
 import { purgeImageCache, setServicesFeature } from "@/lib/service-actions"
 import { isHostedHere, liveServiceSandboxes, servicesOn } from "@/lib/services"
 import { startBlocked } from "@/lib/sessions"
@@ -2077,6 +2088,10 @@ function WebHosting() {
     if (/[:/]/.test(d)) return "Enter just the domain, without https://, a port or a path."
     if (/^\d+(\.\d+){3}$/.test(d) || d.includes("[")) return "Use a domain name, not an IP address."
     if (!d.split(".").every((label) => SUBDOMAIN_RE.test(label))) return "That isn't a valid domain name."
+    if (relayEnabled(db) && consoleHost === d) return `The Console already uses ${d}. Use a different domain for apps.`
+    const relayHost = relayEnabled(db) ? relayControlHost(db) : null
+    if (relayHost && (relayHost === d || relayHost.endsWith(`.${d}`) || d.endsWith(`.${relayHost}`)))
+      return `This overlaps with the Relay address (${relayHost}). Use a different domain for apps.`
     if (consoleHost.endsWith(`.${d}`))
       return `The Console (${consoleHost}) can't be under this domain. Use a sibling domain such as apps.${consoleHost.split(".").slice(-2).join(".")}.`
     return null
@@ -2102,6 +2117,30 @@ function WebHosting() {
   }
   const nested = !!wcfg.base_domain && wcfg.base_domain.endsWith(`.${consoleHost}`)
   const onRelay = relayEnabled(db)
+  /** What changing the domain for apps does to custom domains people already set up. */
+  const customDomainImpact = (next: string) => {
+    const active = db.webSites.filter((s) => s.customDomain && isActiveCustomDomainStatus(s.customDomainStatus))
+    const lost = active.filter((s) => s.customDomain!.endsWith(`.${next}`)).map((s) => s.customDomain!)
+    const www = active.some((s) => s.customDomain === next && s.customDomainWwwRedirect)
+    return [
+      lost.length
+        ? ` ${listAnd(lost)} will stop working as ${lost.length === 1 ? "a custom domain" : "custom domains"}, because names under ${next} become app addresses.`
+        : "",
+      www ? ` The redirect from www.${next} stops working, but ${next} itself isn't affected.` : "",
+    ].join("")
+  }
+  const isWholeDomain = (d: string) => d.includes(".") && isLikelyApexDomain(d)
+  const unreachableNote = (d: string) =>
+    `Sandboxes, the agent's web tools, webhooks, scheduled web checks and remote connectors can't reach any address under ${d}, even sites you host elsewhere.`
+  const currentDomain = wcfg.base_domain ?? (draftError ? "" : draft.trim().toLowerCase())
+  const wholeDomainNote = isWholeDomain(currentDomain) && (
+    <div className="px-4 py-3">
+      <Callout title={`Apps use all of ${currentDomain}`}>
+        {unreachableNote(currentDomain)} If you need those, use a subdomain such as apps.{currentDomain} instead.
+        {onRelay && ` One public app can also use ${currentDomain} itself as its custom domain.`}
+      </Callout>
+    </div>
+  )
   return (
     <Section
       id="web-hosting"
@@ -2175,6 +2214,7 @@ function WebHosting() {
             />
           </Row>
         )}
+        {!wcfg.base_domain && wholeDomainNote}
         {wcfg.base_domain && (
           <>
             <Row
@@ -2202,8 +2242,8 @@ function WebHosting() {
                   void confirm({
                     title: "Change the domain for apps?",
                     description: onRelay
-                      ? `Every web app gets a new default address under ${next}, and links people already have stop working. Make sure ${next} matches your Relay enrollment.`
-                      : `Every web app gets a new address under ${next}, and links people already have stop working. Set up the wildcard DNS record and TLS certificate for *.${next} first.`,
+                      ? `Every web app gets a new default address under ${next}, and links people already have stop working.${customDomainImpact(next)} Make sure ${next} matches your Relay enrollment.${isWholeDomain(next) ? ` ${unreachableNote(next)}` : ""}`
+                      : `Every web app gets a new address under ${next}, and links people already have stop working. Set up the wildcard DNS record and TLS certificate for *.${next} first.${isWholeDomain(next) ? ` ${unreachableNote(next)}` : ""}`,
                     confirmText: "Change domain",
                   }).then((ok) => {
                     if (ok) {
@@ -2215,6 +2255,7 @@ function WebHosting() {
                 }}
               />
             </Row>
+            {wholeDomainNote}
             <NumRow
               id="web-max-sites"
               label="Apps per workspace"

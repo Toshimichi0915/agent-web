@@ -60,9 +60,11 @@ import {
   relayServerSupportsWildcard,
   relaySshActive,
   relayUsesWildcardCert,
+  savedCustomDomainProblem,
   siteCanonicalUrl,
   siteEdgeMode,
   validateRelayEndpoint,
+  wwwRedirectErrorText,
 } from "@/lib/relay"
 import { confirm, useDb, useMe } from "@/lib/store"
 import { toast } from "@/lib/toast"
@@ -366,7 +368,10 @@ export function AdminRelay() {
                   scope: `Custom domain (${s.name})`,
                   status: CUSTOM_DOMAIN_STATUS_META[st].label,
                   tone: CUSTOM_DOMAIN_STATUS_META[st].tone,
-                  error: s.customDomainError ? customDomainErrorText(s.customDomainError, { hasUpgradeUrl: !!r.upgradeUrl }) : null,
+                  error: s.customDomainError
+                    ? (s.customDomainError === "invalid_domain" && savedCustomDomainProblem(db, s.customDomain!)) ||
+                      customDomainErrorText(s.customDomainError, { hasUpgradeUrl: !!r.upgradeUrl })
+                    : null,
                   notAfter: s.customDomainCertNotAfter,
                   sha256: s.customDomainCertSha256,
                 },
@@ -379,7 +384,7 @@ export function AdminRelay() {
                   scope: `www redirect (${s.name})`,
                   status: CUSTOM_DOMAIN_WWW_STATUS_META[wst].label,
                   tone: CUSTOM_DOMAIN_WWW_STATUS_META[wst].tone,
-                  error: s.customDomainWwwError ? customDomainErrorText(s.customDomainWwwError, { hasUpgradeUrl: !!r.upgradeUrl }) : null,
+                  error: s.customDomainWwwError ? wwwRedirectErrorText(db, s, { hasUpgradeUrl: !!r.upgradeUrl }) : null,
                   notAfter: s.customDomainWwwCertNotAfter ?? null,
                   sha256: null,
                 })

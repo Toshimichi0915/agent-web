@@ -62,6 +62,7 @@ import {
   relayL7EdgeActive,
   relayPlanLabel,
   relayRestartRequired,
+  savedCustomDomainProblem,
   siteCanonicalUrl,
   siteEdgeMode,
   siteQuotaInfo,
@@ -889,6 +890,7 @@ export function WebSitesList({ w }: { w: Workspace }) {
       !!s.customDomain &&
       s.customDomainStatus === "paused_quota" &&
       !isDomainBlocked(db, s.customDomain) &&
+      !savedCustomDomainProblem(db, s.customDomain) &&
       !(s.customDomainWwwRedirect && isDomainBlocked(db, `www.${s.customDomain}`)),
   )
   const canReenableSites = admin && hosting && rEnabled && !rRestart && pausedQuotaSites.length > 0 && siteQuota.activeCount < siteQuota.effectiveCap

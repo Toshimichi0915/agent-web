@@ -314,7 +314,7 @@ function matchesHostOrSubdomain(domain: string, host: string | null | undefined)
   return !!h && (domain === h || domain.endsWith(`.${h}`))
 }
 
-function relayControlHost(db: Db): string | null {
+export function relayControlHost(db: Db): string | null {
   const ep = db.config.relay.endpoint?.trim().toLowerCase()
   if (!ep) return null
   if (ep.startsWith("[")) {
@@ -333,19 +333,44 @@ function consoleHostname(db: Db): string | null {
   }
 }
 
-function checkHostCollisions(db: Db, candidate: string, label: string): string | null {
+/** Reserved, Console, web-app and Relay names that can't be served as a custom domain. The bare web apps domain is allowed. */
+function reservedNameProblem(db: Db, candidate: string, label: string): string | null {
   for (const sfx of RESERVED_SUFFIXES) {
     if (matchesHostOrSubdomain(candidate, sfx)) return `${label} uses a reserved domain (${sfx}).`
   }
   const cHost = consoleHostname(db)
   if (matchesHostOrSubdomain(candidate, cHost)) return `${label} cannot use or be under the Console domain (${cHost}).`
   const wBase = db.config.web.base_domain
-  if (matchesHostOrSubdomain(candidate, wBase)) return `${label} cannot use or be under the web apps domain (${wBase}).`
+  if (candidate !== wBase && matchesHostOrSubdomain(candidate, wBase))
+    return `${label} can't be a custom domain, because names under ${wBase} are used for app addresses. Edit the app and change its Address instead.`
   const rHost = relayControlHost(db)
   if (matchesHostOrSubdomain(candidate, rHost)) return `${label} cannot use or be under the Relay address (${rHost}).`
+  return null
+}
+
+function checkHostCollisions(db: Db, candidate: string, label: string): string | null {
+  const reserved = reservedNameProblem(db, candidate, label)
+  if (reserved) return reserved
   const blocked = isDomainBlocked(db, candidate)
   if (blocked) return `${label} is blocked by the Relay${blocked.reason ? ` (${blocked.reason})` : ""}.`
   return null
+}
+
+/** Whether a name is this server's own bare web apps domain, such as mybrand.com when apps live at <name>.mybrand.com. */
+export function isWebAppsDomain(db: Db, domain: string | null | undefined): boolean {
+  return !!domain && domain.trim().toLowerCase() === db.config.web.base_domain
+}
+
+/** Why a saved custom domain became unusable, for example because the web apps domain changed to one above it, or null. */
+export function savedCustomDomainProblem(db: Db, domain: string): string | null {
+  return reservedNameProblem(db, domain, domain)
+}
+
+/** Why the www redirect of a saved custom domain can't work, or null. It never takes the main domain down. */
+export function wwwRedirectError(db: Db, domain: string): CustomDomainError | null {
+  const www = `www.${domain}`
+  if (isDomainBlocked(db, www)) return "blocked_domain"
+  return domain.startsWith("www.") || www.length > 253 || reservedNameProblem(db, www, www) ? "invalid_domain" : null
 }
 
 export function validateCustomDomain(db: Db, raw: string, wwwRedirect: boolean, siteId?: ID): string | null {
@@ -369,6 +394,7 @@ export function validateCustomDomain(db: Db, raw: string, wwwRedirect: boolean, 
   if (wwwRedirect) {
     if (d.startsWith("www.")) return "Turn off the www redirect when your primary domain already starts with www."
     if (d.length > 249) return "This domain is too long to add a www. redirect (249 characters max)."
+    if (isWebAppsDomain(db, d)) return `Turn off the www redirect. www.${d} is an app address on this server, so it can't redirect.`
     const wwwErr = checkHostCollisions(db, `www.${d}`, `www.${d}`)
     if (wwwErr) return wwwErr
   }
@@ -642,7 +668,11 @@ export function relayCaaRecords(db: Db): CaaRecordGroup[] {
     if (recs.length > 0) {
       groups.push({
         zoneLabel: "Public apps & custom domains (Relay edge HTTPS)",
-        description: "If you publish CAA records on a custom domain, include this record so the Relay can issue and renew single-hostname edge certificates.",
+        description:
+          "If you publish CAA records on a custom domain, include this record so the Relay can issue and renew single-hostname edge certificates." +
+          (r.webBaseDomain
+            ? ` CAA records on ${r.webBaseDomain} also apply to every name under it, so if you host other sites there, allow their certificate authorities too.`
+            : ""),
         records: recs,
       })
     }
@@ -714,6 +744,13 @@ export function customDomainErrorText(code: CustomDomainError | string | null | 
     return "Your Relay custom domain limit is full. Pause another custom domain or upgrade your plan."
   }
   return (CUSTOM_DOMAIN_ERRORS as Record<string, string>)[code] ?? code.replace(/_/g, " ")
+}
+
+export function wwwRedirectErrorText(db: Db, site: Pick<WebSite, "customDomain" | "customDomainWwwError">, opts?: { hasUpgradeUrl?: boolean }): string {
+  if (site.customDomainWwwError === "invalid_domain" && isWebAppsDomain(db, site.customDomain)) {
+    return `www.${site.customDomain} is now an app address on this server, so it can't redirect. Turn off the www redirect. ${site.customDomain} itself isn't affected.`
+  }
+  return customDomainErrorText(site.customDomainWwwError, opts)
 }
 
 export const RELAY_STATUS_META: Record<RelayConnectionStatus, { label: string; tone: Tone; description: string }> = {

@@ -30,6 +30,7 @@ import {
   pauseCustomDomain,
   purgeSiteCache,
   saveCustomDomain,
+  saveSite,
   setSiteEnabled,
   verifyCustomDomain,
   type VerifySimOutcome,
@@ -45,20 +46,23 @@ import {
   isActiveCustomDomainStatus,
   isDomainBlocked,
   isLikelyApexDomain,
+  isWebAppsDomain,
   relayConnected,
   relayCustomDomainsCapable,
   relayEnabled,
   relayL7EdgeActive,
   relayPlanLabel,
   relayRestartRequired,
+  savedCustomDomainProblem,
   siteQuotaInfo,
   validateCustomDomain,
+  wwwRedirectErrorText,
 } from "@/lib/relay"
 import { confirm, useDb, useMe } from "@/lib/store"
 import { toast } from "@/lib/toast"
 import type { ID, ObservedDns, WebSite } from "@/lib/types"
 import { cn } from "@/lib/utils"
-import { webHostingOn } from "@/lib/web"
+import { specOf, webHostingOn } from "@/lib/web"
 
 // ───────────────────────── Reusable DNS record row ─────────────────────────
 
@@ -188,14 +192,24 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
   const cleanDomain = domainInput.trim().toLowerCase()
   const startsWithWww = cleanDomain.startsWith("www.")
   const tooLongForWww = cleanDomain.length > 249
-  const effectiveWww = wwwRedirect && !startsWithWww && !tooLongForWww
-  const validationErr = cleanDomain ? validateCustomDomain(db, cleanDomain, effectiveWww, site.id) : null
+  const base = db.config.web.base_domain
+  const isAppsDomain = isWebAppsDomain(db, cleanDomain)
+  // The web apps domain can change to match a saved custom domain that already redirects www. Keep showing that redirect as on, so it can be turned off.
+  const staleWww = isAppsDomain && cleanDomain === site.customDomain && site.customDomainWwwRedirect
+  const effectiveWww = wwwRedirect && !startsWithWww && !tooLongForWww && (!isAppsDomain || staleWww)
+  const validationErr = cleanDomain ? validateCustomDomain(db, cleanDomain, effectiveWww && !staleWww, site.id) : null
+  const appsDomainAvailable = !!base && !validateCustomDomain(db, base, false, site.id)
+  const appsDomainSaved = isAppsDomain && site.customDomain === cleanDomain
+  const appsDomainLive = appsDomainSaved && site.enabled && site.customDomainStatus === "active"
+  const hasWwwAddress = site.subdomain === "www"
+  const wwwOwner = db.webSites.find((s) => s.subdomain === "www")
   const unchanged = cleanDomain === (site.customDomain ?? "") && effectiveWww === site.customDomainWwwRedirect
 
   const previewDomain = !validationErr && cleanDomain ? cleanDomain : site.customDomain
   const txtProof = previewDomain && r ? customDomainVerifyTxt(r.tunnelPublicKey, previewDomain) : null
   const targets = r?.edgeDnsTargets
-  const apexHint = previewDomain ? isLikelyApexDomain(previewDomain) : false
+  const previewIsAppsDomain = isWebAppsDomain(db, previewDomain)
+  const apexHint = previewDomain ? previewIsAppsDomain || isLikelyApexDomain(previewDomain) : false
   const isActiveSaved = !!site.customDomain && isActiveCustomDomainStatus(site.customDomainStatus)
   const canVerifyBase = admin && site.enabled && site.visibility === "public" && isActiveSaved && rConnected && !restartReq
   const canVerify = canVerifyBase && unchanged
@@ -209,7 +223,8 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
   const saveBlockedByQuota = site.enabled && !isActiveSaved && quota.atLimit
   const savedDomainBlocked =
     !!site.customDomain && (!!isDomainBlocked(db, site.customDomain) || (site.customDomainWwwRedirect && !!isDomainBlocked(db, `www.${site.customDomain}`)))
-  const activateDisabled = quota.atLimit || savedDomainBlocked || !unchanged
+  const savedDomainInvalid = site.customDomain ? savedCustomDomainProblem(db, site.customDomain) : null
+  const activateDisabled = quota.atLimit || savedDomainBlocked || !!savedDomainInvalid || !unchanged
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault()
@@ -240,6 +255,16 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
       setDomainInput("")
       setWwwRedirect(false)
     }
+  }
+
+  const handleUseWww = async () => {
+    const ok = await confirm({
+      title: `Change this app's address to www.${base}?`,
+      description: `The app will answer at www.${base} as well as its custom domain ${base}. Links to its current address, ${site.subdomain}.${base}, stop working.`,
+      confirmText: "Change address",
+    })
+    if (!ok) return
+    toastResult(saveSite(w.id, site.id, { ...specOf(site), subdomain: "www" }, site.enabled, me.id), `Address changed to www.${base}`)
   }
 
   const handlePause = async () => {
@@ -429,7 +454,11 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
                 <FieldBlock
                   label="Domain name"
                   htmlFor={`${uidp}-domain`}
-                  hint="Enter a root domain (acme.dev) or subdomain (status.acme.dev). One custom domain per public app."
+                  hint={
+                    appsDomainAvailable && !isAppsDomain
+                      ? `Enter a root domain (acme.dev) or subdomain (status.acme.dev). You can also use ${base} itself for one app. One custom domain per public app.`
+                      : "Enter a root domain (acme.dev) or subdomain (status.acme.dev). One custom domain per public app."
+                  }
                   error={validationErr}
                 >
                   <Input
@@ -459,16 +488,49 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
                         ? "Unavailable when your primary domain already starts with www."
                         : tooLongForWww
                           ? "Domain is too long to add a www. prefix."
-                          : "Permanent redirect handled automatically at the Relay edge with its own HTTPS certificate. Missing www DNS never blocks your main domain."}
+                          : isAppsDomain
+                            ? staleWww
+                              ? `www.${base} is now an app address, so this redirect no longer works. ${wwwRedirect ? "Turn it off." : "Select Update domain to save this change."}`
+                              : `Unavailable because www.${base} is an app address on this server.`
+                            : "Permanent redirect handled automatically at the Relay edge with its own HTTPS certificate. Missing www DNS never blocks your main domain."}
                     </span>
                   </label>
                   <Switch
                     id={`${uidp}-www`}
                     checked={effectiveWww}
-                    disabled={!admin || !cleanDomain || startsWithWww || tooLongForWww}
+                    disabled={!admin || !cleanDomain || startsWithWww || tooLongForWww || (isAppsDomain && !staleWww)}
                     onCheckedChange={setWwwRedirect}
                   />
                 </div>
+
+                {isAppsDomain && !validationErr && (admin || hasWwwAddress || !!wwwOwner) && (
+                  <Callout
+                    title={
+                      hasWwwAddress
+                        ? `This app ${appsDomainLive ? "also answers" : "will also answer"} at www.${base}`
+                        : wwwOwner
+                          ? `www.${base} belongs to ${wwwOwner.workspaceId === w.id ? `“${wwwOwner.name}”` : "an app in another workspace"}`
+                          : `Want www.${base} to work too?`
+                    }
+                    action={
+                      appsDomainSaved && admin && !hasWwwAddress && !wwwOwner ? (
+                        <Button type="button" size="sm" variant="outline" onClick={() => void handleUseWww()}>
+                          Use www as address
+                        </Button>
+                      ) : undefined
+                    }
+                  >
+                    {hasWwwAddress
+                      ? `Both addresses show the same app. Search engines are asked to index only ${base}.`
+                      : wwwOwner
+                        ? wwwOwner.enabled
+                          ? `Visitors to www.${base} see that app instead of this one.`
+                          : `That app is turned off, but it keeps the address www.${base}.`
+                        : appsDomainSaved
+                          ? `Change this app's address from ${site.subdomain}.${base} to www.${base}, so it answers at both names.`
+                          : `Save ${base} first. Then you can change this app's address to www.${base}, so it answers at both names.`}
+                  </Callout>
+                )}
 
                 {!site.enabled && (
                   <Callout tone="neutral" title="App is turned off">
@@ -561,9 +623,11 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
                             ? "Save or revert your changes first"
                             : savedDomainBlocked
                               ? "This domain is currently blocked by the Relay"
-                              : quota.atLimit
-                                ? "Pause another custom domain first to free a slot"
-                                : undefined
+                              : savedDomainInvalid
+                                ? "This domain can't be used any more. Enter a different one."
+                                : quota.atLimit
+                                  ? "Pause another custom domain first to free a slot"
+                                  : undefined
                         }
                         onClick={() => toastResult(activateCustomDomain(site.id, me.id), "Custom domain activated — verifying DNS")}
                       >
@@ -586,7 +650,7 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
               </form>
 
               {/* Progress stepper & error alert for saved domain */}
-              {site.customDomain && (
+              {site.customDomain && !(savedDomainInvalid && unchanged) && (
                 <div className="space-y-3 border-t pt-4">
                   {stepIndex >= 0 && (
                     <ol className="grid grid-cols-3 gap-2 text-xs" aria-label="Setup progress">
@@ -626,7 +690,8 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
                       icon={<CircleAlertIcon />}
                       title="Domain check issue"
                     >
-                      {customDomainErrorText(site.customDomainError, { hasUpgradeUrl: !!quota.upgradeUrl })}
+                      {(site.customDomainError === "invalid_domain" && savedDomainInvalid) ||
+                        customDomainErrorText(site.customDomainError, { hasUpgradeUrl: !!quota.upgradeUrl })}
                     </Callout>
                   )}
 
@@ -663,9 +728,7 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
                           </Pill>
                         </p>
                         {site.customDomainWwwError ? (
-                          <p className="mt-1 text-amber-800 dark:text-amber-300">
-                            {customDomainErrorText(site.customDomainWwwError, { hasUpgradeUrl: !!quota.upgradeUrl })}
-                          </p>
+                          <p className="mt-1 text-amber-800 dark:text-amber-300">{wwwRedirectErrorText(db, site, { hasUpgradeUrl: !!quota.upgradeUrl })}</p>
                         ) : site.customDomainWwwStatus === "active" ? (
                           <p
                             className="mt-0.5 text-muted-foreground"
@@ -688,7 +751,7 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
               )}
 
               {/* Live DNS Setup Wizard (works offline / immediately as domain is typed!) */}
-              {previewDomain && txtProof && (
+              {previewDomain && txtProof && !(savedDomainInvalid && previewDomain === site.customDomain) && (
                 <div className="space-y-3 border-t pt-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
@@ -772,7 +835,7 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
                         )}
                       </>
                     )}
-                    {effectiveWww && (
+                    {effectiveWww && !previewIsAppsDomain && (
                       <DnsRecordRow
                         type="CNAME"
                         name={`www.${previewDomain}`}
@@ -781,6 +844,13 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
                       />
                     )}
                   </div>
+
+                  {previewIsAppsDomain && (
+                    <p className="text-xs text-muted-foreground">
+                      A wildcard record (<Mono>*.{base}</Mono>) doesn't cover <Mono>{base}</Mono> itself, so it needs its own records. Existing email records
+                      (MX, SPF, DKIM) keep working.
+                    </p>
+                  )}
 
                   <Callout tone="sky" title="Using Cloudflare? Turn Proxy OFF (DNS only)">
                     Set the cloud icon to <strong>DNS only (grey cloud)</strong> for these records. Proxying traffic hides your DNS records and blocks automatic
@@ -813,7 +883,7 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
           )}
         </div>
 
-        <DialogFooter className="border-t px-5 py-3">
+        <DialogFooter className="mx-0 mb-0 border-t px-5 py-3">
           <Button type="button" variant="outline" onClick={onClose}>
             Done
           </Button>

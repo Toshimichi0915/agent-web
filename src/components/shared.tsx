@@ -385,13 +385,13 @@ export function Callout({
   action?: React.ReactNode
 }) {
   return (
-    <div className={cn("flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-sm", tone[t])}>
+    <div className={cn("flex flex-wrap items-start gap-2.5 rounded-xl border px-3.5 py-3 text-sm sm:flex-nowrap", tone[t])}>
       <span className="mt-0.5 shrink-0 [&_svg]:size-4">{icon ?? (t === "amber" || t === "rose" ? <CircleAlertIcon /> : <InfoIcon />)}</span>
       <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
         {title && <p className="font-medium">{title}</p>}
         {children && <div className={cn("text-[0.8125rem] leading-relaxed opacity-90", title && "mt-0.5")}>{children}</div>}
       </div>
-      {action && <div className="shrink-0">{action}</div>}
+      {action && <div className="w-full shrink-0 pl-6.5 sm:w-auto sm:pl-0">{action}</div>}
     </div>
   )
 }
@@ -460,7 +460,11 @@ export function CommitInput({
           onChange={(e) => edit(e.target.value)}
           onBlur={commit}
           onKeyDown={(e) => {
-            if (e.key === "Enter") commit()
+            if (e.key === "Enter") {
+              // Otherwise the same key press also activates the focused button of a confirmation that opens.
+              e.preventDefault()
+              commit()
+            }
             if (e.key === "Escape") edit(initial)
           }}
           className={cn(type === "number" ? "w-28 text-right tabular-nums" : "w-full sm:w-64")}

@@ -48,7 +48,9 @@ import {
   relayRestartRequired,
   relayServerSupportsL7,
   relayUsesWildcardCert,
+  savedCustomDomainProblem,
   validateCustomDomain,
+  wwwRedirectError,
 } from "./relay"
 import { ruleEnded, ruleReadable, shortestGapMin } from "./rrule"
 import { keyIsOptional, WEB_SERVICES, webServiceOf } from "./search"
@@ -2296,6 +2298,55 @@ function pauseSiteCustomDomainDraft(site: Draft<WebSite>) {
   }
 }
 
+/** Starts checking the www redirect, or marks only the redirect as failed when its name can't be used. */
+function startWwwRedirectDraft(db: D, site: Draft<WebSite>) {
+  const error = site.customDomain && site.customDomainWwwRedirect ? wwwRedirectError(db as Db, site.customDomain) : null
+  site.customDomainWwwStatus = !site.customDomainWwwRedirect ? "disabled" : error ? "error" : "pending_dns"
+  site.customDomainWwwError = error
+  site.customDomainWwwCertNotAfter = null
+  if (error || !site.customDomainWwwRedirect) site.customDomainObservedWww = null
+}
+
+/** Re-checks saved custom domains after the web apps domain changed. */
+function recheckCustomDomainNamesDraft(db: D) {
+  for (const site of db.webSites) {
+    if (!site.customDomain) continue
+    if (site.customDomainStatus === "error" && site.customDomainError === "invalid_domain" && !savedCustomDomainProblem(db as Db, site.customDomain)) {
+      // Usable again, but turning it back on takes a custom domain slot, so that stays a person's choice.
+      site.customDomainStatus = "paused_disabled"
+      site.customDomainError = null
+      site.updated = nowIso()
+      continue
+    }
+    if (!isActiveCustomDomainStatus(site.customDomainStatus)) continue
+    if (savedCustomDomainProblem(db as Db, site.customDomain)) {
+      site.customDomainStatus = "error"
+      site.customDomainError = "invalid_domain"
+      site.customDomainCertNotAfter = null
+      site.customDomainCertSha256 = null
+      site.customDomainWwwStatus = "disabled"
+      site.customDomainWwwError = null
+      site.customDomainWwwCertNotAfter = null
+      site.customDomainObserved = null
+      site.customDomainObservedWww = null
+      site.updated = nowIso()
+      const w = db.workspaces.find((x) => x.id === site.workspaceId)
+      if (w) {
+        notify(db, [...workspaceAdmins(db, w), ...sysAdminIds(db)], {
+          workspaceId: w.id,
+          sessionId: null,
+          eventType: "relay_site_blocked",
+          title: `Custom domain ${site.customDomain} stopped working on “${site.name}” because the web apps domain changed`,
+        })
+      }
+    } else if (site.customDomainWwwRedirect) {
+      // Leave DNS errors alone: only names that became unusable, or usable again, change here.
+      const error = wwwRedirectError(db as Db, site.customDomain)
+      if (error ? site.customDomainWwwError !== error : site.customDomainWwwError === "invalid_domain") startWwwRedirectDraft(db, site)
+    }
+  }
+}
+
 /** SQLite CHECK-safe clear of all dependent custom-domain fields. */
 function clearSiteCustomDomainDraft(site: Draft<WebSite>) {
   site.customDomain = null
@@ -2483,12 +2534,10 @@ function clampNewlyEligibleRelayWorkspacesDraft(db: D, newlyEligibleWids: ID[]) 
       cdHeadroom -= 1
       if (site.customDomainStatus === "active" || site.customDomainStatus === "provisioning_tls") {
         site.customDomainStatus = "pending_dns"
-        site.customDomainWwwStatus = site.customDomainWwwRedirect ? "pending_dns" : "disabled"
         site.customDomainError = null
         site.customDomainCertNotAfter = null
         site.customDomainCertSha256 = null
-        site.customDomainWwwError = null
-        site.customDomainWwwCertNotAfter = null
+        startWwwRedirectDraft(db, site)
       }
     }
   }
@@ -3056,6 +3105,7 @@ export function setWebHosting(domain: string | null) {
         }
       }
       if (relayEnabled(d as Db)) {
+        if (domain !== prevDomain) recheckCustomDomainNamesDraft(d)
         for (const s of d.webSites) syncSubdomainEdgeTlsDraft(d, s)
         ensureActiveLocalCertsDraft(d)
       }
@@ -3286,6 +3336,8 @@ export function activateCustomDomain(siteId: ID, actorUserId: ID): Result {
     return fail(db.relay?.plan === "free" ? "Custom domains aren't included on the Free plan." : "Custom domains aren't enabled on this Relay.")
   }
 
+  const problem = savedCustomDomainProblem(db, site.customDomain)
+  if (problem) return fail(problem)
   const blocked = isDomainBlocked(db, site.customDomain)
   if (blocked) return fail(`This domain is still blocked by the Relay${blocked.reason ? ` (${blocked.reason})` : ""}.`)
   if (site.customDomainWwwRedirect && isDomainBlocked(db, `www.${site.customDomain}`)) {
@@ -3307,12 +3359,10 @@ export function activateCustomDomain(siteId: ID, actorUserId: ID): Result {
     const s = d.webSites.find((x) => x.id === siteId)
     if (!s) return
     s.customDomainStatus = "pending_dns"
-    s.customDomainWwwStatus = s.customDomainWwwRedirect ? "pending_dns" : "disabled"
+    startWwwRedirectDraft(d, s)
     s.customDomainError = null
     s.customDomainCertNotAfter = null
     s.customDomainCertSha256 = null
-    s.customDomainWwwError = null
-    s.customDomainWwwCertNotAfter = null
     s.customDomainObserved = null
     s.customDomainObservedWww = null
     s.customDomainCheckedAt = null
@@ -3529,6 +3579,7 @@ export function verifyCustomDomain(siteId: ID, simOutcome: VerifySimOutcome = "v
         break
       }
     }
+    if (s.customDomainWwwRedirect && wwwRedirectError(d as Db, dom)) startWwwRedirectDraft(d, s)
   })
   return done()
 }
@@ -3614,13 +3665,11 @@ export function reactivatePausedCustomDomains(wid: ID, actorUserId: ID): Result<
       if (headroom <= 0) break
       const s = d.webSites.find((x) => x.id === p.id)
       if (!s || !s.customDomain) continue
-      if (isDomainBlocked(d as Db, s.customDomain)) continue
+      if (isDomainBlocked(d as Db, s.customDomain) || savedCustomDomainProblem(d as Db, s.customDomain)) continue
       if (s.customDomainWwwRedirect && isDomainBlocked(d as Db, `www.${s.customDomain}`)) continue
       s.customDomainStatus = "pending_dns"
-      s.customDomainWwwStatus = s.customDomainWwwRedirect ? "pending_dns" : "disabled"
+      startWwwRedirectDraft(d, s)
       s.customDomainError = null
-      s.customDomainWwwError = null
-      s.customDomainWwwCertNotAfter = null
       s.customDomainObserved = null
       s.customDomainObservedWww = null
       s.customDomainCheckedAt = null
@@ -3854,12 +3903,12 @@ export function applyRelayDemoPreset(preset: RelayDemoPreset) {
       d.config.relay.l7_public_edge = true
       d.config.relay.acme.prefer_dns01_wildcard = true
       d.config.console.base_url = "https://hortus.example.net"
-      d.config.web.base_domain = "apps.example.net"
+      d.config.web.base_domain = "mybrand.com"
       d.config.ssh.listen = "127.0.0.1:2222"
       d.relay = {
         instanceId: "office-lab",
         consoleHost: "hortus.example.net",
-        webBaseDomain: "apps.example.net",
+        webBaseDomain: "mybrand.com",
         tunnelPublicKey: pubkey,
         plan: "oss",
         maxWebSites: 0,
@@ -3934,6 +3983,8 @@ export function applyRelayDemoPreset(preset: RelayDemoPreset) {
         s.customDomainCheckedAt = null
       }
     }
+
+    recheckCustomDomainNamesDraft(d)
 
     // Update local certs to match active consoleHost/webBaseDomain and ACME mode
     ensureActiveLocalCertsDraft(d)
