@@ -8,7 +8,7 @@ export const CHECK_KIND_LABEL: Record<CheckKind, string> = {
   none: "No check",
   http: "Web address",
   web_site: "Web app health",
-  dof: "New items in a data source",
+  datasource: "New items in a data source",
   command: "Command",
 }
 
@@ -20,7 +20,7 @@ export const CHECK_DEFAULTS = {
   checkCredentialIds: [],
   checkConfig: null,
   checkWebSiteId: null,
-  checkDofId: null,
+  checkDatasourceId: null,
   triggerAfterFailures: 1,
   cooldownMin: 15,
   retriggerPolicy: "cooldown",
@@ -30,18 +30,18 @@ export const CHECK_DEFAULTS = {
 const SKIPPED = { label: "Skipped", tone: "neutral" } as const
 const HELD = { label: "Didn't act", tone: "neutral" } as const
 
-export const whenFound = (kind: CheckKind) => (kind === "dof" ? "When new items arrive" : "When the check finds a problem")
+export const whenFound = (kind: CheckKind) => (kind === "datasource" ? "When new items arrive" : "When the check finds a problem")
 
 export function checkStatusLabel(status: CheckStatus, { mode, kind }: { mode?: ScheduleMode; kind: CheckKind }): { label: string; tone: Tone } {
-  const dof = kind === "dof"
-  const found = { label: dof ? "New items" : "Problem found", tone: dof ? "sky" : "amber" } as const
+  const datasource = kind === "datasource"
+  const found = { label: datasource ? "New items" : "Problem found", tone: datasource ? "sky" : "amber" } as const
   const labels: Record<CheckStatus, { label: string; tone: Tone }> = {
     ok: { label: "All good", tone: "emerald" },
     failed: found,
-    triggered: { label: `${found.label}, ${mode === "script" ? "admins notified" : mode ? "run started" : "acted"}`, tone: dof ? "sky" : "rose" },
+    triggered: { label: `${found.label}, ${mode === "script" ? "admins notified" : mode ? "run started" : "acted"}`, tone: datasource ? "sky" : "rose" },
     suppressed_threshold: { ...found, label: `${found.label}, waiting` },
     suppressed_overlap: HELD,
-    suppressed_transition: { ...found, label: dof ? `${found.label}, waiting` : "Problem continues" },
+    suppressed_transition: { ...found, label: datasource ? `${found.label}, waiting` : "Problem continues" },
     suppressed_cooldown: { ...found, label: `${found.label}, waiting` },
     suppressed_daily_cap: { ...found, label: `${found.label}, daily limit` },
     suppressed_paused: HELD,
@@ -74,11 +74,11 @@ export function runResult(r: Pick<ScheduleCheckRun, "checkKind" | "status" | "ex
     const hint = exitCodeHint(r.exitCode)
     return `Exit code ${r.exitCode}${hint ? ` (${hint})` : ""}`
   }
-  const head = r.exitCode === null ? "" : r.checkKind === "dof" ? plural(r.exitCode, "new item") : `HTTP ${r.exitCode}`
+  const head = r.exitCode === null ? "" : r.checkKind === "datasource" ? plural(r.exitCode, "new item") : `HTTP ${r.exitCode}`
   return [head, r.error].filter(Boolean).join(" · ")
 }
 
-export function checkSummary(db: Pick<Db, "webSites" | "dofs">, s: ScheduleSpec): string {
+export function checkSummary(db: Pick<Db, "webSites" | "datasources">, s: ScheduleSpec): string {
   const c = s.checkConfig ?? {}
   const [low, high] = c.expectStatus ?? [200, 299]
   const status = low === high ? `${low}` : `${low} to ${high}`
@@ -92,9 +92,9 @@ export function checkSummary(db: Pick<Db, "webSites" | "dofs">, s: ScheduleSpec)
       const name = site ? `web app “${site.name}”` : s.checkWebSiteId ? "a web app you can't see" : "a web app that was deleted"
       return `Checks that ${name} at ${c.path || "/"} ${expect}`
     }
-    case "dof": {
-      const dof = db.dofs.find((x) => x.id === s.checkDofId)
-      const name = dof ? `“${dof.name}”` : s.checkDofId ? "a data source you can't see" : "a data source that was deleted"
+    case "datasource": {
+      const datasource = db.datasources.find((x) => x.id === s.checkDatasourceId)
+      const name = datasource ? `“${datasource.name}”` : s.checkDatasourceId ? "a data source you can't see" : "a data source that was deleted"
       return `Looks for new or changed items in ${name}${c.query ? ` that contain “${c.query}”` : ""}`
     }
     case "command":
@@ -108,7 +108,7 @@ export function triggerText(s: ScheduleSpec): string {
   const act = s.mode === "script" ? "Notifies the admins" : "Starts a run"
   const wait = s.cooldownMin > 0 ? `at most once every ${plural(s.cooldownMin, "minute")} and ` : "at most "
   const pace = `${wait}${plural(s.maxTriggersPerDay, "time")} a day`
-  if (s.checkKind === "dof") return `${act} when new items arrive, ${pace}`
+  if (s.checkKind === "datasource") return `${act} when new items arrive, ${pace}`
   const when = s.triggerAfterFailures === 1 ? `${act} on the first failed check` : `${act} after ${s.triggerAfterFailures} failed checks in a row`
   const again = s.retriggerPolicy === "on_transition" ? "then not again until the check passes" : "and again while it keeps failing"
   return `${when}, ${again}, ${pace}. A check gives up after ${s.checkTimeoutS} seconds`

@@ -152,7 +152,7 @@ function Notifications() {
           {unreadFirst.map((n) => {
             const workspace = db.workspaces.find((w) => w.id === n.workspaceId && w.name !== n.title)
             const to = consoleUrl(n, db, me)
-            const news = n.eventType === "schedule_check_failed" && db.schedules.find((s) => s.id === loggedSchedule(to))?.checkKind === "dof"
+            const news = n.eventType === "schedule_check_failed" && db.schedules.find((s) => s.id === loggedSchedule(to))?.checkKind === "datasource"
             return (
               <li key={n.id} className="flex items-center gap-3 px-4 py-3">
                 <span className={cn("size-2 shrink-0 rounded-full", !n.read && "bg-brand")} aria-hidden />

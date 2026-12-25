@@ -82,7 +82,7 @@ export function triedText(name: string, args: unknown): string {
 export const wasRead = (a: Access) => a.sourceKind !== "rollback" || a.sourceRef !== "privileged"
 
 export const SOURCE_LABEL: Record<string, string> = {
-  dof: "data source",
+  datasource: "data source",
   web: "web page",
   web_logs: "web app logs",
   service_logs: "service logs",

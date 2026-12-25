@@ -61,7 +61,7 @@ export function isOnlyAdmin(db: Db, groupId: ID, userId: ID): boolean {
 
 export function uncoveredFor(db: Db, w: Workspace, userId: ID): string[] {
   return [
-    ...db.dofs.filter((d) => d.ownerWorkspaceId === null && w.enabledDofIds.includes(d.id)),
+    ...db.datasources.filter((d) => d.ownerWorkspaceId === null && w.enabledDatasourceIds.includes(d.id)),
     ...db.credentials.filter((c) => w.enabledCredentialIds.includes(c.id)),
     ...db.mcpServers.filter((m) => w.enabledMcpServerIds.includes(m.id)),
     ...db.triggerChannels.filter((t) => t.workspaceId === w.id),

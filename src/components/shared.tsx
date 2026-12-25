@@ -40,7 +40,7 @@ import { useRowAction } from "@/lib/focus"
 import { scopeLabel } from "@/lib/perms"
 import { useConfirm, useDb } from "@/lib/store"
 import { toast } from "@/lib/toast"
-import type { Confidentiality, Credential, Dof, Integrity, Platform, Scope, Workspace } from "@/lib/types"
+import type { Confidentiality, Credential, Datasource, Integrity, Platform, Scope, Workspace } from "@/lib/types"
 
 export function toastResult<T>(r: Result<T>, success?: string): r is { ok: true; value: T } {
   if (!r.ok) {
@@ -569,7 +569,7 @@ export function Mono({ children, className }: { children: React.ReactNode; class
 
 export const PLATFORM_NAME: Record<Platform, string> = { slack: "Slack", discord: "Discord", github: "GitHub" }
 export const PLATFORMS = Object.keys(PLATFORM_NAME) as Platform[]
-export const DOF_KIND_NAME: Record<Dof["kind"], string> = {
+export const DATASOURCE_KIND_NAME: Record<Datasource["kind"], string> = {
   push: "Push API",
   slack: "Slack sync",
   discord: "Discord sync",

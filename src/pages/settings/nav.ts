@@ -75,7 +75,7 @@ export const ADMIN: NavItem[] = [
   { id: "workspaces", label: "Workspaces", icon: FolderKanbanIcon },
   { id: "providers", label: "AI & models", icon: CpuIcon },
   { id: "integrations", label: "Integrations", icon: BlocksIcon },
-  { id: "dofs", label: "Data sources", icon: DatabaseIcon },
+  { id: "datasources", label: "Data sources", icon: DatabaseIcon },
   { id: "triggers", label: "Chat triggers", icon: HashIcon },
   { id: "credentials", label: "Credentials", icon: KeyRoundIcon },
   { id: "mcp", label: "Connectors", icon: PlugIcon },

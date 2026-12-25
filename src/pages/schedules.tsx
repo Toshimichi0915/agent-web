@@ -56,7 +56,7 @@ const bodyOf = (s: Schedule): ScheduleBody => ({
   checkCredentialIds: s.checkCredentialIds,
   checkConfig: s.checkConfig,
   checkWebSiteId: s.checkWebSiteId,
-  checkDofId: s.checkDofId,
+  checkDatasourceId: s.checkDatasourceId,
   triggerAfterFailures: s.triggerAfterFailures,
   cooldownMin: s.cooldownMin,
   retriggerPolicy: s.retriggerPolicy,
@@ -212,7 +212,7 @@ function ScheduleCard({
                     <span className="text-rose-700 dark:text-rose-300">· couldn't run {s.consecutiveCheckErrors} times in a row</span>
                   ) : s.consecutiveFailures > 1 ? (
                     <span className="text-amber-800 dark:text-amber-300">
-                      · {s.checkKind === "dof" ? "found new items" : "found a problem"} {s.consecutiveFailures} times in a row
+                      · {s.checkKind === "datasource" ? "found new items" : "found a problem"} {s.consecutiveFailures} times in a row
                     </span>
                   ) : null}
                 </>

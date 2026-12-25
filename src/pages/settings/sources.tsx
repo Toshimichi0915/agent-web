@@ -18,7 +18,7 @@ import {
   Callout,
   ConfBadge,
   CopyButton,
-  DOF_KIND_NAME,
+  DATASOURCE_KIND_NAME,
   EmptyState,
   IntegrityBadge,
   Mono,
@@ -42,21 +42,21 @@ import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 import { useBusy } from "@/hooks/use-busy"
 import {
-  deleteDof,
+  deleteDatasource,
   deleteIntegration,
   deleteTriggerChannel,
   integrationBlockers,
-  rotateDofToken,
-  saveDof,
+  rotateDatasourceToken,
+  saveDatasource,
   saveIntegration,
   saveTriggerChannel,
-  syncDof,
+  syncDatasource,
 } from "@/lib/actions"
 import { plural, relTime } from "@/lib/format"
 import { ownerLabel, principalName } from "@/lib/perms"
 import { confirm, useDb } from "@/lib/store"
 import { toast } from "@/lib/toast"
-import type { Confidentiality, Db, Dof, ID, Integration, Integrity, Platform, Principal, TriggerChannel, TriggerMode } from "@/lib/types"
+import type { Confidentiality, Datasource, Db, ID, Integration, Integrity, Platform, Principal, TriggerChannel, TriggerMode } from "@/lib/types"
 
 const accessList = (db: Db, acl: Principal[]) => acl.map((p) => principalName(db, p)).join(", ") || "nobody"
 
@@ -179,7 +179,7 @@ export function Integrations() {
   const [, run] = useBusy()
   const free = PLATFORMS.filter((p) => !db.integrations.some((i) => i.platform === p))
   const usedBy = (i: Integration) => [
-    ...db.dofs.filter((d) => d.integrationId === i.id).map((d) => `data source “${d.name}”`),
+    ...db.datasources.filter((d) => d.integrationId === i.id).map((d) => `data source “${d.name}”`),
     ...db.triggerChannels.filter((t) => t.integrationId === i.id).map((t) => `chat trigger “${t.name}”`),
   ]
 
@@ -264,14 +264,14 @@ export function Integrations() {
   )
 }
 
-type ManagedDof = Dof & { kind: Exclude<Dof["kind"], "workspace_logs"> }
+type ManagedDatasource = Datasource & { kind: Exclude<Datasource["kind"], "workspace_logs"> }
 type Source = { channels?: string[]; guild_id?: string; repo?: string; include?: string[] }
 
 const GITHUB_INCLUDE = [
   ["issues", "Issues"],
   ["pulls", "Pull requests"],
 ] as const
-const NEW_SOURCE: Record<ManagedDof["kind"], Source> = {
+const NEW_SOURCE: Record<ManagedDatasource["kind"], Source> = {
   push: {},
   slack: { channels: [] },
   discord: { channels: [] },
@@ -282,9 +282,17 @@ const CHANNEL_ID = {
   discord: { label: "Discord channel ID", placeholder: "112233445566778899", hint: "In Discord, right-click the channel and choose Copy Channel ID." },
   github: { label: "Repository", placeholder: "acme/api", hint: "In the form owner/repository." },
 }
-const pushEndpoint = (db: Db, id: ID) => `${db.config.console.base_url}/api/dofs/${id}/documents`
+const pushEndpoint = (db: Db, id: ID) => `${db.config.console.base_url}/api/datasources/${id}/documents`
 
-function DofForm({ item, onDone, onToken }: { item: ManagedDof | null; onDone: () => void; onToken: (id: ID, name: string, token: string) => void }) {
+function DatasourceForm({
+  item,
+  onDone,
+  onToken,
+}: {
+  item: ManagedDatasource | null
+  onDone: () => void
+  onToken: (id: ID, name: string, token: string) => void
+}) {
   const db = useDb()
   const [name, setName] = React.useState(item?.name ?? "")
   const [kind, setKind] = React.useState(item?.kind ?? "push")
@@ -303,7 +311,7 @@ function DofForm({ item, onDone, onToken }: { item: ManagedDof | null; onDone: (
         const listed = channels.current?.flush()
         if (listed === null) return null
         const integrationId = db.integrations.find((i) => i.platform === kind)?.id ?? null
-        return saveDof({
+        return saveDatasource({
           id: item?.id ?? null,
           kind,
           name,
@@ -322,9 +330,9 @@ function DofForm({ item, onDone, onToken }: { item: ManagedDof | null; onDone: (
       onCancel={onDone}
     >
       <div className="grid gap-4 sm:grid-cols-2">
-        <FieldBlock label="Name" htmlFor="dof-name" hint="Shown to the agent. Letters, digits, ., - and _.">
+        <FieldBlock label="Name" htmlFor="datasource-name" hint="Shown to the agent. Letters, digits, ., - and _.">
           <Input
-            id="dof-name"
+            id="datasource-name"
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="eng-handbook"
@@ -333,14 +341,14 @@ function DofForm({ item, onDone, onToken }: { item: ManagedDof | null; onDone: (
             required
           />
         </FieldBlock>
-        <FieldBlock label="Source" htmlFor="dof-kind" hint={item ? "The source can't be changed later." : undefined}>
+        <FieldBlock label="Source" htmlFor="datasource-kind" hint={item ? "The source can't be changed later." : undefined}>
           <NativeSelect
-            id="dof-kind"
+            id="datasource-kind"
             className="w-full"
             value={kind}
             disabled={!!item}
             onChange={(e) => {
-              const next = e.target.value as ManagedDof["kind"]
+              const next = e.target.value as ManagedDatasource["kind"]
               setKind(next)
               setSource(NEW_SOURCE[next])
             }}
@@ -366,9 +374,9 @@ function DofForm({ item, onDone, onToken }: { item: ManagedDof | null; onDone: (
       )}
       {kind === "github" && (
         <>
-          <FieldBlock label={CHANNEL_ID.github.label} htmlFor="dof-repo" hint={CHANNEL_ID.github.hint}>
+          <FieldBlock label={CHANNEL_ID.github.label} htmlFor="datasource-repo" hint={CHANNEL_ID.github.hint}>
             <Input
-              id="dof-repo"
+              id="datasource-repo"
               value={source.repo ?? ""}
               onChange={(e) => patch({ repo: e.target.value })}
               placeholder={CHANNEL_ID.github.placeholder}
@@ -395,9 +403,9 @@ function DofForm({ item, onDone, onToken }: { item: ManagedDof | null; onDone: (
         </>
       )}
       {kind === "discord" && (
-        <FieldBlock label="Server ID (optional)" htmlFor="dof-guild">
+        <FieldBlock label="Server ID (optional)" htmlFor="datasource-guild">
           <Input
-            id="dof-guild"
+            id="datasource-guild"
             value={source.guild_id ?? ""}
             onChange={(e) => patch({ guild_id: e.target.value || undefined })}
             inputMode="numeric"
@@ -419,7 +427,7 @@ function DofForm({ item, onDone, onToken }: { item: ManagedDof | null; onDone: (
       )}
       {item && kind !== "push" && <Callout>Changing what is synced discards the documents indexed so far. They are fetched again on the next sync.</Callout>}
       <AccessFields
-        idPrefix="dof"
+        idPrefix="datasource"
         label="Who can read it"
         aclHint="A workspace can turn this source on only if every one of its members is listed here, directly or through a group."
         confidentiality={confidentiality}
@@ -428,7 +436,7 @@ function DofForm({ item, onDone, onToken }: { item: ManagedDof | null; onDone: (
         onAcl={setAcl}
       />
       <IntegrityField
-        idPrefix="dof"
+        idPrefix="datasource"
         label="Content trust"
         value={integrity}
         onChange={setIntegrity}
@@ -444,12 +452,12 @@ function DofForm({ item, onDone, onToken }: { item: ManagedDof | null; onDone: (
 
 export function DataSources() {
   const db = useDb()
-  const edit = useEdit<ManagedDof>()
+  const edit = useEdit<ManagedDatasource>()
   const [reveal, setReveal] = React.useState<Reveal>(null)
   const [syncing, setSyncing] = React.useState<ID[]>([])
   const [, run] = useBusy()
-  const dofs = db.dofs.filter((d): d is ManagedDof => d.kind !== "workspace_logs")
-  const enabledOn = (d: Dof) => db.workspaces.filter((w) => w.enabledDofIds.includes(d.id)).map((w) => w.name)
+  const datasources = db.datasources.filter((d): d is ManagedDatasource => d.kind !== "workspace_logs")
+  const enabledOn = (d: Datasource) => db.workspaces.filter((w) => w.enabledDatasourceIds.includes(d.id)).map((w) => w.name)
 
   const showToken = (title: string) => (id: ID, name: string, value: string) =>
     setReveal({
@@ -462,13 +470,13 @@ export function DataSources() {
         </p>
       ),
     })
-  const sync = async (d: Dof) => {
+  const sync = async (d: Datasource) => {
     setSyncing((ids) => [...ids, d.id])
     await new Promise((r) => setTimeout(r, 1200))
-    toastResult(syncDof(d.id), `${d.name} synced`)
+    toastResult(syncDatasource(d.id), `${d.name} synced`)
     setSyncing((ids) => ids.filter((id) => id !== d.id))
   }
-  const rotate = (d: Dof) =>
+  const rotate = (d: Datasource) =>
     run(async () => {
       if (
         !(await confirm({
@@ -478,9 +486,9 @@ export function DataSources() {
         }))
       )
         return
-      showToken("New push token")(d.id, d.name, rotateDofToken(d.id))
+      showToken("New push token")(d.id, d.name, rotateDatasourceToken(d.id))
     })
-  const remove = (d: Dof) =>
+  const remove = (d: Datasource) =>
     run(async () => {
       const workspaces = enabledOn(d)
       const okd = await confirm({
@@ -490,7 +498,7 @@ export function DataSources() {
         destructive: true,
       })
       if (!okd) return
-      deleteDof(d.id)
+      deleteDatasource(d.id)
       toast.success("Data source deleted")
     })
 
@@ -505,7 +513,7 @@ export function DataSources() {
           </Button>
         }
       />
-      {dofs.length === 0 ? (
+      {datasources.length === 0 ? (
         <EmptyState
           icon={<DatabaseIcon />}
           title="No data sources yet"
@@ -513,7 +521,7 @@ export function DataSources() {
         />
       ) : (
         <ul className="divide-y rounded-xl border bg-card">
-          {dofs.map((d) => {
+          {datasources.map((d) => {
             const workspaces = enabledOn(d)
             return (
               <li key={d.id} className="flex items-start gap-3 px-4 py-3">
@@ -523,7 +531,7 @@ export function DataSources() {
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-mono text-sm font-medium">{d.name}</span>
-                    <Pill>{DOF_KIND_NAME[d.kind]}</Pill>
+                    <Pill>{DATASOURCE_KIND_NAME[d.kind]}</Pill>
                     <ConfBadge value={d.confidentiality} />
                     <IntegrityBadge value={d.integrity} />
                   </div>
@@ -584,7 +592,7 @@ export function DataSources() {
         Every workspace also has a built-in private source with summaries of its own past sessions. It is managed by hortus and is not listed here.
       </p>
       <FormDialog {...edit.dialog}>
-        <DofForm item={edit.item} onDone={edit.close} onToken={showToken("Push token")} />
+        <DatasourceForm item={edit.item} onDone={edit.close} onToken={showToken("Push token")} />
       </FormDialog>
       <RevealDialog data={reveal} onClose={() => setReveal(null)} />
     </>

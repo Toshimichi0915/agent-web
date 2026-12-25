@@ -379,7 +379,7 @@ export type Workspace = {
   configInvalidReason: string | null
   created: string
   // workspace_resources
-  enabledDofIds: ID[]
+  enabledDatasourceIds: ID[]
   enabledCredentialIds: ID[]
   enabledMcpServerIds: ID[]
   // mock runtime state
@@ -400,18 +400,18 @@ export type Upload = {
   created: string
 }
 
-export type DofKind = "slack" | "discord" | "github" | "push" | "workspace_logs"
+export type DatasourceKind = "slack" | "discord" | "github" | "push" | "workspace_logs"
 
-export type Dof = {
+export type Datasource = {
   id: ID
   name: string
-  kind: DofKind
+  kind: DatasourceKind
   ownerWorkspaceId: ID | null
   integrationId: ID | null
   confidentiality: Confidentiality
   integrity: Integrity
   sourceConfig: string // JSON text of non-secret selectors
-  tokenHint: string | null // push DOFs: hash prefix of the ingest token
+  tokenHint: string | null // push datasources: hash prefix of the ingest token
   syncError?: string | null
   lastSync: string | null
   docCount: number
@@ -485,7 +485,7 @@ export type McpServer = {
 }
 
 export type ScheduleMode = Mode | "script"
-export type CheckKind = "none" | "command" | "http" | "web_site" | "dof"
+export type CheckKind = "none" | "command" | "http" | "web_site" | "datasource"
 export type CheckedKind = Exclude<CheckKind, "none">
 export type RetriggerPolicy = "cooldown" | "on_transition"
 export const CHECK_STATUSES = [
@@ -534,7 +534,7 @@ export type ScheduleSpec = {
   checkCredentialIds: ID[]
   checkConfig: CheckConfig | null
   checkWebSiteId: ID | null
-  checkDofId: ID | null
+  checkDatasourceId: ID | null
   triggerAfterFailures: number
   cooldownMin: number
   retriggerPolicy: RetriggerPolicy
@@ -595,7 +595,7 @@ export type CheckSandbox = {
 export type SessionStatus = "queued" | "running" | "awaiting_approval" | "classifier_halted" | "waiting" | "done" | "failed" | "aborted"
 
 export type AccessKind =
-  "dof" | "web" | "web_logs" | "service_logs" | "trigger_channel" | "rollback" | "upload" | "browser" | "mcp" | "schedule_check" | "schedule_logs"
+  "datasource" | "web" | "web_logs" | "service_logs" | "trigger_channel" | "rollback" | "upload" | "browser" | "mcp" | "schedule_check" | "schedule_logs"
 
 export type Access = {
   sourceKind: AccessKind
@@ -1086,7 +1086,7 @@ export type Db = {
   integrations: Integration[]
   workspaces: Workspace[]
   uploads: Upload[]
-  dofs: Dof[]
+  datasources: Datasource[]
   triggerChannels: TriggerChannel[]
   credentials: Credential[]
   mcpServers: McpServer[]

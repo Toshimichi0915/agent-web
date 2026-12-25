@@ -28,7 +28,7 @@ import type {
   Workspace,
 } from "./types"
 
-export const DB_VERSION = 25
+export const DB_VERSION = 26
 
 const f = (name: string, content: string, modifiedAgo = 2 * DAY): FsNode => ({
   name,
@@ -496,7 +496,7 @@ function ws(p: Partial<Workspace> & Pick<Workspace, "id" | "name" | "ownerKind" 
     configInvalid: false,
     configInvalidReason: null,
     created: ago(40 * DAY),
-    enabledDofIds: [],
+    enabledDatasourceIds: [],
     enabledCredentialIds: [],
     enabledMcpServerIds: [],
     usageMb: { workspace: 420, cache: 880, uploads: 12, services: 0 },
@@ -617,7 +617,7 @@ function schedule(p: Partial<Schedule> & Pick<Schedule, "id" | "workspaceId" | "
     mcpServerIds: [],
     maxRuntimeMin: 30,
     ...CHECK_DEFAULTS,
-    checkConfig: p.checkKind === "dof" || p.checkKind === "http" || p.checkKind === "web_site" ? {} : null,
+    checkConfig: p.checkKind === "datasource" || p.checkKind === "http" || p.checkKind === "web_site" ? {} : null,
     enabled: true,
     revision: 1,
     activeSessionId: null,
@@ -958,8 +958,8 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
     b.snapshot(W_API_SNAPSHOT)
     b.user("The retry test in api is flaky again and I think it's related to last week's incident. Find the root cause and fix it, then open a PR.")
     b.tool(
-      "dof_search",
-      { q: "retry storm backoff", dof_id: "slack-eng-platform" },
+      "datasource_search",
+      { q: "retry storm backoff", datasource_id: "slack-eng-platform" },
       "3 matches in slack-eng-platform\n\n[2026-11-18 14:31] bob: root cause is uncapped backoff in withRetry — 2 ** attempt with no max\n[2026-11-18 14:40] carol: agree on 5s cap + jitter\n[2026-11-19 09:02] bob: PLAT-482 tracks the fix",
     )
     b.tool(
@@ -993,7 +993,7 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
           title: "Fix flaky retry backoff test",
           status: "awaiting_approval",
           workspaceRead: true,
-          accesses: [acc("dof", "slack-eng-platform", "PRIVATE", "TAINTED"), acc("web", "vitest.dev", "PUBLIC", "TAINTED")],
+          accesses: [acc("datasource", "slack-eng-platform", "PRIVATE", "TAINTED"), acc("web", "vitest.dev", "PUBLIC", "TAINTED")],
         },
         b,
       ),
@@ -1342,7 +1342,7 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
     // The agent read the platform team's Slack channel for incident notes, so its web visits (and its subagents') are checked.
     const accesses: Access[] = [
       {
-        sourceKind: "dof",
+        sourceKind: "datasource",
         sourceRef: "slack-eng-platform",
         confidentiality: "PRIVATE",
         integrity: "TAINTED",
@@ -1457,13 +1457,13 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
     b.snapshot(W_API_SNAPSHOT)
     b.user("Every Monday morning, summarize last week's incidents from the postmortems and post the digest to notes/.")
     b.tool(
-      "dof_list",
+      "datasource_list",
       {},
       "slack-eng-platform (private, untrusted)\ngithub-acme-api-issues (public, untrusted)\neng-handbook (public, trusted)\nincident-postmortems (private, trusted)\npast sessions in this workspace (private, untrusted)",
     )
     b.tool(
-      "dof_search",
-      { q: "postmortem", dof_id: "incident-postmortems", since: "2026-11-01" },
+      "datasource_search",
+      { q: "postmortem", datasource_id: "incident-postmortems", since: "2026-11-01" },
       "2 matches in incident-postmortems\n\n2026-11-18 — Sync backlog (SEV2)\n2026-11-06 — Invoice PDF timeouts (SEV3)",
     )
     b.say(
@@ -1477,7 +1477,7 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
           workspaceId: "w_api",
           title: "Set up weekly incident digest",
           status: "awaiting_approval",
-          accesses: [acc("dof", "incident-postmortems", "PRIVATE", "CLEAN")],
+          accesses: [acc("datasource", "incident-postmortems", "PRIVATE", "CLEAN")],
         },
         b,
       ),
@@ -1889,9 +1889,9 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
       availableSkills: W_API_SNAPSHOT.availableSkills!.filter((s) => s.source === "workspace"),
     })
     b.notice(TRIAGE_TWO, undefined, {
-      check: { scheduleId: "sch_triage", scheduleName: "Triage new crash reports", checkKind: "dof", result: "2 new items", durationMs: 21 },
+      check: { scheduleId: "sch_triage", scheduleName: "Triage new crash reports", checkKind: "datasource", result: "2 new items", durationMs: 21 },
     })
-    b.tool("dof_search", { q: "retry budget crash", dof_id: "github-acme-api-issues" }, "3 matches: #1432, #1290 (closed), #1311 (closed)")
+    b.tool("datasource_search", { q: "retry budget crash", datasource_id: "github-acme-api-issues" }, "3 matches: #1432, #1290 (closed), #1311 (closed)")
     b.say(
       "**#1432** duplicates the closed **#1290**: `withRetry` builds an array of `retries` length and fails on 0. Suggested labels: `bug`, `sync`, owner: platform on-call.\n\n**#1436** is the same crash seen in the nightly e2e run; link it to #1432.\n\nNo changes were made: this run only reads.",
     )
@@ -1909,7 +1909,7 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
             "Triage the new issues the check found: find duplicates, guess the cause from the stack traces, and propose labels and an owner for each.",
           status: "done",
           ownTimeLimitMin: 20,
-          accesses: [acc("schedule_check", "Triage new crash reports", "PUBLIC", "TAINTED"), acc("dof", "github-acme-api-issues", "PUBLIC", "TAINTED")],
+          accesses: [acc("schedule_check", "Triage new crash reports", "PUBLIC", "TAINTED"), acc("datasource", "github-acme-api-issues", "PUBLIC", "TAINTED")],
           closed: ago(2 * HOUR - 6 * MIN),
         },
         b,
@@ -1920,8 +1920,8 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
   // 12 — scheduled, failed
   {
     const b = builder("s_sched_fail", 3 * DAY, "plan")
-    b.tool("dof_search", { q: "postmortem", dof_id: "incident-postmortems" }, "0 matches")
-    b.tool("dof_search", { q: "incident", dof_id: "slack-eng-platform" }, "148 matches in slack-eng-platform (showing 20)…")
+    b.tool("datasource_search", { q: "postmortem", datasource_id: "incident-postmortems" }, "0 matches")
+    b.tool("datasource_search", { q: "incident", datasource_id: "slack-eng-platform" }, "148 matches in slack-eng-platform (showing 20)…")
     b.notice("The time limit was reached, so the run was stopped.", "timeout")
     sessions.push(
       sess(
@@ -1936,7 +1936,7 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
           schedulePrompt: "Summarize last week's incident postmortems into a short digest.",
           status: "failed",
           error: "max_runtime",
-          accesses: [acc("dof", "slack-eng-platform", "PRIVATE", "TAINTED", true)],
+          accesses: [acc("datasource", "slack-eng-platform", "PRIVATE", "TAINTED", true)],
           closed: ago(3 * DAY - 20 * MIN),
         },
         b,
@@ -1973,8 +1973,8 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
     const b = builder("s_old1", 4 * DAY, "plan")
     b.user("What's our convention for error codes in the public API?")
     b.tool(
-      "dof_search",
-      { q: "error codes convention", dof_id: "eng-handbook" },
+      "datasource_search",
+      { q: "error codes convention", datasource_id: "eng-handbook" },
       "1 match in eng-handbook\n\nAPI errors use `{ code, message, request_id }` with snake_case codes…",
     )
     b.say(
@@ -1988,7 +1988,7 @@ function buildSessions(): { sessions: Session[]; approvals: Approval[] } {
           title: "API error code conventions",
           status: "done",
           closed: ago(4 * DAY - HOUR),
-          accesses: [acc("dof", "eng-handbook", "PUBLIC", "CLEAN")],
+          accesses: [acc("datasource", "eng-handbook", "PUBLIC", "CLEAN")],
         },
         b,
       ),
@@ -2291,7 +2291,7 @@ export const DEFAULT_CONFIG: HortusConfig = {
 
 export function seedDb(): Db {
   const { sessions, approvals } = buildSessions()
-  const logsDof = (wid: string) => ({
+  const logsDatasource = (wid: string) => ({
     id: `d_logs_${wid}`,
     name: `workspace-logs:${wid}`,
     kind: "workspace_logs" as const,
@@ -2316,7 +2316,7 @@ export function seedDb(): Db {
       maxDailyUsd: 40,
       dailyUsd: 25,
       defaultSessionUsd: 5,
-      enabledDofIds: ["d_slack_eng", "d_gh_issues", "d_handbook", "d_incidents", "d_logs_w_api"],
+      enabledDatasourceIds: ["d_slack_eng", "d_gh_issues", "d_handbook", "d_incidents", "d_logs_w_api"],
       enabledCredentialIds: ["c_gh_push", "c_aws_stg", "c_grafana", "c_npm", "c_pg", "c_ghcr"],
       enabledMcpServerIds: ["m_linear", "m_sentry"],
       usageMb: { workspace: 2140, cache: 5120, uploads: 86, services: 0 },
@@ -2329,7 +2329,7 @@ export function seedDb(): Db {
       name: "scratch",
       ownerKind: "user",
       ownerId: "u_alice",
-      enabledDofIds: ["d_handbook", "d_gh_issues", "d_logs_w_scratch"],
+      enabledDatasourceIds: ["d_handbook", "d_gh_issues", "d_logs_w_scratch"],
       enabledCredentialIds: ["c_gh_ro", "c_sso"],
       enabledMcpServerIds: ["m_docs"],
       files: d("workspace", [
@@ -2345,7 +2345,7 @@ export function seedDb(): Db {
       ownerKind: "group",
       ownerId: "g_growth",
       approvalPolicy: "actor_or_admin",
-      enabledDofIds: ["d_handbook", "d_incidents", "d_logs_w_growth"],
+      enabledDatasourceIds: ["d_handbook", "d_incidents", "d_logs_w_growth"],
       enabledCredentialIds: ["c_vercel"],
       enabledMcpServerIds: ["m_figma", "m_sentry"],
       usageMb: { workspace: 980, cache: 1500, uploads: 240, services: 0 },
@@ -2386,7 +2386,7 @@ export function seedDb(): Db {
       configInvalid: true,
       configInvalidReason:
         "Credential “vercel-growth” (owned by the growth group) is turned on here, but this workspace can't use it any more. Turn it off under Data & access.",
-      enabledDofIds: ["d_logs_w_infra"],
+      enabledDatasourceIds: ["d_logs_w_infra"],
       enabledCredentialIds: ["c_aws_stg", "c_vercel"],
       usageMb: { workspace: 8700, cache: 420, uploads: 0, services: 0 },
       files: d("workspace", [
@@ -2397,7 +2397,7 @@ export function seedDb(): Db {
         ]),
       ]),
     }),
-    ws({ id: "w_bob", name: "sandbox", ownerKind: "user", ownerId: "u_bob", modelPresetId: "mp_economy", enabledDofIds: ["d_logs_w_bob"] }),
+    ws({ id: "w_bob", name: "sandbox", ownerKind: "user", ownerId: "u_bob", modelPresetId: "mp_economy", enabledDatasourceIds: ["d_logs_w_bob"] }),
   ]
 
   const db: Db = {
@@ -2932,7 +2932,7 @@ export function seedDb(): Db {
         created: ago(2 * DAY),
       },
     ],
-    dofs: [
+    datasources: [
       {
         id: "d_slack_eng",
         name: "slack-eng-platform",
@@ -2997,7 +2997,7 @@ export function seedDb(): Db {
         ],
         created: ago(70 * DAY),
       },
-      ...workspaces.map((w) => logsDof(w.id)),
+      ...workspaces.map((w) => logsDatasource(w.id)),
     ],
     triggerChannels: [
       {
@@ -3376,8 +3376,8 @@ export function seedDb(): Db {
         dtstart: "2026-11-15T00:00:00",
         tzid: "Asia/Tokyo",
         maxRuntimeMin: 20,
-        checkKind: "dof",
-        checkDofId: "d_gh_issues",
+        checkKind: "datasource",
+        checkDatasourceId: "d_gh_issues",
         checkConfig: { query: "crash" },
         cooldownMin: 30,
         maxTriggersPerDay: 10,
@@ -3482,7 +3482,7 @@ export function seedDb(): Db {
           output: "The web app is not accepting connections.",
         },
       ]),
-      ...checkRuns("sch_triage", "dof", "plan", [
+      ...checkRuns("sch_triage", "datasource", "plan", [
         { status: "suppressed_cooldown", at: 14 * MIN, exitCode: 1, durationMs: 18, output: TRIAGE_ONE, confidentiality: "PUBLIC" },
         { status: "ok", at: 44 * MIN, exitCode: 0, durationMs: 12, output: 'No new or updated items in "github-acme-api-issues" matching "crash".' },
         { status: "suppressed_overlap", at: 117 * MIN },

@@ -72,8 +72,8 @@ import {
   EVENT_TYPES,
   type CacheMode,
   type Credential,
+  type Datasource,
   type Db,
-  type Dof,
   type EventKind,
   type EventPayload,
   type EventType,
@@ -259,7 +259,7 @@ export function revalidate(db: D) {
     const reasons: string[] = []
     w.enabledCredentialIds = w.enabledCredentialIds.filter((id) => db.credentials.some((c) => c.id === id))
     w.enabledMcpServerIds = w.enabledMcpServerIds.filter((id) => db.mcpServers.some((c) => c.id === id))
-    w.enabledDofIds = w.enabledDofIds.filter((id) => db.dofs.some((c) => c.id === id))
+    w.enabledDatasourceIds = w.enabledDatasourceIds.filter((id) => db.datasources.some((c) => c.id === id))
     for (const id of w.enabledCredentialIds) {
       const c = db.credentials.find((x) => x.id === id)!
       if (!resourceEligible(db, w, c)) {
@@ -278,11 +278,11 @@ export function revalidate(db: D) {
         revokeFromSessions(db, w.id, "mcp_server", m.id, m.name)
       }
     }
-    for (const id of w.enabledDofIds) {
-      const dof = db.dofs.find((x) => x.id === id)!
-      if (dof.kind !== "workspace_logs" && !blpOk(db, w, dof))
+    for (const id of w.enabledDatasourceIds) {
+      const datasource = db.datasources.find((x) => x.id === id)!
+      if (datasource.kind !== "workspace_logs" && !blpOk(db, w, datasource))
         reasons.push(
-          `Data source “${dof.name}” is private, and not every member of this workspace is on its access list. Turn it off under Data & access, or ask a System Admin to add the missing people.`,
+          `Data source “${datasource.name}” is private, and not every member of this workspace is on its access list. Turn it off under Data & access, or ask a System Admin to add the missing people.`,
         )
     }
     for (const t of db.triggerChannels) {
@@ -606,7 +606,7 @@ export function deleteGroup(gid: ID): Result {
     db.groups = db.groups.filter((g) => g.id !== gid)
     const strip = <T extends { acl: { kind: string; id: ID }[] }>(items: T[]) =>
       items.forEach((it) => (it.acl = it.acl.filter((p) => !(p.kind === "group" && p.id === gid))))
-    strip(db.dofs)
+    strip(db.datasources)
     strip(db.triggerChannels)
     strip(db.credentials)
     strip(db.mcpServers)
@@ -1010,7 +1010,7 @@ export function saveIntegration(input: { id: ID | null; name: string; platform: 
 
 export function integrationBlockers(db: Db, id: ID): string[] {
   return [
-    ...db.dofs.filter((x) => x.integrationId === id).map((x) => `data source “${x.name}”`),
+    ...db.datasources.filter((x) => x.integrationId === id).map((x) => `data source “${x.name}”`),
     ...db.triggerChannels.filter((x) => x.integrationId === id).map((x) => `chat trigger “${x.name}”`),
   ]
 }
@@ -1087,7 +1087,7 @@ export function createWorkspace(input: {
       configInvalid: false,
       configInvalidReason: null,
       created: nowIso(),
-      enabledDofIds: [`d_logs_${id}`],
+      enabledDatasourceIds: [`d_logs_${id}`],
       enabledCredentialIds: [],
       enabledMcpServerIds: [],
       usageMb: { workspace: 0, cache: 0, uploads: 0, services: 0 },
@@ -1095,7 +1095,7 @@ export function createWorkspace(input: {
       files: { name: "workspace", type: "dir", children: [], modified: nowIso() },
       repos: [],
     })
-    d.dofs.push({
+    d.datasources.push({
       id: `d_logs_${id}`,
       name: `workspace-logs:${id}`,
       kind: "workspace_logs",
@@ -1196,7 +1196,7 @@ export function deleteWorkspace(id: ID) {
     db.uploads = db.uploads.filter((u) => u.workspaceId !== id)
     db.notifications = db.notifications.filter((n) => n.workspaceId !== id)
     db.notificationChannels = db.notificationChannels.filter((c) => !(c.ownerKind === "workspace" && c.ownerId === id))
-    db.dofs = db.dofs.filter((x) => x.ownerWorkspaceId !== id)
+    db.datasources = db.datasources.filter((x) => x.ownerWorkspaceId !== id)
     stopSshSandboxes(db, (v) => v.workspaceId === id)
     db.webSites = db.webSites.filter((x) => x.workspaceId !== id)
     db.webSandboxes = db.webSandboxes.filter((x) => x.workspaceId !== id)
@@ -1231,11 +1231,11 @@ export function resourceUsage(db: Db, wid: ID, kind: "credential" | "mcp_server"
   return { sessions, schedules, webSites, services }
 }
 
-export function setResourceEnabled(wid: ID, kind: "dof" | "credential" | "mcp_server", rid: ID, enabled: boolean): Result {
+export function setResourceEnabled(wid: ID, kind: "datasource" | "credential" | "mcp_server", rid: ID, enabled: boolean): Result {
   const db = getDb()
   const w = db.workspaces.find((x) => x.id === wid)
   if (!w) return fail("Workspace not found.")
-  if (enabled && kind !== "dof") {
+  if (enabled && kind !== "datasource") {
     const list = kind === "credential" ? db.credentials : db.mcpServers
     const res = list.find((x) => x.id === rid)
     if (!res) return fail("Resource not found.")
@@ -1246,15 +1246,15 @@ export function setResourceEnabled(wid: ID, kind: "dof" | "credential" | "mcp_se
     if (clash)
       return fail(`Another enabled ${kind === "credential" ? "credential" : "connector"} is already named “${res.name}” (${scopeLabel(db, clash.scope)}).`)
   }
-  if (enabled && kind === "dof") {
-    const dof = db.dofs.find((x) => x.id === rid)
-    if (dof && !blpOk(db, w, dof)) return fail("Not every workspace member is on this data source's access list.")
+  if (enabled && kind === "datasource") {
+    const datasource = db.datasources.find((x) => x.id === rid)
+    if (datasource && !blpOk(db, w, datasource)) return fail("Not every workspace member is on this data source's access list.")
   }
   mutate((d) => {
     const dw = d.workspaces.find((x) => x.id === wid)!
-    const key = kind === "dof" ? "enabledDofIds" : kind === "credential" ? "enabledCredentialIds" : "enabledMcpServerIds"
+    const key = kind === "datasource" ? "enabledDatasourceIds" : kind === "credential" ? "enabledCredentialIds" : "enabledMcpServerIds"
     dw[key] = enabled ? [...new Set([...dw[key], rid])] : dw[key].filter((x) => x !== rid)
-    if (!enabled && kind !== "dof") {
+    if (!enabled && kind !== "datasource") {
       const name = (kind === "credential" ? d.credentials : d.mcpServers).find((x) => x.id === rid)?.name ?? rid
       revokeFromSessions(d, wid, kind, rid, name)
     }
@@ -1267,7 +1267,7 @@ export function setResourceEnabled(wid: ID, kind: "dof" | "credential" | "mcp_se
             ? sch.credentialIds.includes(rid) || sch.checkCredentialIds.includes(rid)
             : kind === "mcp_server"
               ? sch.mcpServerIds.includes(rid)
-              : sch.checkDofId === rid)
+              : sch.checkDatasourceId === rid)
         )
           sch.enabled = false
     revalidate(d)
@@ -1392,17 +1392,17 @@ export function deleteUpload(id: ID) {
   })
 }
 
-// ───────────────────────── DOFs & trigger channels ─────────────────────────
+// ───────────────────────── datasources & trigger channels ─────────────────────────
 
 const newToken = () => `hdt_${Array.from({ length: 4 }, () => Math.random().toString(36).slice(2, 10)).join("")}`
 
-export function saveDof(
-  input: Omit<Dof, "id" | "created" | "lastSync" | "docCount" | "tokenHint" | "ownerWorkspaceId"> & { id: ID | null },
+export function saveDatasource(
+  input: Omit<Datasource, "id" | "created" | "lastSync" | "docCount" | "tokenHint" | "ownerWorkspaceId"> & { id: ID | null },
 ): Result<{ id: ID; token: string | null }> {
   const db = getDb()
   const name = input.name.trim()
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$/.test(name)) return fail("Names use letters, digits, ., _, : or -.")
-  if (db.dofs.some((x) => x.name === name && x.id !== input.id)) return fail("A data source with that name already exists.")
+  if (db.datasources.some((x) => x.name === name && x.id !== input.id)) return fail("A data source with that name already exists.")
   if (input.kind !== "push") {
     const integ = db.integrations.find((i) => i.id === input.integrationId)
     if (!integ) return fail(`Connect a ${input.kind} integration first.`)
@@ -1421,7 +1421,7 @@ export function saveDof(
   const id = input.id ?? uid("d")
   const token = !input.id && input.kind === "push" ? newToken() : null
   mutate((d) => {
-    const cur = d.dofs.find((x) => x.id === id)
+    const cur = d.datasources.find((x) => x.id === id)
     const base = {
       name,
       kind: input.kind,
@@ -1433,28 +1433,29 @@ export function saveDof(
     }
     if (cur && cur.kind !== "push" && cur.sourceConfig !== base.sourceConfig) Object.assign(cur, { docCount: 0, lastSync: null, syncError: null })
     if (cur) Object.assign(cur, base)
-    else d.dofs.push({ id, ownerWorkspaceId: null, tokenHint: token ? token.slice(4, 12) : null, lastSync: null, docCount: 0, created: nowIso(), ...base })
+    else
+      d.datasources.push({ id, ownerWorkspaceId: null, tokenHint: token ? token.slice(4, 12) : null, lastSync: null, docCount: 0, created: nowIso(), ...base })
     revalidate(d)
   })
   return ok({ id, token })
 }
 
-export function rotateDofToken(id: ID): string {
+export function rotateDatasourceToken(id: ID): string {
   const token = newToken()
   mutate((db) => {
-    const x = db.dofs.find((y) => y.id === id)
+    const x = db.datasources.find((y) => y.id === id)
     if (x) x.tokenHint = token.slice(4, 12)
   })
   return token
 }
 
-export function syncDof(id: ID): Result {
-  const dof = getDb().dofs.find((y) => y.id === id)
-  if (!dof) return fail("That data source no longer exists. Reload the page.")
-  if (dof.kind !== "push" && !getDb().integrations.some((i) => i.id === dof.integrationId))
-    return fail(`Connect ${dof.kind} under Integrations before syncing this data source.`)
+export function syncDatasource(id: ID): Result {
+  const datasource = getDb().datasources.find((y) => y.id === id)
+  if (!datasource) return fail("That data source no longer exists. Reload the page.")
+  if (datasource.kind !== "push" && !getDb().integrations.some((i) => i.id === datasource.integrationId))
+    return fail(`Connect ${datasource.kind} under Integrations before syncing this data source.`)
   mutate((db) => {
-    const x = db.dofs.find((y) => y.id === id)
+    const x = db.datasources.find((y) => y.id === id)
     if (x) {
       x.lastSync = nowIso()
       x.syncError = null
@@ -1464,9 +1465,9 @@ export function syncDof(id: ID): Result {
   return done()
 }
 
-export function deleteDof(id: ID) {
+export function deleteDatasource(id: ID) {
   mutate((db) => {
-    db.dofs = db.dofs.filter((x) => x.id !== id)
+    db.datasources = db.datasources.filter((x) => x.id !== id)
     revalidate(db)
   })
 }
@@ -1802,13 +1803,13 @@ export function validateSchedule(db: Db, given: ScheduleInput): string | null {
     if (input.enabled && !site) return "Choose a web app in this workspace to check."
     if (c.path !== undefined && !/^\/[^\s\p{Cc}]*$/u.test(c.path)) return "The path must start with / and can't contain spaces."
   }
-  if (check === "dof") {
-    const dof = input.checkDofId ? db.dofs.find((x) => x.id === input.checkDofId) : undefined
-    if (!dof && (input.enabled || input.checkDofId)) return "Choose a data source to watch."
-    if (dof?.kind === "workspace_logs")
+  if (check === "datasource") {
+    const datasource = input.checkDatasourceId ? db.datasources.find((x) => x.id === input.checkDatasourceId) : undefined
+    if (!datasource && (input.enabled || input.checkDatasourceId)) return "Choose a data source to watch."
+    if (datasource?.kind === "workspace_logs")
       return "Past sessions can't be watched: every run would add a new entry and start itself again. Choose another data source."
-    if (dof && input.enabled && (!w.enabledDofIds.includes(dof.id) || !blpOk(db, w, dof)))
-      return `Data source “${dof.name}” must be turned on for this workspace and readable by all its members.`
+    if (datasource && input.enabled && (!w.enabledDatasourceIds.includes(datasource.id) || !blpOk(db, w, datasource)))
+      return `Data source “${datasource.name}” must be turned on for this workspace and readable by all its members.`
     if (input.retriggerPolicy !== "cooldown" || input.triggerAfterFailures !== 1)
       return "A data source check acts on every batch of new items. Set “Act after” to 1 and choose “Act again after the wait”."
     if (utf8Bytes(c.query ?? "") > 512) return "The text to look for can be up to 512 bytes."
@@ -1853,9 +1854,9 @@ export function storedSchedule(body: ScheduleBody): ScheduleBody {
     checkCwd: check === "command" ? body.checkCwd.trim() : ".",
     checkTimeoutS: timeout ? body.checkTimeoutS : 30,
     checkCredentialIds: check === "command" ? [...new Set(body.checkCredentialIds)] : [],
-    checkConfig: check === "http" || check === "web_site" || check === "dof" ? (body.checkConfig ?? {}) : null,
+    checkConfig: check === "http" || check === "web_site" || check === "datasource" ? (body.checkConfig ?? {}) : null,
     checkWebSiteId: check === "web_site" ? body.checkWebSiteId : null,
-    checkDofId: check === "dof" ? body.checkDofId : null,
+    checkDatasourceId: check === "datasource" ? body.checkDatasourceId : null,
     ...(check === "none"
       ? {
           triggerAfterFailures: CHECK_DEFAULTS.triggerAfterFailures,
@@ -1925,7 +1926,7 @@ export function saveSchedule(workspaceId: ID, id: ID | null, body: ScheduleBody,
       stored.checkCwd !== s.checkCwd ||
       JSON.stringify(stored.checkConfig) !== JSON.stringify(s.checkConfig) ||
       stored.checkWebSiteId !== s.checkWebSiteId ||
-      stored.checkDofId !== s.checkDofId
+      stored.checkDatasourceId !== s.checkDatasourceId
     const enabling = !s.enabled && stored.enabled
     Object.assign(s, stored, { revision: s.revision + 1 })
     if (checkChanged || enabling || stored.checkKind === "none") Object.assign(s, SCHEDULE_COUNTERS)

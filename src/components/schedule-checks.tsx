@@ -33,7 +33,7 @@ async function runCheckNow(s: Schedule, dryRun: boolean) {
     const { run } = r.value
     const tested: Partial<Record<CheckStatus, string>> = {
       ok: "Test passed",
-      failed: s.checkKind === "dof" ? "The test found new items" : "The test found a problem",
+      failed: s.checkKind === "datasource" ? "The test found new items" : "The test found a problem",
     }
     const head = (dryRun && tested[run.status]) || checkStatusText(run.status, { mode: s.mode, kind: s.checkKind })
     const detail = runResult(run)
@@ -164,7 +164,7 @@ function CheckLog({ schedule: s, admin }: { schedule: Schedule; admin: boolean }
       </DialogHeader>
       <dl className="grid grid-cols-3 gap-2 border-b px-5 py-3 text-center">
         {[
-          [s.checkKind === "dof" ? "New-item checks in a row" : "Failed checks in a row", s.consecutiveFailures],
+          [s.checkKind === "datasource" ? "New-item checks in a row" : "Failed checks in a row", s.consecutiveFailures],
           ["Checks that couldn't run, in a row", s.consecutiveCheckErrors],
           [s.mode === "script" ? "Notified today (UTC)" : "Acted today (UTC)", `${triggersToday(s)} of ${s.maxTriggersPerDay}`],
         ].map(([label, value]) => (

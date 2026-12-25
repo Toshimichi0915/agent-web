@@ -1462,11 +1462,11 @@ function planScript(db: Db, s: Session, w: Workspace, text: string, invocations:
     return [
       {
         t: "tool",
-        name: "dof_list",
+        name: "datasource_list",
         args: {},
         output:
-          db.dofs
-            .filter((d) => w.enabledDofIds.includes(d.id))
+          db.datasources
+            .filter((d) => w.enabledDatasourceIds.includes(d.id))
             .map((d) => `${d.name} (${d.confidentiality}, ${d.integrity})`)
             .join("\n") || "No data sources enabled",
       },
@@ -1498,16 +1498,22 @@ function planScript(db: Db, s: Session, w: Workspace, text: string, invocations:
   const sub = subagentTurn(db, s, w, text)
   if (sub) return [...(personalStep ? [personalStep] : []), ...sub]
 
-  const privateDof = db.dofs.find((d) => w.enabledDofIds.includes(d.id) && d.confidentiality === "PRIVATE" && d.kind !== "workspace_logs")
-  if (PRIVATE_RE.test(text) && privateDof) {
+  const privateDatasource = db.datasources.find((d) => w.enabledDatasourceIds.includes(d.id) && d.confidentiality === "PRIVATE" && d.kind !== "workspace_logs")
+  if (PRIVATE_RE.test(text) && privateDatasource) {
     steps.push({
       t: "tool",
-      name: "dof_search",
-      args: { q: topic(text).split(" ").slice(0, 4).join(" "), dof_id: privateDof.name },
-      output: `2 matches in ${privateDof.name}\n\n[3 days ago] bob: we agreed to cap this and add jitter\n[2 days ago] carol: tracking in PLAT-482`,
-      access: { sourceKind: "dof", sourceRef: privateDof.name, confidentiality: privateDof.confidentiality, integrity: privateDof.integrity, piFlagged: false },
+      name: "datasource_search",
+      args: { q: topic(text).split(" ").slice(0, 4).join(" "), datasource_id: privateDatasource.name },
+      output: `2 matches in ${privateDatasource.name}\n\n[3 days ago] bob: we agreed to cap this and add jitter\n[2 days ago] carol: tracking in PLAT-482`,
+      access: {
+        sourceKind: "datasource",
+        sourceRef: privateDatasource.name,
+        confidentiality: privateDatasource.confidentiality,
+        integrity: privateDatasource.integrity,
+        piFlagged: false,
+      },
     })
-    facts.push(`Context from \`${privateDof.name}\`: the team agreed on the approach (PLAT-482).`)
+    facts.push(`Context from \`${privateDatasource.name}\`: the team agreed on the approach (PLAT-482).`)
   }
   if (WEB_RE.test(text)) {
     const q = topic(text).split(" ").slice(0, 6).join(" ")
@@ -2285,7 +2291,7 @@ export function followUpInPlan(sid: ID): Result<ID> {
       accesses: [
         ...structuredClone(src.accesses),
         {
-          sourceKind: "dof",
+          sourceKind: "datasource",
           sourceRef: "Past sessions in this workspace",
           confidentiality: "PRIVATE",
           integrity: "TAINTED",
@@ -2499,10 +2505,10 @@ export function decideApproval(
         start(sid, [
           {
             t: "tool",
-            name: "dof_list",
+            name: "datasource_list",
             args: {},
-            output: db.dofs
-              .filter((d) => w.enabledDofIds.includes(d.id))
+            output: db.datasources
+              .filter((d) => w.enabledDatasourceIds.includes(d.id))
               .map((d) => `${d.name} (${d.confidentiality}, ${d.integrity})`)
               .join("\n"),
           },
@@ -2913,16 +2919,16 @@ function probeCheck(db: Db, sch: Schedule, w: Workspace): Probe {
       durationMs: ms(4, 60),
     }
   }
-  if (sch.checkKind === "dof") {
-    const dof = db.dofs.find((x) => x.id === sch.checkDofId)
-    if (!dof || dof.kind === "workspace_logs" || !w.enabledDofIds.includes(dof.id) || !blpOk(db, w, dof))
+  if (sch.checkKind === "datasource") {
+    const datasource = db.datasources.find((x) => x.id === sch.checkDatasourceId)
+    if (!datasource || datasource.kind === "workspace_logs" || !w.enabledDatasourceIds.includes(datasource.id) || !blpOk(db, w, datasource))
       return {
         ...base,
         outcome: "check_error",
         error: "The data source this check watches was deleted, turned off or isn't allowed here, or none is chosen. Choose one in the schedule's settings.",
-        confidentiality: dof?.confidentiality ?? "PUBLIC",
+        confidentiality: datasource?.confidentiality ?? "PUBLIC",
       }
-    const about = `"${dof.name}"${c.query ? ` matching "${c.query}"` : ""}`
+    const about = `"${datasource.name}"${c.query ? ` matching "${c.query}"` : ""}`
     const count = chance(0.55) ? 0 : pick([1, 1, 2, 3])
     if (!count)
       return {
@@ -2930,16 +2936,16 @@ function probeCheck(db: Db, sch: Schedule, w: Workspace): Probe {
         outcome: "ok",
         exitCode: 0,
         output: `No new or updated items in ${about}.`,
-        confidentiality: dof.confidentiality,
+        confidentiality: datasource.confidentiality,
         durationMs: ms(3, 30),
       }
-    const items = [...(ITEMS[dof.kind] ?? ITEMS.push)].sort(() => Math.random() - 0.5).slice(0, count)
+    const items = [...(ITEMS[datasource.kind] ?? ITEMS.push)].sort(() => Math.random() - 0.5).slice(0, count)
     return {
       ...base,
       outcome: "anomaly",
       exitCode: count,
       output: `${count} new or updated item${count === 1 ? "" : "s"} in ${about}:\n\n${items.map((x) => `- ${x}, ${new Date().toISOString().slice(0, 16)}Z`).join("\n")}`,
-      confidentiality: dof.confidentiality,
+      confidentiality: datasource.confidentiality,
       durationMs: ms(3, 30),
     }
   }
@@ -3126,7 +3132,7 @@ function settleCheck(scheduleId: ID, revision: number, probe: Probe, manual: boo
     if (suppressed) return record(suppressed)
     if (blocker)
       return record("suppressed_config_invalid", {
-        error: `${checkKind === "dof" ? "Found new items" : "Found a problem"}, but the run couldn't start: ${blocker}.`,
+        error: `${checkKind === "datasource" ? "Found new items" : "Found a problem"}, but the run couldn't start: ${blocker}.`,
       })
     s.triggersToday = triggersToday(s) + 1
     s.lastTriggerAt = now.toISOString()
