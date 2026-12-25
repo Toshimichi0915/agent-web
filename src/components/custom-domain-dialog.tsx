@@ -3,6 +3,7 @@ import {
   ArrowLeftRightIcon,
   CheckCircle2Icon,
   CircleAlertIcon,
+  CloudIcon,
   ExternalLinkIcon,
   GlobeIcon,
   LockIcon,
@@ -16,6 +17,8 @@ import {
 } from "lucide-react"
 import * as React from "react"
 
+import { CloudflareSetupDialog } from "@/components/cloudflare-setup"
+import { DnsRecordRow, DnsRecordTable } from "@/components/dns-records"
 import { FieldBlock } from "@/components/editors"
 import { Callout, CopyButton, DemoTag, Mono, Pill, toastResult } from "@/components/shared"
 import { Button } from "@/components/ui/button"
@@ -60,37 +63,9 @@ import {
 } from "@/lib/relay"
 import { confirm, useDb, useMe } from "@/lib/store"
 import { toast } from "@/lib/toast"
-import type { ID, ObservedDns, WebSite } from "@/lib/types"
+import type { Db, ID, ObservedDns, WebSite } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { specOf, webHostingOn } from "@/lib/web"
-
-// ───────────────────────── Reusable DNS record row ─────────────────────────
-
-function DnsRecordRow({ type, name, value, note }: { type: string; name: string; value: string; note?: string }) {
-  return (
-    <div className="grid grid-cols-[3.75rem_minmax(0,1fr)] gap-x-3 gap-y-1.5 px-3 py-2.5 text-xs sm:grid-cols-[3.75rem_minmax(0,1fr)_minmax(0,1.25fr)] sm:items-center">
-      <div>
-        <span className="sr-only">Record type: </span>
-        <span className="inline-flex rounded bg-muted px-1.5 py-0.5 font-mono text-[0.6875rem] font-semibold">{type}</span>
-      </div>
-      <div className="flex min-w-0 items-center gap-1">
-        <span className="shrink-0 text-muted-foreground sm:sr-only">Host: </span>
-        <span className="min-w-0 flex-1 truncate font-mono" title={name}>
-          {name}
-        </span>
-        <CopyButton text={name} label={`Copy ${type} host`} className="size-6" />
-      </div>
-      <div className="col-span-2 flex min-w-0 items-center gap-1 sm:col-span-1">
-        <span className="shrink-0 text-muted-foreground sm:sr-only">Value: </span>
-        <span className="min-w-0 flex-1 truncate font-mono text-foreground" title={value}>
-          {value}
-        </span>
-        <CopyButton text={value} label={`Copy ${type} value`} className="size-6" />
-      </div>
-      {note && <p className="col-span-full text-[0.6875rem] text-muted-foreground">{note}</p>}
-    </div>
-  )
-}
 
 function ObservedBlock({ title, obs, showTxt }: { title: string; obs: ObservedDns; showTxt?: boolean }) {
   const hasIps = obs.a.length > 0 || obs.aaaa.length > 0
@@ -134,6 +109,76 @@ function ObservedBlock({ title, obs, showTxt }: { title: string; obs: ObservedDn
   )
 }
 
+/** Every name this server's apps answer at, so nobody is told to delete a record that is still needed. */
+function namesInUse(db: Db): Set<string> {
+  const names = new Set<string>()
+  for (const s of db.webSites) {
+    if (db.config.web.base_domain) names.add(`${s.subdomain}.${db.config.web.base_domain}`)
+    if (!s.customDomain) continue
+    names.add(s.customDomain)
+    if (s.customDomainWwwRedirect) names.add(`www.${s.customDomain}`)
+  }
+  return names
+}
+
+function OldDomainReminder({
+  domain,
+  www,
+  inUse,
+  verified,
+  targets,
+  onDismiss,
+}: {
+  domain: string
+  www: boolean
+  inUse: Set<string>
+  /** Whether an app still uses this exact domain, so its verification record is still needed. */
+  verified: boolean
+  targets: string[]
+  onDismiss: () => void
+}) {
+  const ref = React.useRef<HTMLDivElement>(null)
+  React.useEffect(() => {
+    ref.current?.scrollIntoView({ block: "nearest" })
+    // Wait for the confirmation dialog to close, because it moves focus when it does.
+    const t = setTimeout(() => ref.current?.focus(), 300)
+    return () => clearTimeout(t)
+  }, [domain, www])
+
+  const rows = [
+    ...(verified ? [] : [{ type: "TXT", name: `_hortus-verify.${domain}`, value: "starts with hortus-verify=" }]),
+    { type: "CNAME, A, AAAA", name: domain, value: targets.length > 0 ? `points to ${targets.join(", ")}` : "points to the Relay" },
+    ...(www ? [{ type: "CNAME, A, AAAA", name: `www.${domain}`, value: `points to ${domain} or the Relay` }] : []),
+  ].filter((r) => !inUse.has(r.name))
+  if (rows.length === 0) return null
+  return (
+    <div ref={ref} role="group" aria-label="Old DNS records to delete" tabIndex={-1} className="outline-none">
+      <Callout
+        tone="amber"
+        title={rows.length === 1 ? `Delete the old DNS record for ${rows[0].name}` : `Delete the old DNS records for ${domain}`}
+        action={
+          <Button type="button" size="sm" variant="outline" onClick={onDismiss}>
+            Dismiss
+          </Button>
+        }
+      >
+        <p>hortus can't delete DNS records for you. At your DNS provider, delete the ones that match:</p>
+        <ul className="mt-1.5 space-y-1.5">
+          {rows.map((r) => (
+            <li key={r.name} className="text-xs">
+              <span className="flex items-center gap-1">
+                <span className="font-mono font-medium">{r.name}</span>
+                <CopyButton text={r.name} label={`Copy ${r.name}`} className="size-6" />
+              </span>
+              {r.type} · {r.value}
+            </li>
+          ))}
+        </ul>
+      </Callout>
+    </div>
+  )
+}
+
 // ───────────────────────── Custom Domain Dialog ─────────────────────────
 
 const SIM_OUTCOMES: { value: VerifySimOutcome; label: string }[] = [
@@ -157,6 +202,9 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
   const [wwwRedirect, setWwwRedirect] = React.useState(false)
   const [verifying, setVerifying] = React.useState(false)
   const [simOutcome, setSimOutcome] = React.useState<VerifySimOutcome>("verified")
+  const [cloudflareOpen, setCloudflareOpen] = React.useState(false)
+  // The domain this dialog last removed or replaced, to remind which DNS records to delete by hand.
+  const [oldDomain, setOldDomain] = React.useState<{ name: string; www: boolean } | null>(null)
   const verifyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
   const uidp = React.useId()
 
@@ -178,6 +226,11 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
   }, [site?.id, site?.customDomain, site?.customDomainWwwRedirect])
 
   React.useEffect(() => cancelVerifyTimer, [cancelVerifyTimer])
+
+  React.useEffect(() => {
+    setCloudflareOpen(false)
+    setOldDomain(null)
+  }, [siteId])
 
   if (!site || !w) return null
 
@@ -230,6 +283,7 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
     e.preventDefault()
     if (!cleanDomain || saveBlockedByQuota) return
     const wwwOnlyUpdate = site.enabled && cleanDomain === site.customDomain && isActiveSaved
+    const previous = site.customDomain ? { name: site.customDomain, www: site.customDomainWwwRedirect } : null
     const res = saveCustomDomain(site.id, cleanDomain, effectiveWww, me.id)
     const okMsg = !site.enabled
       ? "Custom domain saved (paused while app is off)"
@@ -238,20 +292,22 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
           ? "www redirect enabled — waiting for DNS verification"
           : "www redirect turned off"
         : "Custom domain saved — waiting for DNS verification"
-    toastResult(res, okMsg)
+    if (toastResult(res, okMsg) && previous && (previous.name !== cleanDomain || (previous.www && !effectiveWww))) setOldDomain(previous)
   }
 
   const handleRemove = async () => {
     const ok = await confirm({
       title: `Remove ${site.customDomain}?`,
       description:
-        "Visitors will no longer reach this app through this custom domain, and its edge HTTPS certificate will be removed. The default app address keeps working.",
+        "Visitors will no longer reach this app through this custom domain, and its edge HTTPS certificate will be removed. The default app address keeps working. DNS records aren't deleted automatically; you'll see which ones to delete next.",
       confirmText: "Remove domain",
       destructive: true,
     })
     if (!ok) return
+    const previous = site.customDomain ? { name: site.customDomain, www: site.customDomainWwwRedirect } : null
     const res = saveCustomDomain(site.id, null, false, me.id)
     if (toastResult(res, "Custom domain removed")) {
+      setOldDomain(previous)
       setDomainInput("")
       setWwwRedirect(false)
     }
@@ -310,6 +366,23 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
     }, 550)
   }
 
+  const handleActivate = () => toastResult(activateCustomDomain(site.id, me.id), "Custom domain activated — verifying DNS")
+
+  const cloudflareNeedsActivation = unchanged && isPaused && site.enabled && rConnected && !activateDisabled
+  const cloudflareBlocked = !unchanged
+    ? "Save your domain above first. Then hortus can add the records for you."
+    : !site.enabled
+      ? "Turn this app on first. Then hortus can add the records for you."
+      : !rConnected
+        ? "Available once the Relay is connected again."
+        : savedDomainBlocked
+          ? "Unavailable while this domain is blocked by the Relay."
+          : cloudflareNeedsActivation
+            ? "Activate this domain first. Then hortus can add the records for you."
+            : !isActiveSaved
+              ? "Your custom domain limit is reached. Pause another custom domain, then activate this one."
+              : null
+
   const savedDomainRemoveCard = site.customDomain ? (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3.5 py-2.5 text-sm">
       <div>
@@ -352,6 +425,17 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
         </DialogHeader>
 
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
+          {oldDomain && (
+            <OldDomainReminder
+              domain={oldDomain.name}
+              www={oldDomain.www}
+              inUse={namesInUse(db)}
+              verified={db.webSites.some((s) => s.customDomain === oldDomain.name)}
+              targets={targets ? [targets.cnameTarget, ...targets.ipv4, ...targets.ipv6].filter((t) => t !== null) : []}
+              onDismiss={() => setOldDomain(null)}
+            />
+          )}
+
           {/* Gate states */}
           {site.visibility === "private" ? (
             <div className="space-y-3">
@@ -629,7 +713,7 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
                                   ? "Pause another custom domain first to free a slot"
                                   : undefined
                         }
-                        onClick={() => toastResult(activateCustomDomain(site.id, me.id), "Custom domain activated — verifying DNS")}
+                        onClick={handleActivate}
                       >
                         <PlayIcon /> Activate domain
                       </Button>
@@ -753,11 +837,41 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
               {/* Live DNS Setup Wizard (works offline / immediately as domain is typed!) */}
               {previewDomain && txtProof && !(savedDomainInvalid && previewDomain === site.customDomain) && (
                 <div className="space-y-3 border-t pt-4">
+                  {admin && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-3">
+                      <div className="min-w-0 flex-1 basis-64">
+                        <h3 className="flex items-center gap-1.5 text-sm font-medium">
+                          <CloudIcon className="size-4 text-muted-foreground" /> Is your DNS on Cloudflare?
+                        </h3>
+                        <p id={`${uidp}-cf-hint`} className="mt-0.5 text-xs text-muted-foreground">
+                          {cloudflareBlocked ?? "Let hortus add the records for you with a one-time API token. You review every change first."}
+                        </p>
+                      </div>
+                      {cloudflareNeedsActivation ? (
+                        <Button type="button" size="sm" variant="outline" aria-describedby={`${uidp}-cf-hint`} onClick={handleActivate}>
+                          <PlayIcon /> Activate domain
+                        </Button>
+                      ) : (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={!!cloudflareBlocked || verifying}
+                          aria-describedby={`${uidp}-cf-hint`}
+                          onClick={() => setCloudflareOpen(true)}
+                        >
+                          Set up with Cloudflare
+                        </Button>
+                      )}
+                    </div>
+                  )}
+
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h3 className="text-sm font-semibold">DNS records to add</h3>
                       <p className="text-xs text-muted-foreground">
-                        Add these records at your DNS provider. Ownership verification is derived from this server's key — ready to configure right away.
+                        {admin ? "Or add these records yourself at any DNS provider." : "Add these records at your DNS provider."} Ownership verification is
+                        derived from this server's key — ready to configure right away.
                       </p>
                     </div>
                     {canVerifyBase && (
@@ -802,12 +916,7 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
                     </div>
                   )}
 
-                  <div className="divide-y overflow-hidden rounded-xl border bg-card">
-                    <div className="hidden grid-cols-[3.75rem_minmax(0,1fr)_minmax(0,1.25fr)] gap-3 bg-muted/40 px-3 py-1.5 text-[0.6875rem] font-semibold tracking-wide text-muted-foreground uppercase sm:grid">
-                      <span>Type</span>
-                      <span>Name / Host</span>
-                      <span>Value / Target</span>
-                    </div>
+                  <DnsRecordTable>
                     <DnsRecordRow
                       type="TXT"
                       name={txtProof.recordName}
@@ -843,7 +952,7 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
                         note="Optional redirect from www to your main domain. No second TXT record needed."
                       />
                     )}
-                  </div>
+                  </DnsRecordTable>
 
                   {previewIsAppsDomain && (
                     <p className="text-xs text-muted-foreground">
@@ -852,7 +961,7 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
                     </p>
                   )}
 
-                  <Callout tone="sky" title="Using Cloudflare? Turn Proxy OFF (DNS only)">
+                  <Callout tone="sky" title="Adding records in Cloudflare yourself? Turn Proxy OFF (DNS only)">
                     Set the cloud icon to <strong>DNS only (grey cloud)</strong> for these records. Proxying traffic hides your DNS records and blocks automatic
                     HTTPS certificate verification with your Relay.
                   </Callout>
@@ -888,6 +997,8 @@ export function CustomDomainDialog({ siteId, onClose }: { siteId: ID | null; onC
             Done
           </Button>
         </DialogFooter>
+
+        {cloudflareOpen && site.customDomain && <CloudflareSetupDialog site={site} domain={site.customDomain} onClose={() => setCloudflareOpen(false)} />}
       </DialogContent>
     </Dialog>
   )

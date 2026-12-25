@@ -700,7 +700,11 @@ function SiteRow({
     run(async () => {
       const ok = await confirm({
         title: `Delete ${site.name}?`,
-        description: "The app stops, its address stops working and its logs are deleted. Files in the workspace are not touched.",
+        description: `The app stops, its address stops working and its logs are deleted. Files in the workspace are not touched.${
+          site.customDomain
+            ? ` DNS records aren't deleted automatically: at your DNS provider, delete the TXT record _hortus-verify.${site.customDomain} and the records that point ${site.customDomain}${site.customDomainWwwRedirect ? ` and www.${site.customDomain}` : ""} to the Relay.`
+            : ""
+        }`,
         confirmText: "Delete app",
         destructive: true,
       })
