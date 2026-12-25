@@ -4,7 +4,7 @@ This repository hosts the **hortus Console UI mockup** (`src/`) and the canonica
 
 ## Specification & Design History Policy
 
-We treat Git commit history on `SPEC.md` as a chronological, append-only, searchable log of design rationale (analogous to hortus's DOF past logs) instead of maintaining separate ADR documents.
+We treat Git commit history on `SPEC.md` as a chronological, append-only, searchable log of design rationale (analogous to hortus's datasource past logs) instead of maintaining separate ADR documents.
 
 ### 1. Editing `SPEC.md` (Writing Rule)
 
